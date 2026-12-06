@@ -253,3 +253,11 @@ for _, src in ipairs{
 } do
   print((select(2, load(src, "=s"))))
 end
+
+-- math.fmod with one bad argument. With both bad, C Lua's own message
+-- depends on the C compiler, which checks its two arguments in either
+-- order (scripts/gendiff.sh); with one, every build names that one.
+for _, args in ipairs{{"x", 1}, {1, "y"}, {1.5}, {"x", 2.5}, {2.5, {}}, {nil, 1}, {7, nil}} do
+  print(pcall(math.fmod, args[1], args[2]))
+end
+print(pcall(math.fmod))
