@@ -1,0 +1,57 @@
+-- Written by ./run gendiff on 2026-12-04, while closes and line hooks were fixed; kept as a test.
+local function show(...)
+  local out = {}
+  for i = 1, select("#", ...) do
+    local v = select(i, ...)
+    local t = type(v)
+    if t == "number" then
+      if v ~= v then out[i] = "nan"
+      elseif math.type(v) == "integer" then out[i] = string.format("%d", v)
+      else out[i] = string.format("%.17g", v) .. "f" end
+    elseif t == "string" then out[i] = string.format("%q", v)
+    elseif t == "boolean" or t == "nil" then out[i] = tostring(v)
+    else out[i] = t end
+  end
+  print(table.concat(out, " "))
+end
+local function try(f) show(pcall(f)) end
+try(function() return (function() local log = {} local function obj(name, fail) return setmetatable({}, {__close = function(_, e) log[#log + 1] = name .. ':' .. tostring(e) if fail then error(name .. '!', 0) end end}) end local ok, r = pcall(function() do local c1 <close> = obj('c1', false) local c2 <close> = obj('c2', false)  end if true then for i = 1, 2 do log[#log + 1] = tostring((select(2, pcall(function() local c3 <close> = nil local c4 <close> = obj('c4', false)  end)))) do local c5 <close> = obj('c5', false) local c6 <close> = 1  end do error('E', 0)  end do local c7 <close> = obj('c7', false) break  end  end log[#log + 1] = tostring((select(2, pcall(function() for i = 1, 2 do local c8 <close> = obj('c8', false) break  end  end)))) local c9 <close> = obj('c9', false)  end log[#log + 1] = tostring((select(2, pcall(function() error('E', 0) log[#log + 1] = tostring((select(2, pcall(function() do return 'R'  end local c10 <close> = nil return 'R'  end)))) local c11 <close> = obj('c11', false) log[#log + 1] = tostring((select(2, pcall(function() log[#log + 1] = tostring((select(2, pcall(function() local c12 <close> = obj('c12', false)  end)))) for i = 1, 2 do local c13 <close> = obj('c13', true) local c14 <close> = obj('c14', false) local c15 <close> = false  end local c16 <close> = obj('c16', false) do local c17 <close> = obj('c17', false) local c18 <close> = obj('c18', false) local c19 <close> = obj('c19', false)  end  end))))  end)))) local c20 <close> = obj('c20', false)  end) return ok, r, table.concat(log, ' ') end)() end)
+try(function() return (function() local log = {} local function L(tag, ...) local o = {tag} for i = 1, select('#', ...) do local x = select(i, ...) local t = type(x) o[#o + 1] = (t == 'string' and x) or (t == 'number' and string.format('%.14g', x)) or (t == 'boolean' and tostring(x)) or t end log[#log + 1] = table.concat(o, ',') end local CO CO = coroutine.create(function(...) L('args', ...) L('again', coroutine.resume(CO)) L('yieldable', coroutine.isyieldable()) end) L('resume', coroutine.resume(CO)) L('resume', coroutine.resume(CO)) return table.concat(log, ' | ') end)() end)
+try(function() return (function() local log = {} local function obj(name, fail) return setmetatable({}, {__close = function(_, e) log[#log + 1] = name .. ':' .. tostring(e) if fail then error(name .. '!', 0) end end}) end local ok, r = pcall(function() for i = 1, 2 do local c1 <close> = obj('c1', false) local c2 <close> = obj('c2', false) log[#log + 1] = tostring((select(2, pcall(function() do local c3 <close> = obj('c3', false) local c4 <close> = obj('c4', false) local c5 <close> = obj('c5', false) log[#log + 1] = 'x'  end for i = 1, 2 do local c6 <close> = obj('c6', false)  end log[#log + 1] = tostring((select(2, pcall(function() log[#log + 1] = 'x' local c7 <close> = obj('c7', false) local c8 <close> = obj('c8', false) log[#log + 1] = 'x'  end))))  end))))  end  end) return ok, r, table.concat(log, ' ') end)() end)
+try(function() return (function() local f, e = load("local\nt,\nk =\n{key\n= 'str'}, 'key' return ('x')\n:rep\n(t[k])", '=s') if not f then return e end return select(2, pcall(f)) end)() end)
+try(function() return (function() local t = {3, 1, 2, 5, 4} table.move(t, 2, 3, 2) return table.concat(t, ',') end)() end)
+try(function() return pcall(string.lower, setmetatable({}, {__index = function() return 1 end}), '^a', 256) end)
+try(function() return (function() local f, e = load("local\nv\n=\n2^63 return string\n.sub(v)", '=s') if not f then return e end return select(2, pcall(f)) end)() end)
+try(function() return "a,b,,c" end)
+try(function() return pcall(table.sort, function(a, b) return a < b end, '%5.2f', -3) end)
+try(function() return nil end)
+try(function() return (function() local f, e = load("local t = {} local function f3() error('boom') end local function f2() local o = setmetatable({}, {__index = function() return f3() end}) return o.x end local function f1() local g = f2 g() end f1()", '=s') if not f then return e end local ok, m = xpcall(f, debug.traceback) return ok, (tostring(m):gsub('\n[^\n]*%.lua:[^\n]*', '')) end)() end)
+try(function() return #{3, 1, 2, 5, 4}, next({}), rawlen({3, 1, 2, 5, 4}), rawequal({3, 1, 2, 5, 4}, {3, 1, 2, 5, 4}) end)
+try(function() return (~(math.floor((2))) or false) end)
+try(function() return (function() local f, e = load("local t = {} local function f4() error('up', 2) end local function f3() f4() end local function f2() f3() end local function f1() f2() end f1()", '=s') if not f then return e end local ok, m = xpcall(f, debug.traceback) return ok, (tostring(m):gsub('\n[^\n]*%.lua:[^\n]*', '')) end)() end)
+try(function() return select('#', load("else '\\999' '\\x4' elseif \195\169 ", '=s')), select(2, load("else '\\999' '\\x4' elseif \195\169 ", '=s')) end)
+try(function() return (function() local f, e = load("local log\n= {} local\nfunction obj(name,\nfail)\nreturn\nsetmetatable({}, {__close\n=\nfunction(_,\ne)\nlog[#log\n+ 1]\n=\nname if fail\nthen\nerror(name .. '!', 0)\nend end}) end for i\n=\n1,\n2 do do\nlog[#log + 1] = tostring((select\n(2,\npcall\n(function()\nlocal c1 <close> =\nobj\n('c1',\nfalse) local c2\n<close>\n=\nobj\n('c2',\nfalse) local c3 <close>\n=\nobj('c3',\nfalse) \nend)))) local co =\ncoroutine\n.wrap\n(function\n()\nlog\n[#log\n+\n1] = 'x' local c4 <close>\n=\nobj\n('c4', false)  coroutine.yield() local c5 <close> =\nobj\n('c5',\nfalse)\nlog\n[#log + 1]\n= 'x' \nend) co\n() co\n()\ndo\nbreak  end\nlocal\nc6 <close> =\nobj('c6',\ntrue) \nend local c7\n<close> = obj\n('c7', true) log\n[#log +\n1] =\n'x'  end\nlocal c8\n<close>\n=\nobj\n('c8',\nfalse)\n\nreturn #log", '=s') if not f then return e end local t = {} debug.sethook(function(_, l) t[#t + 1] = l end, 'l') local ok, r = pcall(f) debug.sethook() return ok, r, table.concat(t, ' ') end)() end)
+try(function() return select(2, pcall(function() local u = 'str' local function inner() return u end return (function() return u <= u end)() end)) end)
+try(function() return string.format("[%x]", (0)) end)
+try(function() return string.byte("hello world", 3.0, 1) end)
+try(function() return select('#', load("\"a\\q\" ", '=s')), select(2, load("\"a\\q\" ", '=s')) end)
+try(function() return select('#', load("~ < goto :: 1e ", '=s')), select(2, load("~ < goto :: 1e ", '=s')) end)
+try(function() return (function() local f, e = load("local t = {} local function f2() local x = nil + 1 end local function f1() return f2() end f1()", '=s') if not f then return e end local ok, m = xpcall(f, debug.traceback) return ok, (tostring(m):gsub('\n[^\n]*%.lua:[^\n]*', '')) end)() end)
+try(function() return tonumber("0x", 1) end)
+try(function() return (function() local t = {1, 2, 3} table.move(t, 1, 1, 2) return table.concat(t, ',') end)() end)
+try(function() return (function() local f, e = load("local t,\nk\n= {key =\nprint}, 'key' return math.floor(t\n[k])", '=s') if not f then return e end return select(2, pcall(f)) end)() end)
+try(function() return (1000) end)
+try(function() return (2^53) end)
+try(function() return utf8.char(0x10FFFF, 8364) end)
+try(function() return (function() local mta = {__sub = function(x, y) return 'asub:' .. type(x) .. ',' .. type(y) end, __band = function(x, y) return 'aband:' .. type(x) .. ',' .. type(y) end, __len = function(x) return 'alen' end, __eq = function(x, y) return 'yes' end, __index = setmetatable({}, {__index = function(t, k) return 'deep' end}), __newindex = function(t, k, v) rawset(t, 'set', type(v)) end} local a = setmetatable({}, mta) local b = setmetatable({}, {__sub = function(x, y) return 'bsub:' .. type(x) .. ',' .. type(y) end, __band = function(x, y) return 'bband:' .. type(x) .. ',' .. type(y) end, __bxor = function(x, y) return 'bbxor:' .. type(x) .. ',' .. type(y) end, __shl = function(x, y) return 'bshl:' .. type(x) .. ',' .. type(y) end, __shr = function(x, y) return 'bshr:' .. type(x) .. ',' .. type(y) end, __unm = function(x) return 'bunm' end, __bnot = function(x) return 'bbnot' end, __index = {k = 'from table', [1] = 'one'}, __newindex = function(t, k, v) rawset(t, 'set', type(v)) end}) return {} >= a end)() end)
+try(function() return ((1000) ^ (("a,b,,c" < (-0.0)) < (" " * (10)))) end)
+try(function() return string.find("1.5", "(%d)(%d)?", -1, false) end)
+try(function() return (function() local log = {} local function obj(name, fail) return setmetatable({}, {__close = function(_, e) log[#log + 1] = name .. ':' .. tostring(e) if fail then error(name .. '!', 0) end end}) end local ok, r = pcall(function() if true then do local c1 <close> = obj('c1', false) local c2 <close> = obj('c2', false) if true then local c3 <close> = obj('c3', false)  end local co = coroutine.wrap(function() local c4 <close> = obj('c4', false) local c5 <close> = false  coroutine.yield() return 'R'  end) co() co()  end  end  end) return ok, r, table.concat(log, ' ') end)() end)
+try(function() return select(2, pcall(function() local t, k = {key = '10'}, 'key' return t[k]() end)) end)
+try(function() return tonumber("\255\128", 8) end)
+try(function() return (function() local t = {1, 2, 3} table.move(t, 1, 1, 2) return table.concat(t, ',') end)() end)
+try(function() return string.unpack("j", string.pack("j", 123.456)) end)
+try(function() return #{}, next({}), rawlen({}), rawequal({}, {}) end)
+try(function() return utf8.char(0x10FFFF, 8364) end)
+try(function() return string.sub("", 1.5, -2) end)
+try(function() return math.ult(tonumber("0x7fffffffffffffff", 16), tonumber("hello world", 36)) end)

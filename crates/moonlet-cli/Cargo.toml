@@ -1,0 +1,18 @@
+[package]
+name = "moonlet-cli"
+description = "Runs a Lua file with moonlet, for tests and comparisons with C Lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "moonlet"
+path = "src/main.rs"
+
+[dependencies]
+moonlet = { path = "../moonlet" }
+
+[lints]
+workspace = true

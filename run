@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# One command for everything. It all runs inside Docker, so builds and tests
+# are the same on any machine and in CI.
+#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | profile <bench> | bench | check | shell
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Builds and tests run with no network and a read-only project folder.
+# Crates and the advisory database are downloaded first, by `fetch`,
+# whenever Cargo.lock has changed; downloading runs no crate code.
+in_net() { docker compose run --rm net "$@"; }
+fetch() {
+  docker compose build -q
+  # Cargo.lock is made or brought up to date first; that runs no crate code.
+  docker compose run --rm lock sh -c 'cargo metadata --locked --format-version 1 >/dev/null 2>&1 || cargo generate-lockfile'
+  in_net sh -c 'cargo fetch --locked && cargo deny fetch'
+  shasum Cargo.lock > .fetched-lock
+}
+in_docker() {
+  shasum -s -c .fetched-lock 2>/dev/null || fetch
+  docker compose run --rm dev "$@"
+}
+
+case "${1:-help}" in
+  test)  in_docker cargo test --workspace --all-features --locked ;;
+  # The API docs too, as docs.rs builds them: a broken link or tag fails.
+  lint)  in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo deny --log-level error --offline check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p moonlet --locked -q' ;;
+  fmt)   docker compose run --rm edit cargo fmt --all ;;
+  fetch) fetch ;;
+  # The official test suite, /opt/lua-tests in the image: which files pass,
+  # with the normal build (no test-only build).
+  suite) in_docker sh -c 'cargo build --release --locked -q -p moonlet-cli && scripts/suite.sh' ;;
+  # The same scripts run by moonlet and by lua5.4, outputs compared.
+  diff)  shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-cli && scripts/diff.sh "$@"' diff "$@" ;;
+  bench) in_docker cargo bench --workspace --locked ;;
+  # Generated programs run by moonlet and by lua5.4, outputs compared.
+  # Two builds, not one: built together, the runner would get the
+  # fuzzer's `coverage` feature (features are shared within one build).
+  gendiff) shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-fuzz && cargo build --release --locked -q -p moonlet-cli && scripts/gendiff.sh "$@"' gendiff "$@" ;;
+  # The fuzzer: ./run fuzz parse|run|api|pause [seconds]. Findings go to the
+  # cargo-target volume, /target/fuzz/<target>/findings.
+  fuzz)
+    target="${2:?parse, run or api}"; secs="${3:-60}"
+    in_docker sh -c "cargo build --release --locked -q -p moonlet-fuzz && /target/release/moonlet-fuzz $target --seconds $secs --seeds tests/diff --seeds tests/bench --seeds tests/fuzz --seeds /opt/lua-tests" ;;
+  # Runs fuzzer findings again with the fuzzer's limits: ./run replay <files in /target/fuzz>.
+  replay) shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-fuzz && /target/release/moonlet-fuzz replay "$@"' replay "$@" ;;
+  # Times each file of tests/bench with C Lua and with moonlet.
+  # A/B timing: the last commit against the working tree, interleaved,
+  # best of 7 (scripts/ab.sh), e.g. `./run ab fib loop`.
+  ab) shift; shasum -s -c .fetched-lock 2>/dev/null || fetch
+      git archive HEAD | docker compose run --rm -T dev bash -c 'rm -rf /tmp/head && mkdir -p /tmp/head && tar -x -C /tmp/head \
+        && (cd /tmp/head && cargo build --release --locked -q -p moonlet-cli --target-dir /target/head) \
+        && cargo build --release --locked -q -p moonlet-cli && scripts/ab.sh "$@"' ab "$@" ;;
+  speed) in_docker bash -c 'cargo build --release --locked -q -p moonlet-cli && scripts/speed.sh' ;;
+  # Instructions run (cachegrind), the last commit against the working tree,
+  # and C Lua: `./run count fib libcalls`. Exact, so it sees small changes.
+  count) shift; shasum -s -c .fetched-lock 2>/dev/null || fetch
+      git archive HEAD | docker compose run --rm -T dev bash -c 'rm -rf /tmp/head && mkdir -p /tmp/head && tar -x -C /tmp/head \
+        && (cd /tmp/head && cargo build --release --locked -q -p moonlet-cli --target-dir /target/head) \
+        && cargo build --release --locked -q -p moonlet-cli && scripts/count.sh "$@"' count "$@" ;;
+  # Where the time goes: ./run profile <bench name in tests/bench>.
+  profile)
+    name="${2:?name of a file in tests/bench, without .lua}"
+    shasum -s -c .fetched-lock 2>/dev/null || fetch
+    docker compose run --rm --cap-add PERFMON dev sh -c \
+      "cargo build --release --locked -q -p moonlet-cli && cd /tmp && \
+       perf record -q -F 4000 -o p.data /target/release/moonlet /work/tests/bench/$name.lua >/dev/null && \
+       perf report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40" ;;
+  shell) in_docker bash ;;
+  # Everything CI runs: also the comparisons with C Lua (the diff scripts,
+  # and 300 generated programs with a fixed seed, so a failure replays).
+  check) "$0" lint && "$0" test && "$0" suite && "$0" diff && "$0" gendiff 300 1 \
+         && "$0" replay tests/fuzz/*.lua ;;
+  *) sed -n '4p' "$0"; exit 1 ;;
+esac

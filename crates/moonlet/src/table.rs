@@ -1,0 +1,982 @@
+//! Tables: an array part for the keys 1..n and a hash part for the rest
+//! (manual §2.1, §3.4.7).
+//!
+//! The hash part is open addressing with linear probing. A key set to nil
+//! keeps its slot (a dead key) so `next` can go on from it during a
+//! traversal; dead keys are dropped when the part is rebuilt.
+
+use crate::heap::{Arena, LuaStr, Mem, MemoryError};
+use crate::number::float_to_int;
+use crate::value::{StrRef, TableRef, Value};
+
+#[derive(Clone, Copy)]
+struct Node {
+    /// `Nil` for an empty slot.
+    key: Value,
+    val: Value,
+}
+
+/// What passing over an empty slot counts as, in bytes read (see
+/// `Arena::work`): 64 slots a step.
+const SLOT_WORK: usize = 16;
+
+const EMPTY: Node = Node {
+    key: Value::Nil,
+    val: Value::Nil,
+};
+
+/// Why a key cannot be stored.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyError {
+    Nil,
+    NaN,
+    Memory,
+}
+
+impl From<MemoryError> for KeyError {
+    fn from(_: MemoryError) -> Self {
+        KeyError::Memory
+    }
+}
+
+pub(crate) struct Table {
+    arr: Vec<Value>,
+    nodes: Vec<Node>,
+    /// Slots of `nodes` holding a key, alive or dead.
+    used: usize,
+    pub meta: Option<TableRef>,
+    /// Bumped whenever entries move to other positions, so the collector
+    /// knows when a table it traces in parts must be traced again.
+    pub(crate) moves: u32,
+}
+
+/// A key as tables store it: floats with an integer value become integers.
+#[inline]
+fn normalize(key: Value) -> Value {
+    if let Value::Float(f) = key {
+        if let Some(i) = float_to_int(f) {
+            return Value::Int(i);
+        }
+    }
+    key
+}
+
+#[inline]
+fn mix(x: u64) -> u64 {
+    let x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^ (x >> 31)
+}
+
+/// The hash of a short string: interned, so its arena slot names it.
+#[inline(always)]
+fn short_hash(s: StrRef, seed: u64) -> u64 {
+    mix(u64::from(s.idx) ^ seed ^ 3)
+}
+
+impl Table {
+    pub(crate) fn with_capacity(
+        narr: usize,
+        nhash: usize,
+        mem: &mut Mem,
+    ) -> Result<Table, MemoryError> {
+        let nodes = if nhash == 0 {
+            0
+        } else {
+            (nhash * 4 / 3 + 1).next_power_of_two()
+        };
+        mem.charge(narr * size_of::<Value>() + nodes * size_of::<Node>())?;
+        // An array part of `narr` slots, as C Lua makes it: what `#` and
+        // `table.unpack` see when a constructor lists nils depends on it.
+        let mut arr = Vec::with_capacity(narr);
+        arr.resize(narr, Value::Nil);
+        Ok(Table {
+            arr,
+            nodes: vec![EMPTY; nodes],
+            used: 0,
+            meta: None,
+            moves: 0,
+        })
+    }
+
+    /// The bytes the table owns, for the memory count.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.arr.capacity() * size_of::<Value>() + self.nodes.len() * size_of::<Node>()
+    }
+
+    fn hash(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> u64 {
+        match key {
+            Value::Int(i) => mix(i as u64 ^ seed),
+            Value::Float(f) => mix(f.to_bits() ^ seed ^ 1),
+            Value::Bool(b) => mix(u64::from(b) ^ seed ^ 2),
+            Value::Str(s) => {
+                if s.is_long() {
+                    let long = strings.get(s.idx, s.generation());
+                    if !long.hashed() {
+                        strings.add_work(long.bytes.len());
+                    }
+                    long.hash(seed)
+                } else {
+                    short_hash(s, seed)
+                }
+            }
+            Value::Table(r) => mix((u64::from(r.idx) << 3 | 4) ^ seed),
+            Value::Closure(r) => mix((u64::from(r.idx) << 3 | 5) ^ seed),
+            Value::Native(r) => mix((u64::from(r.idx) << 3 | 6) ^ seed),
+            Value::Thread(r) => mix((u64::from(r.idx) << 3 | 7) ^ seed),
+            Value::Nil => 0,
+        }
+    }
+
+    fn key_eq(a: Value, b: Value, strings: &Arena<LuaStr>) -> bool {
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Float(x), Value::Float(y)) => x == y,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => {
+                x == y
+                    || (x.is_long() && y.is_long() && {
+                        let (x, y) = (
+                            strings.get(x.idx, x.generation()),
+                            strings.get(y.idx, y.generation()),
+                        );
+                        // A key found by its hash has the same one: mostly
+                        // the same bytes, read through and counted.
+                        x.bytes.len() == y.bytes.len() && {
+                            strings.add_work(x.bytes.len());
+                            x.bytes == y.bytes
+                        }
+                    })
+            }
+            (Value::Table(x), Value::Table(y)) => x == y,
+            (Value::Closure(x), Value::Closure(y)) => x == y,
+            (Value::Native(x), Value::Native(y)) => x == y,
+            (Value::Thread(x), Value::Thread(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    /// The slot of `key` in the hash part, if it is there (alive or dead).
+    fn find(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mask = self.nodes.len() - 1;
+        let mut i = self.hash(key, strings, seed) as usize & mask;
+        loop {
+            let node = &self.nodes[i];
+            if node.key.is_nil() {
+                return None;
+            }
+            // A dead entry's key (its value is nil) may be an object the
+            // collector has freed: it is compared by identity only, never
+            // by contents, as C Lua compares its dead keys.
+            let same = match (node.key, key) {
+                (Value::Str(x), Value::Str(y)) if node.val.is_nil() => x == y,
+                _ => Self::key_eq(node.key, key, strings),
+            };
+            if same {
+                return Some(i);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// The slot of short string `s`, alive or dead. Short strings are
+    /// interned, so each probe is one identity check, with no call: the
+    /// commonest lookup there is (fields, methods, globals).
+    #[inline(always)]
+    fn find_short(&self, s: StrRef, seed: u64) -> Option<usize> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return None;
+        }
+        let mask = n - 1;
+        let mut i = short_hash(s, seed) as usize & mask;
+        loop {
+            match self.nodes.get(i)?.key {
+                Value::Str(k) if k == s => return Some(i),
+                Value::Nil => return None,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    /// The slot of integer key `i` in the hash part, alive or dead: as
+    /// `find_short`, one comparison a probe and no call.
+    #[inline(always)]
+    fn find_int(&self, i: i64, seed: u64) -> Option<usize> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return None;
+        }
+        let mask = n - 1;
+        let mut j = mix(i as u64 ^ seed) as usize & mask;
+        loop {
+            match self.nodes.get(j)?.key {
+                Value::Int(k) if k == i => return Some(j),
+                Value::Nil => return None,
+                _ => j = (j + 1) & mask,
+            }
+        }
+    }
+
+    /// `t[s]` for a short string `s`, without metamethods.
+    #[inline(always)]
+    pub(crate) fn get_short(&self, s: StrRef, seed: u64) -> Value {
+        match self.find_short(s, seed) {
+            Some(i) => self.nodes[i].val,
+            None => Value::Nil,
+        }
+    }
+
+    /// `t[s] = v` when short string `s` is a key with a value already (so
+    /// no `__newindex`, no new slot); false otherwise.
+    #[inline(always)]
+    pub(crate) fn set_existing_short(&mut self, s: StrRef, v: Value, seed: u64) -> bool {
+        match self.find_short(s, seed) {
+            Some(i) if !self.nodes[i].val.is_nil() => {
+                self.nodes[i].val = v;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `t[s] = val` for a short string, in one probe: where the probe
+    /// for `s` ends at an empty slot is where it goes. False, with
+    /// nothing done, when the hash part must grow first (or has none).
+    #[inline(always)]
+    fn set_short(&mut self, s: StrRef, val: Value, seed: u64) -> bool {
+        let n = self.nodes.len();
+        if n == 0 {
+            return false;
+        }
+        let mask = n - 1;
+        let mut i = short_hash(s, seed) as usize & mask;
+        loop {
+            let Some(node) = self.nodes.get_mut(i) else {
+                return false;
+            };
+            match node.key {
+                Value::Str(k) if k == s => {
+                    node.val = val;
+                    return true;
+                }
+                Value::Nil => {
+                    if val.is_nil() {
+                        return true;
+                    }
+                    if (self.used + 1) * 4 > n * 3 {
+                        return false;
+                    }
+                    *node = Node {
+                        key: Value::Str(s),
+                        val,
+                    };
+                    self.used += 1;
+                    return true;
+                }
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    /// `t[key]` for the interpreter's fast path, with no call: a short
+    /// string key, an integer key (in either part). None for any other,
+    /// which `get` does (a long string's bytes the slow path also reads
+    /// and charges).
+    #[inline(always)]
+    pub(crate) fn get_hot(&self, key: Value, seed: u64) -> Option<Value> {
+        match key {
+            Value::Str(s) if !s.is_long() => Some(self.get_short(s, seed)),
+            Value::Int(i) if i >= 1 && (i as u64) <= self.arr.len() as u64 => {
+                Some(self.arr[(i - 1) as usize])
+            }
+            Value::Int(i) => Some(match self.find_int(i, seed) {
+                Some(j) => self.nodes[j].val,
+                None => Value::Nil,
+            }),
+            _ => None,
+        }
+    }
+
+    /// `t[key] = val` for the interpreter's fast path, with no call and no
+    /// allocation: into the array part (not an empty slot of a table with
+    /// a metatable, whose `__newindex` may apply); an append within the
+    /// array's capacity when the hash part has no key to move after it;
+    /// a short string key the table has, or a new one a table with no
+    /// metatable has room for. False, with nothing done, for anything
+    /// else, which `set` does.
+    #[inline(always)]
+    pub(crate) fn set_hot(&mut self, key: Value, val: Value, seed: u64) -> bool {
+        match key {
+            Value::Int(i) => {
+                let n = self.arr.len();
+                if i >= 1 && (i as u64) <= n as u64 {
+                    let empty = self.arr[(i - 1) as usize].is_nil();
+                    if empty && self.meta.is_some() {
+                        return false;
+                    }
+                    self.arr[(i - 1) as usize] = val;
+                    return true;
+                }
+                if i as u64 == n as u64 + 1
+                    && !val.is_nil()
+                    && self.meta.is_none()
+                    && self.used == 0
+                    && n < self.arr.capacity()
+                {
+                    self.arr.push(val);
+                    return true;
+                }
+                false
+            }
+            Value::Str(s) if !s.is_long() => {
+                self.set_existing_short(s, val, seed)
+                    || (self.meta.is_none() && self.set_short(s, val, seed))
+            }
+            _ => false,
+        }
+    }
+
+    /// `t[key]` without metamethods.
+    #[inline]
+    pub(crate) fn get(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> Value {
+        match key {
+            Value::Str(s) if !s.is_long() => self.get_short(s, seed),
+            Value::Int(i) => self.get_int(i, strings, seed),
+            Value::Float(f) => match float_to_int(f) {
+                Some(i) => self.get_int(i, strings, seed),
+                None => self.get_hash(key, strings, seed),
+            },
+            Value::Nil => Value::Nil,
+            _ => self.get_hash(key, strings, seed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_int(&self, i: i64, strings: &Arena<LuaStr>, seed: u64) -> Value {
+        if i >= 1 && (i as u64) <= self.arr.len() as u64 {
+            return self.arr[(i - 1) as usize];
+        }
+        self.get_hash(Value::Int(i), strings, seed)
+    }
+
+    /// `t[s]` for a string key, the commonest case.
+    #[inline]
+    pub(crate) fn get_str(&self, s: StrRef, strings: &Arena<LuaStr>, seed: u64) -> Value {
+        if s.is_long() {
+            self.get_hash(Value::Str(s), strings, seed)
+        } else {
+            self.get_short(s, seed)
+        }
+    }
+
+    fn get_hash(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> Value {
+        match self.find(key, strings, seed) {
+            Some(i) => self.nodes[i].val,
+            None => Value::Nil,
+        }
+    }
+
+    /// `t[key] = val` without metamethods.
+    pub(crate) fn set(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+        mem: &mut Mem,
+    ) -> Result<(), KeyError> {
+        let key = match normalize(key) {
+            Value::Nil => return Err(KeyError::Nil),
+            Value::Float(f) if f.is_nan() => return Err(KeyError::NaN),
+            key => key,
+        };
+        if let Value::Int(i) = key {
+            let n = self.arr.len();
+            if i >= 1 && (i as u64) <= n as u64 {
+                self.arr[(i - 1) as usize] = val;
+                return Ok(());
+            }
+            if i as u64 == n as u64 + 1 && !val.is_nil() {
+                return self.append(val, strings, seed, mem);
+            }
+        }
+        if let Value::Str(s) = key {
+            if !s.is_long() && self.set_short(s, val, seed) {
+                return Ok(());
+            }
+        }
+        if let Some(slot) = self.find(key, strings, seed) {
+            self.nodes[slot].val = val;
+            return Ok(());
+        }
+        if val.is_nil() {
+            return Ok(());
+        }
+        if (self.used + 1) * 4 > self.nodes.len() * 3 {
+            self.rehash(key, strings, seed, mem)?;
+            // The rehash may have made room in the array part for the key.
+            if let Value::Int(i) = key {
+                if i >= 1 && (i as u64) <= self.arr.len() as u64 {
+                    self.arr[(i - 1) as usize] = val;
+                    return Ok(());
+                }
+                if i as u64 == self.arr.len() as u64 + 1 {
+                    return self.append(val, strings, seed, mem);
+                }
+            }
+        }
+        self.insert_new(key, val, strings, seed);
+        Ok(())
+    }
+
+    /// Puts a key known to be absent into the hash part, which has room.
+    fn insert_new(&mut self, key: Value, val: Value, strings: &Arena<LuaStr>, seed: u64) {
+        let mask = self.nodes.len() - 1;
+        let mut i = self.hash(key, strings, seed) as usize & mask;
+        while !self.nodes[i].key.is_nil() {
+            i = (i + 1) & mask;
+        }
+        self.nodes[i] = Node { key, val };
+        self.used += 1;
+    }
+
+    /// `t[#arr + 1] = val`: grows the array part, then moves in the keys
+    /// that follow from the hash part.
+    fn append(
+        &mut self,
+        val: Value,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+        mem: &mut Mem,
+    ) -> Result<(), KeyError> {
+        self.reserve_arr(1, mem)?;
+        self.arr.push(val);
+        let key = Value::Int(self.arr.len() as i64);
+        if let Some(slot) = self.find(key, strings, seed) {
+            self.nodes[slot].val = Value::Nil;
+        }
+        if self.used > 0 {
+            loop {
+                let next = Value::Int(self.arr.len() as i64 + 1);
+                let Some(slot) = self.find(next, strings, seed) else {
+                    break;
+                };
+                let moved = self.nodes[slot].val;
+                if moved.is_nil() {
+                    break;
+                }
+                self.reserve_arr(1, mem)?;
+                self.nodes[slot].val = Value::Nil;
+                self.arr.push(moved);
+                self.moves = self.moves.wrapping_add(1);
+                crate::cov::hit_str("table: migrate");
+            }
+        }
+        Ok(())
+    }
+
+    /// Grows the array part to `n` slots, as C Lua does for a table
+    /// constructor's items (`luaH_resizearray`): new slots are nil, or take
+    /// the values of their keys from the hash part.
+    pub(crate) fn grow_array(
+        &mut self,
+        n: usize,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+        mem: &mut Mem,
+    ) -> Result<(), MemoryError> {
+        let old = self.arr.len();
+        if n <= old {
+            return Ok(());
+        }
+        self.reserve_arr(n - old, mem)?;
+        self.arr.resize(n, Value::Nil);
+        if self.used > 0 {
+            for k in old + 1..=n {
+                if let Some(slot) = self.find(Value::Int(k as i64), strings, seed) {
+                    let v = std::mem::replace(&mut self.nodes[slot].val, Value::Nil);
+                    if !v.is_nil() {
+                        self.arr[k - 1] = v;
+                    }
+                }
+            }
+        }
+        self.moves = self.moves.wrapping_add(1);
+        Ok(())
+    }
+
+    fn reserve_arr(&mut self, extra: usize, mem: &mut Mem) -> Result<(), MemoryError> {
+        let need = self.arr.len() + extra;
+        if need > self.arr.capacity() {
+            let before = self.arr.capacity();
+            let after = need.max(before * 2).max(4);
+            mem.resize(before, after, size_of::<Value>())?;
+            self.arr.reserve_exact(after - self.arr.len());
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the hash part for its live keys plus `extra`, choosing the
+    /// array part's size as the manual's tables need: the largest `n` such
+    /// that more than half of 1..n are in use.
+    fn rehash(
+        &mut self,
+        extra: Value,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+        mem: &mut Mem,
+    ) -> Result<(), KeyError> {
+        // nums[b]: integer keys k with 2^(b-1) < k <= 2^b.
+        let mut nums = [0usize; 65];
+        let count_int = |k: i64, nums: &mut [usize; 65]| {
+            if k >= 1 {
+                let b = 64 - ((k - 1) as u64).leading_zeros() as usize;
+                nums[b] += 1;
+            }
+        };
+        let mut total_int = 0;
+        for (i, v) in self.arr.iter().enumerate() {
+            if !v.is_nil() {
+                count_int(i as i64 + 1, &mut nums);
+                total_int += 1;
+            }
+        }
+        for node in &self.nodes {
+            if !node.key.is_nil() && !node.val.is_nil() {
+                if let Value::Int(k) = node.key {
+                    if k >= 1 {
+                        count_int(k, &mut nums);
+                        total_int += 1;
+                    }
+                }
+            }
+        }
+        if let Value::Int(k) = extra {
+            if k >= 1 {
+                count_int(k, &mut nums);
+                total_int += 1;
+            }
+        }
+        // The best array size.
+        let mut accumulated = 0;
+        let mut in_array = 0;
+        let mut size = 0usize;
+        for (b, &n) in nums.iter().enumerate() {
+            let two_b = 1usize << b.min(62);
+            if total_int <= two_b / 2 {
+                break;
+            }
+            accumulated += n;
+            if accumulated > two_b / 2 {
+                size = two_b;
+                in_array = accumulated;
+            }
+        }
+        let _ = in_array;
+        let new_arr_len = size.max(self.arr.len().min(size));
+        // Keys that stay in or go to the hash part.
+        let mut moved: Vec<Node> = Vec::new();
+        for node in &self.nodes {
+            if !node.key.is_nil() && !node.val.is_nil() {
+                moved.push(*node);
+            }
+        }
+        let mut arr_items: Vec<(usize, Value)> = Vec::new();
+        moved.retain(|node| match node.key {
+            Value::Int(k) if k >= 1 && (k as u64) <= new_arr_len as u64 => {
+                arr_items.push(((k - 1) as usize, node.val));
+                false
+            }
+            _ => true,
+        });
+        // Array entries beyond the new size go to the hash part.
+        let shrink_from = new_arr_len.min(self.arr.len());
+        for (i, v) in self.arr.iter().enumerate().skip(shrink_from) {
+            if !v.is_nil() {
+                moved.push(Node {
+                    key: Value::Int(i as i64 + 1),
+                    val: *v,
+                });
+            }
+        }
+        let hash_count = moved.len()
+            + usize::from(
+                !matches!(extra, Value::Int(k) if k >= 1 && (k as u64) <= new_arr_len as u64),
+            );
+        let new_nodes = if hash_count == 0 {
+            0
+        } else {
+            (hash_count * 4 / 3 + 1).next_power_of_two().max(4)
+        };
+        // Count the memory before changing anything.
+        let arr_cap = if new_arr_len > self.arr.capacity() {
+            new_arr_len
+        } else {
+            self.arr.capacity()
+        };
+        mem.resize(self.arr.capacity(), arr_cap, size_of::<Value>())?;
+        if let Err(e) = mem.resize(self.nodes.len(), new_nodes, size_of::<Node>()) {
+            mem.resize(arr_cap, self.arr.capacity(), size_of::<Value>())
+                .ok();
+            return Err(e.into());
+        }
+        // Rebuild.
+        crate::cov::hit_str("table: rehash");
+        self.moves = self.moves.wrapping_add(1);
+        self.arr.truncate(new_arr_len);
+        if new_arr_len > self.arr.len() {
+            self.arr.reserve_exact(arr_cap - self.arr.len());
+            self.arr.resize(new_arr_len, Value::Nil);
+        }
+        for (i, v) in arr_items {
+            self.arr[i] = v;
+        }
+        // Trailing nils in the array part are allowed; the border search
+        // handles them.
+        self.nodes = vec![EMPTY; new_nodes];
+        self.used = 0;
+        for node in moved {
+            self.insert_new(node.key, node.val, strings, seed);
+        }
+        Ok(())
+    }
+
+    /// `#t` for the interpreter's fast path, with no call: a border in
+    /// the array part, or its end when the hash part holds nothing. None
+    /// when the hash part must be asked, which `len` does.
+    #[inline(always)]
+    pub(crate) fn len_hot(&self) -> Option<i64> {
+        let n = self.arr.len();
+        if n > 0 && self.arr[n - 1].is_nil() {
+            // A border inside the array part. As C Lua (`luaH_getn`): the
+            // slot before the last first, then a binary search.
+            if n >= 2 && !self.arr[n - 2].is_nil() {
+                return Some(n as i64 - 1);
+            }
+            let (mut lo, mut hi) = (0usize, n);
+            while hi - lo > 1 {
+                let m = (lo + hi) / 2;
+                if self.arr[m - 1].is_nil() {
+                    hi = m;
+                } else {
+                    lo = m;
+                }
+            }
+            return Some(lo as i64);
+        }
+        (self.used == 0).then_some(n as i64)
+    }
+
+    /// `#t`: a border, as §3.4.7 defines it.
+    pub(crate) fn len(&self, strings: &Arena<LuaStr>, seed: u64) -> i64 {
+        if let Some(n) = self.len_hot() {
+            return n;
+        }
+        let n = self.arr.len();
+        if self
+            .get_hash(Value::Int(n as i64 + 1), strings, seed)
+            .is_nil()
+        {
+            return n as i64;
+        }
+        // Unbounded search in the hash part.
+        let mut lo = n as u64 + 1;
+        let mut hi = lo * 2;
+        loop {
+            if hi > i64::MAX as u64 / 2 {
+                // Pathological: fall back to a linear search.
+                let mut i = lo;
+                while !self.get_int(i as i64 + 1, strings, seed).is_nil() {
+                    i += 1;
+                }
+                return i as i64;
+            }
+            if self.get_int(hi as i64, strings, seed).is_nil() {
+                break;
+            }
+            lo = hi;
+            hi *= 2;
+        }
+        while hi - lo > 1 {
+            let m = (lo + hi) / 2;
+            if self.get_int(m as i64, strings, seed).is_nil() {
+                hi = m;
+            } else {
+                lo = m;
+            }
+        }
+        lo as i64
+    }
+
+    /// The entry after `key` in traversal order (`next`): `None` when
+    /// `key` is not in the table, `Some(None)` at the end.
+    pub(crate) fn next(
+        &self,
+        key: Value,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+    ) -> Option<Option<(Value, Value)>> {
+        let start = match normalize(key) {
+            Value::Nil => 0,
+            Value::Int(i) if i >= 1 && (i as u64) <= self.arr.len() as u64 => i as usize,
+            key => self.arr.len() + self.find(key, strings, seed)? + 1,
+        };
+        // Empty slots passed over are counted as work (see `Arena::work`):
+        // in a table mostly emptied, one call may pass over many.
+        let arr = self.arr.get(start..).unwrap_or(&[]);
+        if let Some(p) = arr.iter().position(|v| !v.is_nil()) {
+            strings.add_work(p * SLOT_WORK);
+            return Some(Some((Value::Int((start + p) as i64 + 1), arr[p])));
+        }
+        strings.add_work(arr.len() * SLOT_WORK);
+        let from = start.saturating_sub(self.arr.len());
+        let nodes = self.nodes.get(from..).unwrap_or(&[]);
+        let found = nodes
+            .iter()
+            .position(|node| !node.key.is_nil() && !node.val.is_nil());
+        strings.add_work(found.unwrap_or(nodes.len()) * SLOT_WORK);
+        Some(found.map(|p| (nodes[p].key, nodes[p].val)))
+    }
+
+    /// The positions of entries: the array part's, then the hash part's.
+    pub(crate) fn positions(&self) -> usize {
+        self.arr.len() + self.nodes.len()
+    }
+
+    /// The values the table holds, keys included, for the collector: for
+    /// about `max` entries from position `from` (the array part's, then the
+    /// hash part's), with the metatable at position 0. Dead entries keep
+    /// nothing alive: their keys are compared by identity and generation
+    /// only, so a freed key can never match a new object. Returns the
+    /// position to go on from, if the table is not done.
+    pub(crate) fn values_for_gc_part(
+        &self,
+        from: usize,
+        max: usize,
+        out: &mut Vec<Value>,
+    ) -> Option<usize> {
+        if from == 0 {
+            if let Some(m) = self.meta {
+                out.push(Value::Table(m));
+            }
+        }
+        let total = self.arr.len() + self.nodes.len();
+        let end = from.saturating_add(max).min(total);
+        let arr_end = end.min(self.arr.len());
+        if from < arr_end {
+            out.extend(
+                self.arr[from..arr_end]
+                    .iter()
+                    .copied()
+                    .filter(|v| !v.is_nil()),
+            );
+        }
+        let nodes_from = from.max(self.arr.len()) - self.arr.len();
+        let nodes_end = end.saturating_sub(self.arr.len());
+        if nodes_from < nodes_end {
+            for node in &self.nodes[nodes_from..nodes_end] {
+                if !node.val.is_nil() {
+                    out.push(node.key);
+                    out.push(node.val);
+                }
+            }
+        }
+        (end < total).then_some(end)
+    }
+
+    /// The live entries: the array part's (with integer keys), then the
+    /// hash part's.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
+        let arr = self
+            .arr
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_nil())
+            .map(|(i, v)| (Value::Int(i as i64 + 1), *v));
+        let hash = self
+            .nodes
+            .iter()
+            .filter(|n| !n.key.is_nil() && !n.val.is_nil())
+            .map(|n| (n.key, n.val));
+        arr.chain(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::Heap;
+
+    fn setup() -> (Heap, TableRef) {
+        let mut heap = Heap::new();
+        let t = heap.new_table(0, 0).unwrap();
+        (heap, t)
+    }
+
+    fn set(heap: &mut Heap, t: TableRef, k: Value, v: Value) {
+        let Heap {
+            tables,
+            strings,
+            mem,
+            seed,
+            ..
+        } = heap;
+        tables
+            .get_mut(t.idx, t.generation)
+            .set(k, v, strings, *seed, mem)
+            .unwrap();
+    }
+
+    fn get(heap: &Heap, t: TableRef, k: Value) -> Value {
+        heap.table(t).get(k, &heap.strings, heap.seed)
+    }
+
+    fn len(heap: &Heap, t: TableRef) -> i64 {
+        heap.table(t).len(&heap.strings, heap.seed)
+    }
+
+    #[test]
+    fn integer_and_string_keys() {
+        let (mut heap, t) = setup();
+        for i in 1..=100 {
+            set(&mut heap, t, Value::Int(i), Value::Int(i * 10));
+        }
+        let name = heap.new_str(b"name").unwrap();
+        set(&mut heap, t, Value::Str(name), Value::Bool(true));
+        let again = heap.new_str(b"name").unwrap();
+        assert!(matches!(
+            get(&heap, t, Value::Str(again)),
+            Value::Bool(true)
+        ));
+        assert!(matches!(get(&heap, t, Value::Int(50)), Value::Int(500)));
+        assert!(matches!(get(&heap, t, Value::Float(50.0)), Value::Int(500)));
+        assert!(get(&heap, t, Value::Float(50.5)).is_nil());
+        assert_eq!(len(&heap, t), 100);
+    }
+
+    #[test]
+    fn long_string_keys_compare_by_content() {
+        let (mut heap, t) = setup();
+        let long = vec![b'x'; 100];
+        let a = heap.new_str(&long).unwrap();
+        let b = heap.new_str(&long).unwrap();
+        assert_ne!(a, b);
+        set(&mut heap, t, Value::Str(a), Value::Int(1));
+        assert!(matches!(get(&heap, t, Value::Str(b)), Value::Int(1)));
+    }
+
+    #[test]
+    fn keys_fill_in_reverse_and_sparse() {
+        let (mut heap, t) = setup();
+        for i in (1..=64).rev() {
+            set(&mut heap, t, Value::Int(i), Value::Int(i));
+        }
+        assert_eq!(len(&heap, t), 64);
+        for i in 1..=64 {
+            assert!(matches!(get(&heap, t, Value::Int(i)), Value::Int(x) if x == i));
+        }
+        let (mut heap, t) = setup();
+        set(&mut heap, t, Value::Int(1_000_000), Value::Int(1));
+        set(&mut heap, t, Value::Int(-5), Value::Int(2));
+        set(&mut heap, t, Value::Int(1 << 31), Value::Int(3));
+        assert!(matches!(get(&heap, t, Value::Int(1 << 31)), Value::Int(3)));
+        assert_eq!(len(&heap, t), 0);
+    }
+
+    #[test]
+    fn border_rule() {
+        let (mut heap, t) = setup();
+        for i in 1..=10 {
+            set(&mut heap, t, Value::Int(i), Value::Int(i));
+        }
+        set(&mut heap, t, Value::Int(10), Value::Nil);
+        assert_eq!(len(&heap, t), 9);
+        set(&mut heap, t, Value::Int(5), Value::Nil);
+        let n = len(&heap, t);
+        assert!(n == 4 || n == 9, "{n}");
+    }
+
+    #[test]
+    fn bad_keys() {
+        let (mut heap, t) = setup();
+        let Heap {
+            tables,
+            strings,
+            mem,
+            seed,
+            ..
+        } = &mut heap;
+        let table = tables.get_mut(t.idx, t.generation);
+        assert_eq!(
+            table.set(Value::Nil, Value::Int(1), strings, *seed, mem),
+            Err(KeyError::Nil)
+        );
+        assert_eq!(
+            table.set(Value::Float(f64::NAN), Value::Int(1), strings, *seed, mem),
+            Err(KeyError::NaN)
+        );
+    }
+
+    #[test]
+    fn next_visits_everything_once_even_when_clearing() {
+        let (mut heap, t) = setup();
+        for i in 1..=20 {
+            set(&mut heap, t, Value::Int(i), Value::Int(i));
+            let k = heap.new_str(format!("k{i}").as_bytes()).unwrap();
+            set(&mut heap, t, Value::Str(k), Value::Int(i));
+        }
+        let mut seen = 0;
+        let mut key = Value::Nil;
+        while let Some(Some((k, _))) = heap.table(t).next(key, &heap.strings, heap.seed) {
+            seen += 1;
+            // Clearing the current field during a traversal is allowed.
+            set(&mut heap, t, k, Value::Nil);
+            key = k;
+        }
+        assert_eq!(seen, 40);
+        assert!(matches!(
+            heap.table(t).next(Value::Nil, &heap.strings, heap.seed),
+            Some(None)
+        ));
+        let missing = heap.new_str(b"missing").unwrap();
+        assert!(
+            heap.table(t)
+                .next(Value::Str(missing), &heap.strings, heap.seed)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn memory_is_counted_and_limited() {
+        let (mut heap, t) = setup();
+        let before = heap.mem.used;
+        for i in 1..=1000 {
+            set(&mut heap, t, Value::Int(i), Value::Int(i));
+        }
+        assert!(heap.mem.used >= before + 1000 * 16);
+        heap.mem.limit = heap.mem.used + 100;
+        let Heap {
+            tables,
+            strings,
+            mem,
+            seed,
+            ..
+        } = &mut heap;
+        let table = tables.get_mut(t.idx, t.generation);
+        let mut failed = false;
+        for i in 1001..=5000 {
+            if table
+                .set(Value::Int(i), Value::Int(i), strings, *seed, mem)
+                .is_err()
+            {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        assert!(heap.mem.used <= heap.mem.limit);
+    }
+}

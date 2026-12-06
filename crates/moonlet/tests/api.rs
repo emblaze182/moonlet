@@ -1,0 +1,1308 @@
+//! The embedding API: a server's use of it, and the limits a script must
+//! never get past.
+
+use moonlet::{Error, Function, Lua, LuaOptions, StdLib, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// A state as a server embeds it: three libraries, both limits.
+fn state() -> Lua {
+    let lua = Lua::new_with(
+        StdLib::STRING | StdLib::TABLE | StdLib::MATH,
+        LuaOptions::new(),
+    )
+    .unwrap();
+    lua.set_memory_limit(16 << 20).unwrap();
+    lua.set_step_limit(Some(200_000));
+    lua
+}
+
+/// A `log(text)` host function writing to a list.
+fn with_log(lua: &Lua) -> Rc<RefCell<Vec<String>>> {
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    let log = lua
+        .create_function(move |_, text: moonlet::String| {
+            sink.borrow_mut().push(text.to_string_lossy());
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("log", log).unwrap();
+    lines
+}
+
+#[test]
+fn handlers_get_their_arguments_and_keep_state_between_calls() {
+    let lua = state();
+    let lines = with_log(&lua);
+    lua.load(
+        r#"
+        local keys = {}
+        function on_key(call, leg, key, held_ms)
+          keys[call] = (keys[call] or "") .. key
+          log("key " .. call .. " " .. tostring(leg) .. " " .. key .. " " .. held_ms .. " " .. keys[call])
+        end
+        "#,
+    )
+    .set_name("script.lua")
+    .exec()
+    .unwrap();
+    let handler: Function = lua.globals().get("on_key").unwrap();
+    for (key, held) in [(b"4", 100u32), (b"2", 20)] {
+        let key = lua.create_string(key).unwrap();
+        handler
+            .call::<()>((Some(42i64), None::<i64>, key, held))
+            .unwrap();
+    }
+    assert_eq!(
+        *lines.borrow(),
+        ["key 42 nil 4 100 4", "key 42 nil 2 20 42"]
+    );
+}
+
+#[test]
+fn host_functions_take_typed_arguments_and_byte_strings() {
+    let lua = state();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    let word = lua
+        .create_function(
+            move |_, (to, call, leg, text): (String, Option<i64>, Option<i64>, moonlet::String)| {
+                sink.borrow_mut()
+                    .push((to, call, leg, text.as_bytes().to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    lua.globals().set("word", word).unwrap();
+    lua.load(r#"word("tones", 7, nil, "\0\255bytes") word("x", nil, 2, 3.5)"#)
+        .exec()
+        .unwrap();
+    assert_eq!(
+        *seen.borrow(),
+        [
+            ("tones".to_string(), Some(7), None, b"\0\xffbytes".to_vec()),
+            ("x".to_string(), None, Some(2), b"3.5".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn a_host_function_returns_values_and_errors() {
+    let lua = state();
+    let div = lua
+        .create_function(|_, (a, b): (i64, i64)| {
+            if b == 0 {
+                return Err(Error::runtime("division by zero"));
+            }
+            Ok((a / b, a % b))
+        })
+        .unwrap();
+    lua.globals().set("div", div).unwrap();
+    let (q, r): (i64, i64) = lua.load("return div(17, 5)").eval().unwrap();
+    assert_eq!((q, r), (3, 2));
+    let caught: String = lua
+        .load("local ok, e = pcall(div, 1, 0) return e")
+        .eval()
+        .unwrap();
+    assert!(caught.contains("division by zero"), "{caught}");
+    let err = lua.load("div(1, 0)").exec().unwrap_err();
+    assert!(err.to_string().contains("division by zero"), "{err}");
+}
+
+#[test]
+fn a_host_function_can_call_back_into_lua() {
+    let lua = state();
+    let apply = lua
+        .create_function(|_, (f, x): (Function, i64)| f.call::<i64>(x * 2))
+        .unwrap();
+    lua.globals().set("apply", apply).unwrap();
+    let r: i64 = lua
+        .load("return apply(function(v) return v + 1 end, 20)")
+        .eval()
+        .unwrap();
+    assert_eq!(r, 41);
+}
+
+#[test]
+fn a_syntax_error_names_the_chunk_and_line() {
+    let lua = state();
+    let err = lua
+        .load("local x = 1\nfunction on_key(")
+        .set_name("bad.lua")
+        .exec()
+        .unwrap_err();
+    let Error::SyntaxError {
+        message,
+        incomplete_input,
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    assert_eq!(
+        message,
+        "[string \"bad.lua\"]:2: <name> or '...' expected near <eof>"
+    );
+    assert!(incomplete_input);
+    // C Lua's other chunk names.
+    let err = lua.load("x =").set_name("=stdin").exec().unwrap_err();
+    assert!(err.to_string().contains("stdin:1:"), "{err}");
+}
+
+#[test]
+fn errors_stop_a_handler_and_the_next_call_works() {
+    let lua = state();
+    let lines = with_log(&lua);
+    lua.load(
+        r#"
+        local calls = 0
+        function handler()
+          calls = calls + 1
+          if calls == 1 then
+            error("oops")
+          elseif calls == 2 then
+            while true do end
+          elseif calls == 3 then
+            local hog = {}
+            while true do hog[#hog + 1] = string.rep("x", 1000000) end
+          elseif calls == 4 then
+            local function f() return 1 + f() end
+            f()
+          end
+          log("fine " .. calls)
+        end
+        "#,
+    )
+    .set_name("handler.lua")
+    .exec()
+    .unwrap();
+    let handler: Function = lua.globals().get("handler").unwrap();
+    let e1 = handler.call::<()>(()).unwrap_err();
+    assert!(e1.to_string().contains("handler.lua\"]:6: oops"), "{e1}");
+    let e2 = handler.call::<()>(()).unwrap_err();
+    assert!(matches!(e2, Error::StepLimit), "{e2:?}");
+    assert!(e2.to_string().contains("too many steps"));
+    let e3 = handler.call::<()>(()).unwrap_err();
+    assert!(matches!(e3, Error::MemoryError(_)), "{e3:?}");
+    assert!(e3.to_string().contains("memory"));
+    let e4 = handler.call::<()>(()).unwrap_err();
+    // Endless recursion: whichever limit comes first stops it.
+    assert!(
+        e4.to_string().contains("stack overflow")
+            || matches!(e4, Error::MemoryError(_) | Error::StepLimit),
+        "{e4:?}"
+    );
+    handler.call::<()>(()).unwrap();
+    assert_eq!(*lines.borrow(), ["fine 5"]);
+    // The garbage of the failed calls is collectable.
+    lua.gc_collect().unwrap();
+    assert!(lua.used_memory() < 4 << 20, "{}", lua.used_memory());
+}
+
+#[test]
+fn pcall_cannot_catch_the_step_limit() {
+    let lua = state();
+    let err = lua
+        .load("while true do pcall(function() while true do end end) end")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+}
+
+#[test]
+fn pcall_catches_memory_errors_and_the_state_recovers() {
+    let lua = state();
+    let r: (bool, String) = lua
+        .load("local t = {} return pcall(function() while true do t[#t+1] = string.rep('y', 100000) end end)")
+        .eval()
+        .unwrap();
+    assert_eq!(r, (false, "not enough memory".to_string()));
+    let n: i64 = lua
+        .load("local t = {} for i = 1, 1000 do t[i] = i end return #t")
+        .eval()
+        .unwrap();
+    assert_eq!(n, 1000);
+}
+
+#[test]
+fn a_huge_rep_is_refused_before_it_is_built() {
+    let lua = state();
+    let err = lua
+        .load("return string.rep('x', 1 << 40)")
+        .exec()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("too large") || matches!(err, Error::MemoryError(_)),
+        "{err}"
+    );
+    let err = lua
+        .load("return string.rep('x', 100000000)")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(err, Error::MemoryError(_)), "{err:?}");
+}
+
+#[test]
+fn deeply_nested_source_is_refused_cleanly() {
+    let lua = state();
+    for src in [
+        format!("return {}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+        format!("x = {}", "{".repeat(100_000)),
+        "do ".repeat(100_000),
+        format!("return {}1", "- ".repeat(100_000)),
+        format!("return 'a'{}", " .. 'a'".repeat(100_000)),
+    ] {
+        let err = lua.load(src).exec().unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+    // Long flat chains are fine.
+    let n: i64 = lua
+        .load(format!("return 0{}", " + 1".repeat(100_000)))
+        .eval()
+        .unwrap();
+    assert_eq!(n, 100_000);
+}
+
+#[test]
+fn deep_recursion_is_a_lua_error_without_a_memory_limit() {
+    let lua = Lua::new();
+    let err = lua
+        .load("local function f(n) return 1 + f(n + 1) end return f(1)")
+        .exec()
+        .unwrap_err();
+    assert!(err.to_string().contains("stack overflow"), "{err}");
+    let ok: bool = lua
+        .load("local function f() return f() end local ok = pcall(function() local function g() return 1 + g() end g() end) return not ok")
+        .eval()
+        .unwrap();
+    assert!(ok);
+}
+
+#[test]
+fn host_calls_nest_to_a_limit() {
+    let lua = Lua::new();
+    let again = lua
+        .create_function(|lua, ()| {
+            let f: Function = lua.globals().get("recurse")?;
+            f.call::<()>(())
+        })
+        .unwrap();
+    lua.globals().set("again", again).unwrap();
+    lua.load("function recurse() again() end").exec().unwrap();
+    let err = lua.load("recurse()").exec().unwrap_err();
+    assert!(err.to_string().contains("C stack overflow"), "{err}");
+    // And the state still works.
+    let x: i64 = lua.load("return 1 + 1").eval().unwrap();
+    assert_eq!(x, 2);
+}
+
+#[test]
+fn a_table_with_2_to_the_31_as_a_key() {
+    let lua = state();
+    let v: i64 = lua
+        .load("local t = {} t[1 << 31] = 5 t[2^31] = 6 return t[1 << 31] + #t")
+        .eval()
+        .unwrap();
+    assert_eq!(v, 6);
+}
+
+#[test]
+fn globals_can_be_read_written_and_removed() {
+    let lua = state();
+    let g = lua.globals();
+    for name in ["load", "collectgarbage"] {
+        g.set(name, Value::Nil).unwrap();
+    }
+    lua.load("on_word = function() end on_key = 5")
+        .exec()
+        .unwrap();
+    assert!(g.get::<Option<Function>>("on_word").unwrap().is_some());
+    assert!(g.get::<Option<Function>>("missing").unwrap().is_none());
+    assert!(g.get::<Option<Function>>("on_key").is_err());
+    let has: bool = lua
+        .load("return load == nil and io == nil and os == nil and coroutine == nil")
+        .eval()
+        .unwrap();
+    assert!(has);
+}
+
+#[test]
+fn the_libraries_a_server_uses() {
+    let lua = state();
+    let s: String = lua
+        .load(r#"return string.upper("ok") .. " " .. math.floor(2.5) .. " " .. table.concat({1, 2}, ",")"#)
+        .eval()
+        .unwrap();
+    assert_eq!(s, "OK 2 1,2");
+}
+
+#[test]
+fn memory_is_counted_for_what_the_host_creates_too() {
+    let lua = state();
+    let before = lua.used_memory();
+    let s = lua.create_string(vec![b'z'; 1_000_000]).unwrap();
+    assert!(lua.used_memory() >= before + 1_000_000);
+    assert_eq!(s.as_bytes().len(), 1_000_000);
+    lua.set_memory_limit(lua.used_memory() + 1000).unwrap();
+    assert!(matches!(
+        lua.create_string(vec![b'z'; 2000]),
+        Err(Error::MemoryError(_))
+    ));
+}
+
+#[test]
+fn dropping_handles_frees_their_values() {
+    let lua = Lua::new();
+    lua.gc_collect().unwrap();
+    let base = lua.used_memory();
+    for _ in 0..100 {
+        let t = lua.create_table().unwrap();
+        t.set(1, lua.create_string(vec![b'q'; 10_000]).unwrap())
+            .unwrap();
+    }
+    lua.gc_collect().unwrap();
+    assert!(
+        lua.used_memory() < base + 100_000,
+        "{} vs {base}",
+        lua.used_memory()
+    );
+}
+
+#[test]
+fn warnings_reach_the_host_while_they_are_on() {
+    let lua = state();
+    let got = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = got.clone();
+    lua.set_warning_function(move |msg| sink.borrow_mut().push(msg.to_string()));
+    lua.load(
+        r#"
+        warn("not seen: warnings start off")
+        warn("@on")
+        warn("two ", "pieces")
+        setmetatable({}, {__gc = function() error("in a finalizer") end})
+        collectgarbage()
+        warn("@off")
+        warn("not seen either")
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let got = got.borrow();
+    assert_eq!(got[0], "two pieces");
+    assert!(got[1].starts_with("error in __gc ("), "{got:?}");
+    assert!(got[1].contains("in a finalizer"), "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?}");
+}
+
+#[test]
+fn finalizers_stay_within_the_limits() {
+    // A finalizer that never ends is stopped by the step limit, which no
+    // finalizer can catch.
+    let lua = state();
+    lua.set_step_limit(Some(1_000_000));
+    let e = lua
+        .load("setmetatable({}, {__gc = function() while true do end end}) collectgarbage() local x = {}")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(e, Error::StepLimit), "{e:?}");
+
+    // One that runs out of memory fails as any finalizer does: a warning,
+    // and the script goes on.
+    let lua = state();
+    let got = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = got.clone();
+    lua.set_warning_function(move |msg| sink.borrow_mut().push(msg.to_string()));
+    lua.set_memory_limit(lua.used_memory() + (4 << 20)).unwrap();
+    let done: bool = lua
+        .load(
+            r#"
+            warn("@on")
+            setmetatable({}, {__gc = function() local s = string.rep("x", 1 << 30) end})
+            collectgarbage()
+            local t = {}
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(done);
+    assert!(
+        got.borrow().iter().any(|m| m.starts_with("error in __gc")),
+        "{:?}",
+        got.borrow()
+    );
+}
+
+// ---- closing a state ----
+
+/// A state whose warnings land in the returned list.
+fn warned_state() -> (Lua, Rc<RefCell<Vec<String>>>) {
+    let lua = state();
+    let got = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = got.clone();
+    lua.set_warning_function(move |msg| sink.borrow_mut().push(msg.to_string()));
+    lua.set_warnings(true);
+    (lua, got)
+}
+
+#[test]
+fn close_runs_every_finalizer_once_the_last_registered_first() {
+    let (lua, warnings) = warned_state();
+    lua.load(
+        r#"
+        log = {}
+        local function fin(name)
+          return {__gc = function() log[#log + 1] = name end}
+        end
+        kept = setmetatable({}, fin("global"))
+        local inner = setmetatable({}, fin("inner"))
+        holder = {inner}
+        setmetatable({}, fin("garbage"))
+        setmetatable({}, {__gc = function() error("fails") end})
+        late = setmetatable({}, fin("last"))
+        -- Registered during the close: not run, as in C Lua.
+        setmetatable({}, {__gc = function()
+          setmetatable({}, fin("too late"))
+          log[#log + 1] = "first"
+        end})
+        "#,
+    )
+    .exec()
+    .unwrap();
+    lua.close().unwrap();
+    let log: moonlet::Table = lua.globals().get("log").unwrap();
+    let names: Vec<String> = (1..=log.raw_len())
+        .map(|i| log.get::<String>(i as i64).unwrap())
+        .collect();
+    assert_eq!(names, ["first", "last", "garbage", "inner", "global"]);
+    let warnings = warnings.borrow();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("error in __gc (") && warnings[0].contains("fails"));
+    // Twice is harmless: nothing is left to run.
+    lua.close().unwrap();
+    assert_eq!(log.raw_len(), 5);
+}
+
+#[test]
+fn a_closed_state_refuses_calls() {
+    let lua = state();
+    let f: Function = lua.load("return function() return 1 end").eval().unwrap();
+    let mut call = f.start(()).unwrap();
+    lua.close().unwrap();
+    assert!(matches!(
+        lua.load("return 1").exec(),
+        Err(Error::StateUnavailable(_))
+    ));
+    assert!(matches!(f.call::<i64>(()), Err(Error::StateUnavailable(_))));
+    assert!(matches!(
+        call.resume((), None),
+        Err(Error::StateUnavailable(_))
+    ));
+    // Values can still be read.
+    lua.globals().set("x", 5).unwrap();
+    assert_eq!(lua.globals().get::<i64>("x").unwrap(), 5);
+}
+
+#[test]
+fn close_stays_within_the_step_limit_and_goes_on_when_called_again() {
+    let (lua, _) = warned_state();
+    lua.load(
+        r#"
+        done = 0
+        a = setmetatable({}, {__gc = function() done = done + 1 end})
+        b = setmetatable({}, {__gc = function() while true do end end})
+        c = setmetatable({}, {__gc = function() done = done + 1 end})
+        "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(matches!(lua.close(), Err(Error::StepLimit)));
+    assert_eq!(lua.globals().get::<i64>("done").unwrap(), 1);
+    lua.close().unwrap();
+    assert_eq!(lua.globals().get::<i64>("done").unwrap(), 2);
+}
+
+#[test]
+fn finalizers_run_by_close_are_finalizers() {
+    // `collectgarbage` does nothing in them, and they cannot yield.
+    let lua = Lua::new();
+    let got = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = got.clone();
+    lua.set_warning_function(move |msg| sink.borrow_mut().push(msg.to_string()));
+    lua.set_warnings(true);
+    lua.load(
+        r#"
+        gc_result = "not run"
+        x = setmetatable({}, {__gc = function() gc_result = collectgarbage() end})
+        y = setmetatable({}, {__gc = function() coroutine.yield() end})
+        "#,
+    )
+    .exec()
+    .unwrap();
+    lua.close().unwrap();
+    assert!(lua.globals().get::<Value>("gc_result").unwrap().is_nil());
+    let got = got.borrow();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("yield"), "{got:?}");
+}
+
+#[test]
+fn close_is_refused_from_inside_a_call() {
+    let lua = state();
+    let close = lua
+        .create_function(|lua, ()| Ok(lua.close().is_err()))
+        .unwrap();
+    lua.globals().set("close", close).unwrap();
+    assert!(lua.load("return close()").eval::<bool>().unwrap());
+    assert_eq!(lua.load("return 2").eval::<i64>().unwrap(), 2);
+}
+
+// ---- calls that pause and resume ----
+
+fn lua_with_wait() -> Lua {
+    let lua = Lua::new();
+    lua.globals()
+        .set("wait", lua.yield_function().unwrap())
+        .unwrap();
+    lua
+}
+
+fn run_to_end(call: &mut moonlet::Call, slice: Option<u64>) -> (u32, moonlet::MultiValue) {
+    let mut pauses = 0;
+    loop {
+        match call.resume((), slice).unwrap() {
+            moonlet::Poll::Done(v) => return (pauses, v),
+            moonlet::Poll::Paused => pauses += 1,
+            moonlet::Poll::Yielded(v) => panic!("yielded {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_call_waits_for_the_host_and_goes_on() {
+    let lua = lua_with_wait();
+    let handler: Function = lua
+        .load(
+            r#"
+            return function(name)
+              local log = {}
+              for i = 1, 3 do
+                local event = wait("ready " .. i)
+                log[#log + 1] = name .. ":" .. event
+              end
+              return table.concat(log, ",")
+            end
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let mut call = handler.start("h").unwrap();
+    let mut asked = Vec::new();
+    let mut reply: Option<std::string::String> = None;
+    let done = loop {
+        let values = match &reply {
+            Some(r) => {
+                moonlet::MultiValue::from_vec(vec![Value::String(lua.create_string(r).unwrap())])
+            }
+            None => moonlet::MultiValue::new(),
+        };
+        match call.resume(values, None).unwrap() {
+            moonlet::Poll::Yielded(v) => {
+                let Value::String(s) = &v[0] else { panic!() };
+                asked.push(s.to_string_lossy());
+                reply = Some(format!("e{}", asked.len()));
+            }
+            moonlet::Poll::Done(v) => break v,
+            moonlet::Poll::Paused => panic!("no slice was given"),
+        }
+    };
+    assert_eq!(asked, ["ready 1", "ready 2", "ready 3"]);
+    let Value::String(s) = &done[0] else { panic!() };
+    assert_eq!(s.to_string_lossy(), "h:e1,h:e2,h:e3");
+    assert!(call.is_done());
+    assert!(call.resume((), None).is_err());
+}
+
+#[test]
+fn a_call_runs_a_slice_of_steps_at_a_time() {
+    let lua = Lua::new();
+    // A loop, and recursion with no loop: both pause.
+    let f: Function = lua
+        .load("return function(n) local s = 0 for i = 1, n do s = s + i end return s end")
+        .eval()
+        .unwrap();
+    let mut call = f.start(1_000_000).unwrap();
+    let (pauses, v) = run_to_end(&mut call, Some(10_000));
+    assert!(pauses > 50, "{pauses}");
+    assert!(
+        matches!(v[0], Value::Integer(500_000_500_000)),
+        "{:?}",
+        v[0]
+    );
+
+    let fib: Function = lua
+        .load("local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end return fib")
+        .eval()
+        .unwrap();
+    let mut call = fib.start(22).unwrap();
+    let (pauses, v) = run_to_end(&mut call, Some(5_000));
+    assert!(pauses > 10, "{pauses}");
+    assert!(matches!(v[0], Value::Integer(17711)), "{:?}", v[0]);
+}
+
+#[test]
+fn the_state_serves_other_calls_while_one_waits() {
+    let lua = lua_with_wait();
+    let f: Function = lua
+        .load("return function(k) counter = (counter or 0) + 1 local v = wait() return k .. v .. counter end")
+        .eval()
+        .unwrap();
+    let mut a = f.start("a").unwrap();
+    let mut b = f.start("b").unwrap();
+    assert!(matches!(
+        a.resume((), None).unwrap(),
+        moonlet::Poll::Yielded(_)
+    ));
+    assert!(matches!(
+        b.resume((), None).unwrap(),
+        moonlet::Poll::Yielded(_)
+    ));
+    // Plain calls meanwhile.
+    let two: i64 = lua.load("return 1 + 1").eval().unwrap();
+    assert_eq!(two, 2);
+    let rb = b.resume("x", None).unwrap();
+    let ra = a.resume("y", None).unwrap();
+    let text = |p: moonlet::Poll| match p {
+        moonlet::Poll::Done(v) => match &v[0] {
+            Value::String(s) => s.to_string_lossy(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text(rb), "bx2");
+    assert_eq!(text(ra), "ay2");
+}
+
+#[test]
+fn a_call_keeps_to_the_limits_and_ends_on_errors() {
+    let lua = lua_with_wait();
+    lua.set_step_limit(Some(50_000));
+    let spin: Function = lua
+        .load("return function() while true do end end")
+        .eval()
+        .unwrap();
+    let mut call = spin.start(()).unwrap();
+    // Slices pause it; the step limit still ends each resume's run.
+    assert!(matches!(
+        call.resume((), Some(1000)).unwrap(),
+        moonlet::Poll::Paused
+    ));
+    let e = call.resume((), None).unwrap_err();
+    assert!(matches!(e, Error::StepLimit), "{e:?}");
+    assert!(call.is_done());
+
+    lua.set_step_limit(None);
+    let closing: Function = lua
+        .load(
+            r#"
+            return function()
+              local x <close> = setmetatable({}, {__close = function(_, err) closed = err end})
+              wait()
+              error("boom", 0)
+            end
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let mut call = closing.start(()).unwrap();
+    assert!(matches!(
+        call.resume((), None).unwrap(),
+        moonlet::Poll::Yielded(_)
+    ));
+    let e = call.resume((), None).unwrap_err();
+    assert!(e.to_string().contains("boom"), "{e}");
+    let closed: std::string::String = lua.globals().get("closed").unwrap();
+    assert_eq!(closed, "boom");
+
+    lua.set_memory_limit(lua.used_memory() + (2 << 20)).unwrap();
+    let hog: Function = lua
+        .load("return function() local t = {} for i = 1, 1e8 do t[i] = i end end")
+        .eval()
+        .unwrap();
+    let mut call = hog.start(()).unwrap();
+    let e = loop {
+        match call.resume((), Some(100_000)) {
+            Ok(moonlet::Poll::Paused) => continue,
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, Error::MemoryError(_)), "{e:?}");
+}
+
+#[test]
+fn only_the_host_resumes_a_paused_call() {
+    let lua = lua_with_wait();
+    let f: Function = lua
+        .load(
+            r#"
+            return function()
+              me = coroutine.running()
+              for i = 1, 1e6 do end
+              return "finished"
+            end
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let mut call = f.start(()).unwrap();
+    assert!(matches!(
+        call.resume((), Some(1000)).unwrap(),
+        moonlet::Poll::Paused
+    ));
+    let (ok, msg, status): (bool, std::string::String, std::string::String) = lua
+        .load("local ok, msg = coroutine.resume(me) return ok, msg, coroutine.status(me)")
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(msg.contains("non-suspended"), "{msg}");
+    assert_eq!(status, "normal");
+    let (_, v) = run_to_end(&mut call, None);
+    let Value::String(s) = &v[0] else { panic!() };
+    assert_eq!(s.to_string_lossy(), "finished");
+
+    // A host function's callback cannot yield: the host function would
+    // have to wait on the Rust stack.
+    let host = lua
+        .create_function(|lua, ()| lua.load("wait()").exec())
+        .unwrap();
+    lua.globals().set("host", host).unwrap();
+    let g: Function = lua.load("return function() host() end").eval().unwrap();
+    let mut call = g.start(()).unwrap();
+    let e = call.resume((), None).unwrap_err();
+    assert!(e.to_string().contains("yield"), "{e}");
+}
+
+#[test]
+fn a_slice_ending_in_a_coroutine_pauses_back_in_the_call() {
+    let lua = lua_with_wait();
+    let f: Function = lua
+        .load(
+            r#"
+            return function()
+              local co = coroutine.wrap(function()
+                local s = 0
+                for i = 1, 200000 do s = s + i end
+                coroutine.yield(s)
+              end)
+              local got = co()
+              for i = 1, 100000 do end
+              return got
+            end
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let mut call = f.start(()).unwrap();
+    let (pauses, v) = run_to_end(&mut call, Some(10_000));
+    assert!(pauses > 0);
+    assert!(matches!(v[0], Value::Integer(20_000_100_000)), "{:?}", v[0]);
+}
+
+// ---- coroutines driven by the host (mlua's Thread) ----
+
+#[test]
+fn a_thread_waits_for_events_as_the_first_users_calls_do() {
+    use moonlet::{MultiValue, ThreadStatus};
+    let lua = Lua::new_with(StdLib::STRING | StdLib::COROUTINE, LuaOptions::new()).unwrap();
+    let said = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = said.clone();
+    let say = lua
+        .create_function(move |_, text: moonlet::String| {
+            sink.borrow_mut().push(text.to_string_lossy());
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("say", say).unwrap();
+    lua.load(
+        r#"
+        function on_call(call)
+          say("ringing " .. call.number)
+          local answered = coroutine.yield("answer")
+          if not answered then return end
+          local ok, key = pcall(coroutine.yield, "word", "keys", 2)
+          say("key " .. key)
+          coroutine.yield("sleep", 250)
+          return "done"
+        end
+        "#,
+    )
+    .set_name("calls.lua")
+    .exec()
+    .unwrap();
+    let on_call: Function = lua.globals().get("on_call").unwrap();
+    let call = lua.create_table().unwrap();
+    call.set("number", 42).unwrap();
+    let thread = lua.create_thread(on_call).unwrap();
+    assert_eq!(thread.status(), ThreadStatus::Resumable);
+    let (what, a, b, c): (Value, Value, Value, Value) = thread
+        .resume(MultiValue::from_vec(vec![Value::Table(call)]))
+        .unwrap();
+    assert!(matches!(&what, Value::String(s) if s.to_string_lossy() == "answer"));
+    assert!(a.is_nil() && b.is_nil() && c.is_nil());
+    assert_eq!(thread.status(), ThreadStatus::Resumable);
+    let (what, from, leg): (String, String, i64) = thread.resume(true).unwrap();
+    assert_eq!((what.as_str(), from.as_str(), leg), ("word", "keys", 2));
+    let (what, ms): (String, i64) = thread.resume("5").unwrap();
+    assert_eq!((what.as_str(), ms), ("sleep", 250));
+    let done: String = thread.resume(()).unwrap();
+    assert_eq!(done, "done");
+    assert_eq!(thread.status(), ThreadStatus::Finished);
+    assert_eq!(*said.borrow(), ["ringing 42", "key 5"]);
+    // A dead coroutine cannot go on.
+    assert!(thread.resume::<()>(()).is_err());
+}
+
+#[test]
+fn a_thread_that_fails_or_overruns_is_dead_and_the_state_goes_on() {
+    use moonlet::ThreadStatus;
+    let lua = Lua::new_with(
+        StdLib::STRING | StdLib::TABLE | StdLib::COROUTINE,
+        LuaOptions::new(),
+    )
+    .unwrap();
+    lua.set_memory_limit(lua.used_memory() + (8 << 20)).unwrap();
+    lua.set_step_limit(Some(100_000));
+    lua.load(
+        r#"
+        function fails() coroutine.yield(1) error("broken") end
+        function spins() while true do end end
+        function grows() local t = {} while true do t[#t + 1] = string.rep("x", 100000) end end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let fails = lua
+        .create_thread(lua.globals().get("fails").unwrap())
+        .unwrap();
+    assert_eq!(fails.resume::<i64>(()).unwrap(), 1);
+    match fails.resume::<()>(()) {
+        Err(Error::RuntimeError(msg)) => assert!(msg.ends_with("broken"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fails.status(), ThreadStatus::Error);
+    // The step limit holds per resume, and pcall inside cannot catch it.
+    let spins = lua
+        .create_thread(lua.globals().get("spins").unwrap())
+        .unwrap();
+    assert!(matches!(spins.resume::<()>(()), Err(Error::StepLimit)));
+    let grows = lua
+        .create_thread(lua.globals().get("grows").unwrap())
+        .unwrap();
+    assert!(matches!(grows.resume::<()>(()), Err(Error::MemoryError(_))));
+    // And then a normal call works.
+    assert_eq!(lua.load("return 1 + 1").eval::<i64>().unwrap(), 2);
+}
+
+#[test]
+fn a_thread_from_a_script_and_back() {
+    use moonlet::ThreadStatus;
+    let lua = Lua::new();
+    let co: moonlet::Thread = lua
+        .load("return coroutine.create(function(a, b) local c = coroutine.yield(a + b) return c * 2 end)")
+        .eval()
+        .unwrap();
+    assert_eq!(co.resume::<i64>((1, 2)).unwrap(), 3);
+    lua.globals().set("co", co.clone()).unwrap();
+    assert_eq!(
+        lua.load("return coroutine.status(co)")
+            .eval::<String>()
+            .unwrap(),
+        "suspended"
+    );
+    assert_eq!(co.resume::<i64>(21).unwrap(), 42);
+    assert_eq!(co.status(), ThreadStatus::Finished);
+    assert_eq!(
+        lua.load("return coroutine.status(co)")
+            .eval::<String>()
+            .unwrap(),
+        "dead"
+    );
+}
+
+// ---- more of mlua's shape: tables from and to the host, values ----
+
+#[test]
+fn tables_iterate_and_grow_from_the_host() {
+    let lua = Lua::new();
+    let t = lua
+        .create_table_from([("a", 1), ("b", 2), ("c", 3)])
+        .unwrap();
+    let mut seen: Vec<(String, i64)> = t.pairs::<String, i64>().map(|p| p.unwrap()).collect();
+    seen.sort();
+    assert_eq!(seen, [("a".into(), 1), ("b".into(), 2), ("c".into(), 3)]);
+    // Clearing entries while iterating is allowed, as with `next`.
+    for pair in t.pairs::<String, i64>() {
+        let (k, _) = pair.unwrap();
+        t.raw_set(k, Value::Nil).unwrap();
+    }
+    assert_eq!(t.pairs::<Value, Value>().count(), 0);
+    let seq = lua.create_sequence_from(["x", "y", "z"]).unwrap();
+    let values: Vec<String> = seq
+        .sequence_values::<String>()
+        .map(|v| v.unwrap())
+        .collect();
+    assert_eq!(values, ["x", "y", "z"]);
+    assert_eq!(seq.len().unwrap(), 3);
+    seq.push("w").unwrap();
+    assert_eq!(seq.raw_get::<String>(4).unwrap(), "w");
+    assert!(seq.contains_key(1).unwrap() && !seq.contains_key(9).unwrap());
+    // With metamethods: __len, __index, __newindex.
+    let proxy: moonlet::Table = lua
+        .load(
+            r#"
+            local store = {}
+            return setmetatable({}, {
+              __len = function() return #store end,
+              __index = function(_, k) return store[k] end,
+              __newindex = function(_, k, v) store[k] = v end,
+            })
+            "#,
+        )
+        .eval()
+        .unwrap();
+    proxy.push(10).unwrap();
+    proxy.push(20).unwrap();
+    assert_eq!(proxy.len().unwrap(), 2);
+    assert!(proxy.contains_key(2).unwrap());
+    assert_eq!(proxy.raw_len(), 0);
+    assert_eq!(proxy.pairs::<Value, Value>().count(), 0);
+    let sized = lua.create_table_with_capacity(8, 4).unwrap();
+    assert_eq!(sized.len().unwrap(), 0);
+    assert!(sized.is_empty() && proxy.is_empty() && !seq.is_empty());
+    sized.push(1).unwrap();
+    assert_eq!(sized.len().unwrap(), 1);
+}
+
+#[test]
+fn a_chunk_runs_in_its_own_environment() {
+    let lua = Lua::new();
+    let env = lua.create_table().unwrap();
+    env.set("base", 40).unwrap();
+    lua.load("function add(n) return base + n end total = add(2)")
+        .set_environment(env.clone())
+        .exec()
+        .unwrap();
+    assert_eq!(env.get::<i64>("total").unwrap(), 42);
+    assert!(lua.globals().get::<Value>("add").unwrap().is_nil());
+    // A global the environment lacks is nil there, not the state's.
+    lua.globals().set("secret", "s").unwrap();
+    let seen: Value = lua
+        .load("return secret")
+        .set_environment(env)
+        .eval()
+        .unwrap();
+    assert!(seen.is_nil());
+}
+
+#[test]
+fn values_say_what_they_are() {
+    let lua = Lua::new();
+    let vals: moonlet::MultiValue = lua
+        .load("return 1, 2.5, 3.0, 'txt', '\\255', true, {}, print, coroutine.create(print)")
+        .eval()
+        .unwrap();
+    let v = vals.into_vec();
+    assert_eq!(v[0].as_integer(), Some(1));
+    assert_eq!(v[0].as_number(), None);
+    assert_eq!(v[1].as_number(), Some(2.5));
+    assert_eq!(v[1].as_i64(), None);
+    assert_eq!(v[2].as_i64(), Some(3));
+    assert_eq!(v[0].as_f64(), Some(1.0));
+    assert_eq!(v[3].as_str(), Some("txt"));
+    assert_eq!(v[4].as_str(), None);
+    assert_eq!(
+        v[4].as_string().map(|s| s.as_bytes().to_vec()),
+        Some(vec![255])
+    );
+    assert_eq!(v[5].as_boolean(), Some(true));
+    assert!(v[6].as_table().is_some() && v[6].is_table());
+    assert!(v[7].as_function().is_some() && v[7].is_function());
+    assert!(v[8].as_thread().is_some() && v[8].is_thread());
+    assert!(v[0].is_integer() && v[1].is_number() && v[3].is_string() && v[5].is_boolean());
+}
+
+// ---- host functions' errors, as scripts and hosts see them ----
+
+#[test]
+fn host_argument_errors_read_as_c_luas() {
+    let lua = Lua::new();
+    let g = lua.globals();
+    g.set("str", lua.create_function(|_, s: String| Ok(s)).unwrap())
+        .unwrap();
+    g.set(
+        "pair",
+        lua.create_function(|_, (s, n): (String, i64)| Ok(format!("{s}{n}")))
+            .unwrap(),
+    )
+    .unwrap();
+    g.set(
+        "many",
+        lua.create_function(|_, v: moonlet::Variadic<u8>| Ok(v.len()))
+            .unwrap(),
+    )
+    .unwrap();
+    let obj = lua.create_table().unwrap();
+    obj.set(
+        "scale",
+        lua.create_function(|_, (_t, k): (moonlet::Table, f64)| Ok(k))
+            .unwrap(),
+    )
+    .unwrap();
+    g.set("obj", obj).unwrap();
+    let cases = [
+        (
+            "str({})",
+            "=s:1: bad argument #1 to 'str' (string expected, got table)",
+        ),
+        (
+            "str()",
+            "=s:1: bad argument #1 to 'str' (string expected, got no value)",
+        ),
+        (
+            "str(nil)",
+            "=s:1: bad argument #1 to 'str' (string expected, got nil)",
+        ),
+        (
+            "pair('a', 1.5)",
+            "=s:1: bad argument #2 to 'pair' (number has no integer representation)",
+        ),
+        (
+            "pair('a', '2.5')",
+            "=s:1: bad argument #2 to 'pair' (number has no integer representation)",
+        ),
+        (
+            "pair('a', 'x')",
+            "=s:1: bad argument #2 to 'pair' (number expected, got string)",
+        ),
+        (
+            "pair('a')",
+            "=s:1: bad argument #2 to 'pair' (number expected, got no value)",
+        ),
+        (
+            "many(1, 2, 300)",
+            "=s:1: bad argument #3 to 'many' (value out of range)",
+        ),
+        (
+            "local f = str; f(true)",
+            "=s:1: bad argument #1 to 'f' (string expected, got boolean)",
+        ),
+        (
+            "obj:scale({})",
+            "=s:1: bad argument #1 to 'scale' (number expected, got table)",
+        ),
+        (
+            "obj.scale(5, 1)",
+            "=s:1: bad argument #1 to 'scale' (table expected, got number)",
+        ),
+        (
+            "obj.scale(obj, true)",
+            "=s:1: bad argument #2 to 'scale' (number expected, got boolean)",
+        ),
+        // Parentheses keep the name, as in C Lua. No name at the call:
+        // '?' (C Lua would search the loaded modules for one); and pcall
+        // calling it gives no position.
+        (
+            "(str)({})",
+            "=s:1: bad argument #1 to 'str' (string expected, got table)",
+        ),
+        (
+            "(str or nil)({})",
+            "=s:1: bad argument #1 to '?' (string expected, got table)",
+        ),
+        (
+            "error(select(2, pcall(str, {})), 0)",
+            "bad argument #1 to '?' (string expected, got table)",
+        ),
+    ];
+    let check: moonlet::Function = lua
+        .load("return function(src) return select(2, pcall(load(src, '=s'))) end")
+        .eval()
+        .unwrap();
+    for (src, want) in cases {
+        let got: Value = check.call(src).unwrap();
+        let got = got
+            .as_string()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let want = want.replacen("=s:", "s:", 1);
+        assert_eq!(got, want, "{src}");
+    }
+    // Uncaught, the host gets the same message as a runtime error.
+    match lua.load("str({})").set_name("=main").exec() {
+        Err(Error::RuntimeError(m)) => {
+            assert_eq!(
+                m,
+                "main:1: bad argument #1 to 'str' (string expected, got table)"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn host_errors_reach_scripts_as_their_message_and_hosts_unchanged() {
+    #[derive(Debug)]
+    struct Busy;
+    impl std::fmt::Display for Busy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("line busy")
+        }
+    }
+    impl std::error::Error for Busy {}
+    let lua = Lua::new();
+    let g = lua.globals();
+    g.set(
+        "fail",
+        lua.create_function(|_, ()| -> moonlet::Result<()> { Err(Error::runtime("boom")) })
+            .unwrap(),
+    )
+    .unwrap();
+    g.set(
+        "busy",
+        lua.create_function(|_, ()| -> moonlet::Result<()> { Err(Error::external(Busy)) })
+            .unwrap(),
+    )
+    .unwrap();
+    g.set(
+        "nested",
+        lua.create_function(|lua, ()| lua.load("error('inner')").set_name("=in").exec())
+            .unwrap(),
+    )
+    .unwrap();
+    // A result that does not convert is the conversion's error, not an
+    // argument's.
+    match lua.load("return {}").eval::<(String, i64)>() {
+        Err(Error::FromLuaConversionError { from: "table", .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    let seen: Vec<String> = lua
+        .load(
+            r#"local r = {}
+               for _, f in ipairs{fail, busy, nested} do r[#r + 1] = select(2, pcall(f)) end
+               return table.unpack(r)"#,
+        )
+        .eval::<moonlet::Variadic<String>>()
+        .unwrap()
+        .0;
+    assert_eq!(seen, ["boom", "line busy", "in:1: inner"]);
+    match lua.load("busy()").exec() {
+        Err(Error::External(e)) => assert!(e.downcast_ref::<Busy>().is_some()),
+        other => panic!("{other:?}"),
+    }
+    match lua.load("fail()").exec() {
+        Err(Error::RuntimeError(m)) => assert_eq!(m, "boom"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---- the host's own calls into Lua code obey the limits ----
+
+#[test]
+fn metamethods_run_by_host_calls_obey_the_step_limit() {
+    let lua = Lua::new();
+    lua.set_step_limit(Some(100_000));
+    let t: moonlet::Table = lua
+        .load(
+            "return setmetatable({}, {
+               __index = function() while true do end end,
+               __newindex = function() while true do end end,
+               __len = function() while true do end end,
+             })",
+        )
+        .eval()
+        .unwrap();
+    assert!(matches!(t.get::<Value>("x"), Err(Error::StepLimit)));
+    assert!(matches!(t.set("x", 1), Err(Error::StepLimit)));
+    assert!(matches!(t.len(), Err(Error::StepLimit)));
+    assert!(matches!(t.contains_key("x"), Err(Error::StepLimit)));
+    assert!(matches!(t.push(1), Err(Error::StepLimit)));
+    // Raw access runs no Lua and works.
+    t.raw_set("x", 1).unwrap();
+    assert_eq!(t.raw_get::<i64>("x").unwrap(), 1);
+    // The state is fine afterwards.
+    assert_eq!(lua.load("return 1 + 1").eval::<i64>().unwrap(), 2);
+}
+
+#[test]
+fn pairs_survives_removals_during_iteration() {
+    let lua = Lua::new();
+    let t: moonlet::Table = lua
+        .load("local t = {} for i = 1, 100 do t['k' .. i] = i t[i] = i end return t")
+        .eval()
+        .unwrap();
+    let mut seen = 0;
+    for pair in t.pairs::<Value, i64>() {
+        let (k, _) = pair.unwrap();
+        // Removing the current key (and others) while iterating, as `next`
+        // allows.
+        t.raw_set(k, Value::Nil).unwrap();
+        seen += 1;
+    }
+    assert_eq!(seen, 200);
+    assert!(t.is_empty());
+}
+
+#[test]
+fn catastrophic_pattern_backtracking_stops_at_the_step_limit() {
+    let lua = Lua::new();
+    lua.set_step_limit(Some(1_000_000));
+    let start = std::time::Instant::now();
+    // Exponential in C Lua: each 'a*' may take any share of the a's.
+    let err = lua
+        .load("return pcall(string.find, string.rep('a', 40), string.rep('a*', 30) .. 'b')")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    // A bounded search runs to its end.
+    lua.set_step_limit(Some(10_000_000));
+    let found: Option<i64> = lua
+        .load("return (string.find(string.rep('a', 10), string.rep('a*', 3) .. 'b'))")
+        .eval()
+        .unwrap();
+    assert_eq!(found, None);
+}
+
+#[test]
+fn too_many_results_for_the_resumer_are_an_error_resume_returns() {
+    // A coroutine's results that its resumer's stack cannot take: as C
+    // Lua, `resume` returns false and a message, and a `wrap` function
+    // raises it; the script goes on.
+    let lua = Lua::new();
+    let out: (bool, String, String, bool, String) = lua
+        .load(
+            r#"
+            -- The resumer holds half a million values, and gets 600,000.
+            -- (Not a tail call, which would drop the values first.)
+            local function holding(f, ...) local a, b = f() return a, b end
+            local co = coroutine.create(function() return table.unpack({}, 1, 600000) end)
+            local r, msg = holding(function() return coroutine.resume(co) end, table.unpack({}, 1, 500000))
+            local w = coroutine.wrap(function() return table.unpack({}, 1, 600000) end)
+            local ok, e = holding(function() return pcall(w) end, table.unpack({}, 1, 500000))
+            return r, msg, coroutine.status(co), ok, e
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(
+        out,
+        (
+            false,
+            "too many results to resume".into(),
+            "dead".into(),
+            false,
+            "too many results to resume".into()
+        )
+    );
+}

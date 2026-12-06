@@ -1,0 +1,21 @@
+# Dependency checks, run by `./run lint` when cargo-deny is installed and
+# always in CI. The engine crate has no dependencies; this keeps it so for
+# anything that would bring C code or an unexpected licence.
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+multiple-versions = "allow"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9

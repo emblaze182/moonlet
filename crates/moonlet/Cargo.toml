@@ -1,0 +1,24 @@
+[package]
+name = "moonlet"
+description = "A Lua 5.4 engine in safe Rust, to embed in Rust programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository = "https://github.com/emblaze182/moonlet"
+keywords = ["lua", "scripting", "interpreter", "embedded", "vm"]
+categories = ["compilers", "development-tools"]
+# The tests read scripts from the repository's tests/ directory, so they
+# run from the repository and stay out of the package.
+exclude = ["tests/"]
+
+[dependencies]
+
+[features]
+# Records sites the engine reaches, for the fuzzer. Off by default; it
+# slows everything down.
+coverage = []
+
+[lints]
+workspace = true

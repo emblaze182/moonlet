@@ -1,0 +1,29 @@
+# Changelog
+
+moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, ...) may change the API, and a new patch version does not.
+
+## 0.1.0 (2026-12-06)
+
+The first release.
+
+- **The language:** all of Lua 5.4, with C Lua's error messages: integers and floats as the manual gives them, tables, closures, varargs, `goto`, metatables and every metamethod, `pcall`/`xpcall`/`error`, to-be-closed variables and coroutines. Lua calls never use the Rust stack.
+- **The libraries:** base, `string` (patterns, `format`, `pack`), `table`, `math` (C Lua's xoshiro256**), `utf8` and `coroutine`. The host may also load `debug` (C Lua's, but the interactive `debug.debug`) and the harmless part of `os` (`time`, `clock`, `date`, `difftime`); both are off by default.
+- **The collector:** incremental, with steps under a millisecond and millions of live objects. It has weak tables with ephemerons, finalizers (`__gc`, and `Lua::close`), and an exact count of memory.
+- **The embedding API**, shaped like mlua's:
+  - states with chosen libraries;
+  - globals;
+  - host functions with typed arguments;
+  - byte strings;
+  - tables walked and built from the host;
+  - chunks with their own environment;
+  - calls with tuples;
+  - coroutines driven by the host.
+- **Limits a script cannot escape:** steps per call from the host (`pcall` cannot catch it), memory counted exactly, stack depth and nested host calls. No panic is reachable from a script or from source bytes.
+- **Pausable calls:** `Function::start` and `Call::resume` run a slice of steps at a time, and a script can wait for the host without a thread.
+- **Checked against C Lua 5.4.7:**
+  - 24 of the 32 official test files pass; the others need `io`, binary chunks or the module system;
+  - differential tests compare output byte for byte, and generated programs are compared too;
+  - four fuzz targets of its own, in safe Rust.
+- **Speed:** from 0.66× to about 1.3× of C Lua's time on the core benchmarks, and up to about 2.7× on the slowest of the others. The speed work goes on.
+
+Not built, by design: `require` of files, `io`, binary chunks (`string.dump`), the C API and userdata.

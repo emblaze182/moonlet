@@ -1,0 +1,54 @@
+# Three ways to run the same image. Builds, tests and benchmarks run in
+# `dev`: no network and a read-only project folder, so no build can send
+# anything out or change the source. Only `net` reaches the network, to
+# download crates and the advisory database (`./run fetch`, which runs no
+# crate code). `edit` may write the project folder, for `./run fmt` only.
+x-common: &common
+  build:
+    context: ./docker
+    dockerfile: dev.Dockerfile
+  image: moonlet-dev:1
+  working_dir: /work
+  environment:
+    CARGO_TARGET_DIR: /target
+    CARGO_NET_OFFLINE: "true"
+
+services:
+  dev:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  net:
+    <<: *common
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - .:/work:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  # Writes Cargo.lock only (`./run fetch`): network and a writable folder,
+  # but it runs no crate code.
+  lock:
+    <<: *common
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+  edit:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/target
+
+volumes:
+  cargo-registry:
+  cargo-advisories:
+  cargo-target:

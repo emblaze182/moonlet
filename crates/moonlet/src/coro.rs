@@ -1,0 +1,825 @@
+//! Coroutines (manual §2.6, §6.2). A thread is a stack and its frames. The
+//! running one lives in the VM itself; the others are kept here, by id,
+//! and `resume` and `yield` swap them. Nothing recurses on the Rust stack,
+//! so a yield works from anywhere Lua code runs, across `pcall`,
+//! metamethods and iterators.
+
+use crate::heap::Upval;
+use crate::value::*;
+use crate::vm::{Args, Cont, Flow, Frame, Kind, MAX_HOST_DEPTH, Ret, RtError, Vm};
+
+/// How far coroutines may resume each other, as C Lua's C stack limit.
+const MAX_RESUME_DEPTH: usize = MAX_HOST_DEPTH as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Created, not started: its function is at slot 1.
+    Fresh,
+    Suspended,
+    Running,
+    /// It resumed another and waits for it.
+    Normal,
+    /// A pausable call the host runs, between two slices of steps: only
+    /// the host goes on with it (`Call::resume`).
+    Paused,
+    Dead,
+}
+
+/// What a thread that is not running keeps.
+#[derive(Default)]
+pub(crate) struct Saved {
+    pub stack: Vec<Value>,
+    pub frames: Vec<Frame>,
+    pub top: usize,
+    pub conts: Vec<Cont>,
+    pub open_upvals: Vec<(usize, UpvalRef)>,
+    pub tbc: Vec<usize>,
+    pub unwinding: Vec<RtError>,
+    pub concat_pending: Option<(usize, usize, usize)>,
+    pub hook: crate::hook::Hook,
+}
+
+/// What every thread has, running or not.
+pub(crate) struct Info {
+    pub status: Status,
+    /// Its coroutine object (the main thread's too).
+    pub object: Option<ThreadRef>,
+    /// The error that killed it, for `coroutine.close`: `Some(nil)` for
+    /// `error(nil)`, which is an error all the same.
+    pub error: Option<Value>,
+    /// While `coroutine.close` (or a `wrap` function after an error)
+    /// closes its to-be-closed variables: how many of its frames are left,
+    /// which catch nothing.
+    pub closing: Option<usize>,
+    /// Where its state is in `Vm::saved` (empty while it runs). Its own
+    /// for good: an id used again keeps it.
+    pub home: u32,
+}
+
+impl Vm {
+    /// What thread `id` keeps while it is not running (empty for the
+    /// running one).
+    pub(crate) fn saved(&self, id: u32) -> Option<&Saved> {
+        self.saved.get(self.info.get(id as usize)?.home as usize)
+    }
+
+    pub(crate) fn saved_mut(&mut self, id: u32) -> Option<&mut Saved> {
+        self.saved
+            .get_mut(self.info.get(id as usize)?.home as usize)
+    }
+
+    /// Makes thread `id` the running one: its state and the running one's
+    /// change places, and so do their places in `saved`.
+    pub(crate) fn switch_to(&mut self, id: u32) {
+        let me = self.current as usize;
+        let (Some(here), Some(there)) = (
+            self.info.get(me).map(|i| i.home),
+            self.info.get(id as usize).map(|i| i.home),
+        ) else {
+            return;
+        };
+        let Some(next) = self.saved.get_mut(there as usize) else {
+            return;
+        };
+        std::mem::swap(&mut self.stack, &mut next.stack);
+        std::mem::swap(&mut self.frames, &mut next.frames);
+        std::mem::swap(&mut self.top, &mut next.top);
+        std::mem::swap(&mut self.conts, &mut next.conts);
+        std::mem::swap(&mut self.open_upvals, &mut next.open_upvals);
+        std::mem::swap(&mut self.tbc, &mut next.tbc);
+        std::mem::swap(&mut self.unwinding, &mut next.unwinding);
+        std::mem::swap(&mut self.concat_pending, &mut next.concat_pending);
+        std::mem::swap(&mut self.hook, &mut next.hook);
+        self.info[me].home = there;
+        self.info[id as usize].home = here;
+        self.current = id;
+    }
+
+    /// The value of an upvalue, on whichever thread it lives.
+    pub(crate) fn upval_value(&self, u: UpvalRef) -> Value {
+        match self.heap.upval(u) {
+            Upval::Closed(v) => *v,
+            Upval::Open { thread, slot } => {
+                if *thread == self.current {
+                    self.stack[*slot as usize]
+                } else {
+                    self.saved(*thread)
+                        .and_then(|s| s.stack.get(*slot as usize).copied())
+                        .unwrap_or(Value::Nil)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_upval_value(&mut self, u: UpvalRef, v: Value) {
+        let current = self.current;
+        match self.heap.upval_mut(u) {
+            Upval::Closed(c) => {
+                *c = v;
+                self.heap.barrier_upval(u, v);
+            }
+            Upval::Open { thread, slot } => {
+                let (thread, slot) = (*thread, *slot as usize);
+                if thread == current {
+                    self.stack[slot] = v;
+                } else if let Some(x) = self.saved_mut(thread).and_then(|s| s.stack.get_mut(slot)) {
+                    *x = v;
+                }
+            }
+        }
+    }
+
+    /// A new coroutine for `f`.
+    pub(crate) fn new_coroutine(&mut self, f: Value) -> Result<ThreadRef, RtError> {
+        let id = match self.free_ids.pop() {
+            Some(id) => id,
+            None => {
+                self.info.push(Info {
+                    status: Status::Dead,
+                    object: None,
+                    error: None,
+                    closing: None,
+                    home: self.saved.len() as u32,
+                });
+                self.saved.push(Saved::default());
+                (self.info.len() - 1) as u32
+            }
+        };
+        let object = self.heap.new_thread(id)?;
+        // Slot 0 below its base frame, its function at slot 1.
+        let stack_len = 64;
+        self.heap
+            .mem
+            .charge(stack_len * size_of::<Value>() + 4 * size_of::<Frame>())?;
+        let mut stack = vec![Value::Nil; stack_len];
+        stack[1] = f;
+        let frames = vec![Frame {
+            func: 0,
+            base: 0,
+            pc: 0,
+            nres: -1,
+            guards: Default::default(),
+            ret: Ret::Values,
+            kind: Kind::CoBase,
+        }];
+        let hook = self.hook.inherited();
+        if let Some(s) = self.saved_mut(id) {
+            *s = Saved {
+                stack,
+                frames,
+                top: 2,
+                hook,
+                ..Saved::default()
+            };
+        }
+        let info = &mut self.info[id as usize];
+        info.status = Status::Fresh;
+        info.object = Some(object);
+        info.error = None;
+        info.closing = None;
+        Ok(object)
+    }
+
+    pub(crate) fn status_of(&self, co: ThreadRef) -> Status {
+        let id = self.heap.thread(co).id;
+        if id == self.current {
+            return Status::Running;
+        }
+        self.info
+            .get(id as usize)
+            .map_or(Status::Dead, |i| i.status)
+    }
+
+    /// Why `co` cannot be resumed, if it cannot.
+    fn cannot_resume(&self, co: ThreadRef) -> Option<&'static str> {
+        match self.status_of(co) {
+            Status::Fresh | Status::Suspended => None,
+            Status::Paused if self.resuming_call == Some(self.heap.thread(co).id) => None,
+            Status::Dead => Some("cannot resume dead coroutine"),
+            Status::Running | Status::Normal | Status::Paused => {
+                Some("cannot resume non-suspended coroutine")
+            }
+        }
+    }
+
+    /// Resumes `co` with the `n` arguments from `base` on, the call of
+    /// `resume` (or a `wrap` function) at `func` waiting in a continuation
+    /// frame. `Some`: the coroutine runs now (how its first call went, or
+    /// its `yield` returned). `None`: it could not, and the results are in
+    /// place as `false, message`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn do_resume(
+        &mut self,
+        co: ThreadRef,
+        base: usize,
+        n: usize,
+        func: usize,
+        nres: i32,
+        ret: Ret,
+        wrap: bool,
+    ) -> Result<Option<crate::vm::Called>, RtError> {
+        let refusal = if self.resume_chain.len() >= MAX_RESUME_DEPTH {
+            Some("C stack overflow")
+        } else {
+            self.cannot_resume(co)
+        };
+        if let Some(msg) = refusal {
+            if wrap {
+                return Err(self.rt_msg(msg));
+            }
+            let m = self.new_string(msg.as_bytes())?;
+            self.ensure_stack(func + 3)?;
+            self.stack[func + 1] = Value::Bool(false);
+            self.stack[func + 2] = m;
+            return Ok(match self.native_return(func, func + 1, 2, nres, ret)? {
+                crate::vm::Called::Done => None,
+                c => Some(c),
+            });
+        }
+        let id = self.heap.thread(co).id;
+        let then = if wrap { Cont::Wrap } else { Cont::Resume };
+        self.push_switch_cont(func, nres, ret, then)?;
+        let me = self.current;
+        self.info[me as usize].status = Status::Normal;
+        self.resume_chain.push(me);
+        let fresh = self.info[id as usize].status == Status::Fresh;
+        let paused = self.info[id as usize].status == Status::Paused;
+        self.switch_to(id);
+        self.info[id as usize].status = Status::Running;
+        if fresh {
+            // The first resume calls its function with the arguments.
+            self.ensure_stack(2 + n + crate::vm::MIN_NATIVE_STACK)?;
+            self.take_values(me, base, n, 2);
+            self.top = 2 + n;
+            return Ok(Some(self.call_value(1, n, -1, Ret::Values)?));
+        } else if paused {
+            // It goes on where its slice ended; nothing to deliver.
+            return Ok(Some(crate::vm::Called::Lua));
+        }
+        // Later ones return the arguments from its `yield`.
+        let at = match self.frames.last() {
+            Some(Frame {
+                kind: Kind::Cont { at },
+                ..
+            }) => *at as usize,
+            _ => 0,
+        };
+        self.ensure_stack(at + n + crate::vm::MIN_NATIVE_STACK)?;
+        self.take_values(me, base, n, at);
+        self.top = at + n;
+        Ok(Some(self.finish_switch()?))
+    }
+
+    /// Copies `n` values from `base` on the stack of thread `from`, which
+    /// is not running, to `to` on the running one's (which has the room).
+    fn take_values(&mut self, from: u32, base: usize, n: usize, to: usize) {
+        let src = match self.info.get(from as usize) {
+            Some(i) => self
+                .saved
+                .get(i.home as usize)
+                .and_then(|s| s.stack.get(base..base + n)),
+            None => None,
+        };
+        if let (Some(src), Some(dst)) = (src, self.stack.get_mut(to..to + n)) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
+        }
+    }
+
+    /// The thread just switched to waits in `resume`, a `wrap` function or
+    /// `yield`, with what that gets in place. When its results go to its
+    /// caller as values, as nearly always, the call returns now, as C Lua
+    /// returns it, and the loop goes straight on in the Lua function that
+    /// made it; otherwise the continuation returns it, from `run`.
+    fn finish_switch(&mut self) -> Result<crate::vm::Called, RtError> {
+        use crate::vm::Called;
+        let Some(&Frame {
+            kind: Kind::Cont { at },
+            func,
+            nres,
+            ret: Ret::Values,
+            ..
+        }) = self.frames.last()
+        else {
+            return Ok(Called::Lua);
+        };
+        let at = at as usize;
+        let Some(n) = self.top.checked_sub(at) else {
+            return Ok(Called::Lua);
+        };
+        // A `wrap` function's results are those after `true`.
+        let (src, n) = match self.conts.last() {
+            Some(Cont::Resume | Cont::Yield) => (at, n),
+            Some(Cont::Wrap) => (at + 1, n.saturating_sub(1)),
+            _ => return Ok(Called::Lua),
+        };
+        self.frames.pop();
+        self.conts.pop();
+        Ok(match self.native_return(func, src, n, nres, Ret::Values)? {
+            Called::Host => Called::Host,
+            Called::Lua | Called::Done => Called::Lua,
+        })
+    }
+
+    /// Back to the thread that resumed the running one, with `first`
+    /// (true or false) and `values` for its `resume`.
+    pub(crate) fn back_to_resumer(
+        &mut self,
+        first: Value,
+        values: &[Value],
+    ) -> Result<(), RtError> {
+        let at = self.switch_back()?;
+        if self.room_for_results(at, values.len())? {
+            self.stack[at] = first;
+            for (i, v) in values.iter().enumerate() {
+                self.stack[at + 1 + i] = *v;
+            }
+            self.top = at + 1 + values.len();
+        }
+        Ok(())
+    }
+
+    /// Back to the thread that resumed the running one: where its
+    /// `resume` takes the results.
+    fn switch_back(&mut self) -> Result<usize, RtError> {
+        let Some(resumer) = self.resume_chain.pop() else {
+            return Err(RtError::Msg("moonlet: no thread to return to".into()));
+        };
+        self.switch_to(resumer);
+        self.info[resumer as usize].status = Status::Running;
+        Ok(match self.frames.last() {
+            Some(Frame {
+                kind: Kind::Cont { at },
+                ..
+            }) => *at as usize,
+            _ => self.top,
+        })
+    }
+
+    /// Room at `at` for a resume's `n` results and the boolean before
+    /// them. Not with more than the stack takes: as C Lua, `resume`
+    /// returns false and a message (`false`: they are in place), and a
+    /// `wrap` function raises it.
+    fn room_for_results(&mut self, at: usize, n: usize) -> Result<bool, RtError> {
+        let needed = at + n + 1 + crate::vm::MIN_NATIVE_STACK;
+        if self.stack_fits(needed) {
+            self.ensure_stack(needed)?;
+            return Ok(true);
+        }
+        const MSG: &str = "too many results to resume";
+        if matches!(self.conts.last(), Some(Cont::Wrap)) {
+            return Err(RtError::Msg(MSG.into()));
+        }
+        let m = self.new_string(MSG.as_bytes())?;
+        self.ensure_stack(at + 2 + crate::vm::MIN_NATIVE_STACK)?;
+        self.stack[at] = Value::Bool(false);
+        self.stack[at + 1] = m;
+        self.top = at + 2;
+        Ok(false)
+    }
+
+    /// `yield`: the call at `func` waits in a continuation frame for the
+    /// next resume; the `n` values from `base` on go to the resumer.
+    pub(crate) fn do_yield(
+        &mut self,
+        base: usize,
+        n: usize,
+        func: usize,
+        nres: i32,
+        ret: Ret,
+    ) -> Result<crate::vm::Called, RtError> {
+        crate::cov::hit_str("coroutine: yield");
+        if self.current == 0 {
+            // Raised in `yield`, a library function: no position, as in C Lua.
+            return Err(RtError::Msg(
+                "attempt to yield from outside a coroutine".into(),
+            ));
+        }
+        if !self.yieldable() {
+            return Err(RtError::Msg(
+                "attempt to yield across a C-call boundary".into(),
+            ));
+        }
+        self.push_switch_cont(func, nres, ret, Cont::Yield)?;
+        let me = self.current;
+        self.info[me as usize].status = Status::Suspended;
+        let at = self.switch_back()?;
+        if self.room_for_results(at, n)? {
+            self.stack[at] = Value::Bool(true);
+            self.take_values(me, base, n, at + 1);
+            self.top = at + 1 + n;
+        }
+        self.finish_switch()
+    }
+
+    /// Whether the running thread may yield: a coroutine with no host call
+    /// in between.
+    pub(crate) fn yieldable(&self) -> bool {
+        self.current != 0
+            && self
+                .info
+                .get(self.current as usize)
+                .is_some_and(|i| i.closing.is_none())
+            && self.frames.last().is_some_and(|f| f.guards.yieldable())
+    }
+
+    /// The running coroutine's function returned: it is dead, and its
+    /// results go to its resumer.
+    pub(crate) fn coroutine_done(&mut self) -> Result<(), RtError> {
+        let results: Vec<Value> = self.stack[1..self.top.max(1)].to_vec();
+        let me = self.current;
+        self.info[me as usize].status = Status::Dead;
+        self.close_all_upvals();
+        self.back_to_resumer(Value::Bool(true), &results)?;
+        self.release_thread_stack(me);
+        Ok(())
+    }
+
+    /// The running coroutine ends with an error, or is done being closed.
+    /// `Ok(None)`: its resumer goes on (`resume` returns `false, error`,
+    /// `close` its result); `Ok(Some(e))`: keep unwinding with `e`, in the
+    /// resumer (for `wrap`, a string error gets the position of the call)
+    /// or, when a `wrap` function closes it first, in the coroutine.
+    /// `raised_by`: the library function that raised the error, if one
+    /// did, which stays on top of its frames.
+    pub(crate) fn coroutine_failed(
+        &mut self,
+        e: RtError,
+        raised_by: Option<NativeRef>,
+    ) -> Result<Option<RtError>, RtError> {
+        let me = self.current;
+        if matches!(e, RtError::Steps) {
+            // Out of steps: nothing more runs, not even `__close`.
+            self.info[me as usize].status = Status::Dead;
+            self.info[me as usize].closing = None;
+            self.close_all_upvals();
+            self.unwinding.clear();
+            self.back_to_resumer(Value::Bool(false), &[Value::Nil])?;
+            self.release_thread_stack(me);
+            return Ok(Some(RtError::Steps));
+        }
+        if self.info[me as usize].closing.is_some() {
+            // Its variables are closed: the coroutine is done for good.
+            let (ok, value) = match e {
+                RtError::Closing => (true, Value::Nil),
+                other => (false, self.error_value(other)),
+            };
+            let info = &mut self.info[me as usize];
+            info.closing = None;
+            info.status = Status::Dead;
+            info.error = None;
+            self.close_all_upvals();
+            self.unwinding.clear();
+            let values: &[Value] = if ok { &[] } else { &[value] };
+            self.back_to_resumer(Value::Bool(ok), values)?;
+            self.release_thread_stack(me);
+            return Ok(self.wrap_error(value));
+        }
+        // An error nothing in it caught: it dies as it is, its frames kept
+        // as C Lua keeps them, to look at (`debug.traceback(co)`) and for
+        // `coroutine.close` to close its variables with the error.
+        let value = self.error_value(e);
+        self.info[me as usize].status = Status::Dead;
+        self.info[me as usize].error = Some(value);
+        let wrapped = self.resumer_waits_in_wrap();
+        if wrapped && !self.tbc.is_empty() {
+            // A `wrap` function closes the coroutine, then raises the
+            // error (or one from a `__close`).
+            self.info[me as usize].closing = Some(self.frames.len());
+            return Ok(Some(RtError::Value(value)));
+        }
+        if let Some(n) = raised_by {
+            self.keep_raiser(n);
+        }
+        if self.tbc.is_empty() {
+            self.close_all_upvals();
+        }
+        self.back_to_resumer(Value::Bool(false), &[value])?;
+        if wrapped {
+            // Nothing to close: the `wrap` function raises the error.
+            self.release_thread_stack(me);
+        }
+        Ok(self.wrap_error(value))
+    }
+
+    /// On top of a dead coroutine's frames, the library function whose
+    /// error killed it, as in C Lua. Only to look at: without the room
+    /// for it, it is left out.
+    fn keep_raiser(&mut self, n: NativeRef) {
+        let at = self.live_top(None);
+        if self
+            .ensure_stack(at + 1 + crate::vm::MIN_NATIVE_STACK)
+            .is_err()
+        {
+            return;
+        }
+        self.stack[at] = Value::Native(n);
+        self.top = at + 1;
+        let _ = self.push_cont(at, 0, Ret::Discard, Cont::Raised, at + 1);
+    }
+
+    /// Whether the thread that resumed the running one did so through a
+    /// `wrap` function.
+    fn resumer_waits_in_wrap(&self) -> bool {
+        let Some(&resumer) = self.resume_chain.last() else {
+            return false;
+        };
+        self.saved(resumer)
+            .is_some_and(|s| matches!(s.conts.last(), Some(Cont::Wrap)))
+    }
+
+    /// Back in the resumer: if a `wrap` function waits there, the error
+    /// goes on in it, a string with the position of the call.
+    fn wrap_error(&mut self, value: Value) -> Option<RtError> {
+        if !matches!(self.conts.last(), Some(Cont::Wrap)) {
+            return None;
+        }
+        // Out of memory stays that, for the host to tell.
+        if let (Value::Str(a), Value::Str(b)) = (value, self.memory_value()) {
+            if a == b {
+                return Some(RtError::Memory);
+            }
+        }
+        Some(match value {
+            Value::Str(s) => {
+                let msg = crate::text::lossless(self.heap.bytes(s));
+                match self.caller_position_below_cont() {
+                    Some(at) => RtError::Msg(format!("{at}{msg}")),
+                    None => RtError::Value(value),
+                }
+            }
+            other => RtError::Value(other),
+        })
+    }
+
+    /// "chunk:line: " of the Lua code that called the library function now
+    /// waiting on top.
+    fn caller_position_below_cont(&self) -> Option<String> {
+        let below = self.frames.len().checked_sub(2)?;
+        let frame = &self.frames[below];
+        let proto = match frame.kind {
+            Kind::Lua { closure, .. } => &self.heap.closure(closure).proto,
+            _ => return None,
+        };
+        Some(format!(
+            "{}:{}: ",
+            proto.source,
+            proto.line_at(frame.pc.saturating_sub(1))
+        ))
+    }
+
+    fn close_all_upvals(&mut self) {
+        while let Some((slot, u)) = self.open_upvals.pop() {
+            let v = self.stack.get(slot).copied().unwrap_or(Value::Nil);
+            *self.heap.upval_mut(u) = Upval::Closed(v);
+            self.heap.barrier_upval(u, v);
+        }
+        self.tbc.clear();
+    }
+
+    /// A dead thread's stack is not needed any more.
+    fn release_thread_stack(&mut self, id: u32) {
+        if let Some(s) = self.saved_mut(id) {
+            let bytes =
+                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
+            // Its hook stays, as C Lua's does (`debug.gethook`).
+            *s = Saved {
+                hook: s.hook,
+                ..Saved::default()
+            };
+            self.heap.mem.release(bytes);
+        }
+    }
+
+    /// For the collector: the values a thread that is not running holds.
+    pub(crate) fn thread_values(&self, id: u32, out: &mut Vec<Value>, upvals: &mut Vec<UpvalRef>) {
+        if let Some(info) = self.info.get(id as usize) {
+            out.extend(info.error);
+            if let Some(o) = info.object {
+                out.push(Value::Thread(o));
+            }
+        }
+        let Some(s) = self.saved(id) else {
+            return;
+        };
+        let extent = self.extent(&s.frames, s.top, s.stack.len());
+        out.extend_from_slice(&s.stack[..extent]);
+        for f in &s.frames {
+            if let Kind::Lua { closure, .. } = f.kind {
+                out.push(Value::Closure(closure));
+            }
+        }
+        for c in &s.conts {
+            c.values(out);
+        }
+        for e in &s.unwinding {
+            e.values(out);
+        }
+        upvals.extend(s.open_upvals.iter().map(|(_, u)| *u));
+    }
+
+    /// After a sweep: frees the threads whose objects were collected.
+    pub(crate) fn free_collected_threads(&mut self) {
+        let freed = std::mem::take(&mut self.heap.freed_threads);
+        for id in freed {
+            if id == 0 || id == self.current || self.resume_chain.contains(&id) {
+                continue;
+            }
+            self.release_thread_stack(id);
+            if let Some(s) = self.saved_mut(id) {
+                *s = Saved::default();
+            }
+            if let Some(info) = self.info.get_mut(id as usize) {
+                info.status = Status::Dead;
+                info.object = None;
+                info.error = None;
+                info.closing = None;
+            }
+            self.free_ids.push(id);
+        }
+    }
+
+    /// `coroutine.close` called at `func`. A coroutine with to-be-closed
+    /// variables pending is switched to, and closes them as it unwinds (its
+    /// own frames catching nothing); `close` then gets `true`, or `false`
+    /// and the error, the way `resume` gets its results.
+    pub(crate) fn do_close(
+        &mut self,
+        co: ThreadRef,
+        func: usize,
+        nres: i32,
+        ret: Ret,
+    ) -> Result<crate::vm::Called, RtError> {
+        let id = self.heap.thread(co).id;
+        match self.status_of(co) {
+            Status::Running => return Err(self.rt_msg("cannot close a running coroutine")),
+            Status::Normal => return Err(self.rt_msg("cannot close a normal coroutine")),
+            _ => {}
+        }
+        let pending = self.saved(id).is_some_and(|s| !s.tbc.is_empty());
+        let results: Vec<Value> = if !pending {
+            match self.close_coroutine(co)? {
+                None => vec![Value::Bool(true)],
+                Some(error) => vec![Value::Bool(false), error],
+            }
+        } else if self.resume_chain.len() >= MAX_RESUME_DEPTH {
+            vec![Value::Bool(false), self.new_string(b"C stack overflow")?]
+        } else {
+            let dead = self.info[id as usize].status == Status::Dead;
+            let error = self.info[id as usize].error.unwrap_or(Value::Nil);
+            self.push_cont(func, nres, ret, Cont::Resume, func + 1)?;
+            let me = self.current;
+            self.info[me as usize].status = Status::Normal;
+            self.resume_chain.push(me);
+            self.switch_to(id);
+            let floor = self.frames.len();
+            let info = &mut self.info[id as usize];
+            info.status = Status::Running;
+            info.closing = Some(floor);
+            info.error = None;
+            return Err(if dead {
+                RtError::Value(error)
+            } else {
+                RtError::Closing
+            });
+        };
+        self.ensure_stack(func + 1 + results.len() + crate::vm::MIN_NATIVE_STACK)?;
+        for (i, v) in results.iter().enumerate() {
+            self.stack[func + 1 + i] = *v;
+        }
+        self.native_return(func, func + 1, results.len(), nres, ret)
+    }
+
+    /// `coroutine.close` with nothing to run: a suspended or dead coroutine
+    /// is closed; its open upvalues are closed with it.
+    pub(crate) fn close_coroutine(&mut self, co: ThreadRef) -> Result<Option<Value>, RtError> {
+        let id = self.heap.thread(co).id;
+        match self.status_of(co) {
+            Status::Running => return Err(self.rt_msg("cannot close a running coroutine")),
+            Status::Normal => return Err(self.rt_msg("cannot close a normal coroutine")),
+            _ => {}
+        }
+        if let Some(s) = self.saved_mut(id) {
+            let open = std::mem::take(&mut s.open_upvals);
+            for (slot, u) in open {
+                let v = self
+                    .saved(id)
+                    .and_then(|s| s.stack.get(slot).copied())
+                    .unwrap_or(Value::Nil);
+                *self.heap.upval_mut(u) = Upval::Closed(v);
+                self.heap.barrier_upval(u, v);
+            }
+        }
+        self.release_thread_stack(id);
+        let error = self.info[id as usize].error.take();
+        self.info[id as usize].status = Status::Dead;
+        Ok(error)
+    }
+}
+
+// ---- the coroutine library ----
+
+fn check_co(vm: &Vm, a: &Args, i: usize) -> Result<ThreadRef, RtError> {
+    match vm.arg(a, i) {
+        Value::Thread(t) => Ok(t),
+        _ => Err(vm.type_error(a, i, "thread")),
+    }
+}
+
+pub(crate) fn create(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let f = vm.arg(&a, 0);
+    if !f.is_function() {
+        return Err(vm.type_error(&a, 0, "function"));
+    }
+    let co = vm.new_coroutine(f)?;
+    vm.ret(&a, &[Value::Thread(co)])
+}
+
+pub(crate) fn resume(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let co = check_co(vm, &a, 0)?;
+    Ok(Flow::Resume {
+        co,
+        base: a.base + 1,
+        n: a.n.saturating_sub(1),
+        wrap: false,
+    })
+}
+
+pub(crate) fn wrap(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let f = vm.arg(&a, 0);
+    if !f.is_function() {
+        return Err(vm.type_error(&a, 0, "function"));
+    }
+    let co = vm.new_coroutine(f)?;
+    let n = vm.heap.new_native(crate::heap::Native {
+        kind: crate::heap::NativeKind::Builtin(wrapped),
+        upvals: Box::new([Value::Thread(co)]),
+        // C Lua's wrap function keeps its coroutine as its one upvalue.
+        shown: 1,
+        // No global name: messages and tracebacks name it as it is called.
+        name: std::borrow::Cow::Borrowed("?"),
+    })?;
+    vm.ret(&a, &[Value::Native(n)])
+}
+
+pub(crate) fn wrapped(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let Some(Value::Thread(co)) = vm.heap.native(a.func).upvals.first().copied() else {
+        return Err(vm.rt_msg("cannot resume dead coroutine"));
+    };
+    Ok(Flow::Resume {
+        co,
+        base: a.base,
+        n: a.n,
+        wrap: true,
+    })
+}
+
+pub(crate) fn yield_(_: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    Ok(Flow::Yield {
+        base: a.base,
+        n: a.n,
+    })
+}
+
+pub(crate) fn status(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let co = check_co(vm, &a, 0)?;
+    let name: &[u8] = match vm.status_of(co) {
+        Status::Running => b"running",
+        // Active, but not running: as a coroutine that resumed another.
+        Status::Normal | Status::Paused => b"normal",
+        Status::Fresh | Status::Suspended => b"suspended",
+        Status::Dead => b"dead",
+    };
+    let s = vm.new_string(name)?;
+    vm.ret(&a, &[s])
+}
+
+pub(crate) fn running(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let me = vm.current;
+    let object = vm
+        .info
+        .get(me as usize)
+        .and_then(|i| i.object)
+        .map_or(Value::Nil, Value::Thread);
+    vm.ret(&a, &[object, Value::Bool(me == 0)])
+}
+
+pub(crate) fn isyieldable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let yes = match vm.arg(&a, 0) {
+        Value::Nil if a.n == 0 => vm.yieldable(),
+        Value::Nil => return Err(vm.type_error(&a, 0, "thread")),
+        Value::Thread(co) => {
+            let id = vm.heap.thread(co).id;
+            id == vm.current && vm.yieldable()
+                || (id != 0 && id != vm.current && vm.status_of(co) != Status::Dead)
+        }
+        _ => return Err(vm.type_error(&a, 0, "thread")),
+    };
+    vm.ret(&a, &[Value::Bool(yes)])
+}
+
+pub(crate) fn close(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let co = check_co(vm, &a, 0)?;
+    Ok(Flow::Close { co })
+}

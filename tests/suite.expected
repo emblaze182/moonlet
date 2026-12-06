@@ -1,0 +1,37 @@
+PASS api.lua
+FAIL attrib.lua: moonlet: attrib.lua:14: assertion failed!
+PASS big.lua
+PASS bitwise.lua
+PASS bwcoercion.lua
+FAIL calls.lua: moonlet: calls.lua:331: attempt to call a nil value (field 'dump')
+PASS closure.lua
+PASS code.lua
+PASS constructs.lua
+PASS coroutine.lua
+PASS cstack.lua
+FAIL db.lua: moonlet: db.lua:55: attempt to call a nil value (field 'dump')
+FAIL errors.lua: moonlet: errors.lua:30: assertion failed!
+PASS events.lua
+FAIL files.lua: moonlet: files.lua:8: attempt to call a nil value (field 'getenv')
+PASS gc.lua
+PASS gengc.lua
+PASS goto.lua
+PASS heavy.lua
+PASS literals.lua
+FAIL locals.lua: moonlet: locals.lua:463: assertion failed!
+FAIL main.lua: moonlet: main.lua:14: attempt to call a nil value (field 'execute')
+PASS math.lua
+PASS nextvar.lua
+PASS pm.lua
+PASS sort.lua
+PASS strings.lua
+PASS tpack.lua
+PASS tracegc.lua
+PASS utf8.lua
+PASS vararg.lua
+FAIL verybig.lua: moonlet: verybig.lua:141: attempt to call a nil value (field 'tmpname')
+suite: 24 passed, 8 failed
+PASS part of calls.lua
+PASS part of db.lua
+PASS part of errors.lua
+PASS part of locals.lua

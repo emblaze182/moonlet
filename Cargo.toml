@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/moonlet", "crates/moonlet-cli", "crates/moonlet-fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+# Line tables only, so profiles name the code; no cost in speed.
+debug = "line-tables-only"
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
