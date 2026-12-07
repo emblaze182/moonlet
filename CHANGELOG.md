@@ -12,6 +12,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
   - `PartialEq` for `Table`, `Function` and `Thread`: equal when they hold the same object;
   - the public module `number`, with `format_g`, C's `%.<precision>g` as `string.format` writes it.
 - **Fixed:** a multiple assignment that assigns an upvalue and, before it, a field of it named by a constant (`b, a.x, a = a, 10, 20` in a closure, or `x, _ENV = 1, t`) set the field in the upvalue's new value.
+- **Fixed:** `collectgarbage("step", n)` charged the step limit for the `n` KB it named, not for the work it did, which grows with `setstepmul` and with the free slots a sweep visits: a loop of such steps could make each step of the limit cost a hundred times what one normally does. It now pays for its work as the collector's automatic steps do, and a large `n`, which does at most the rest of the cycle, no longer costs `n` steps.
 - **Fixed:** `os.date` and `os.time` gave dates whose year, less 1900, does not fit a C `int`; they refuse them now, as C Lua does.
 - **Tests:** two more files of the official suite, attrib.lua and files.lua, run with what moonlet leaves out set aside, and pass.
 

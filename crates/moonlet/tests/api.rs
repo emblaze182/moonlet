@@ -395,6 +395,35 @@ fn warnings_reach_the_host_while_they_are_on() {
 }
 
 #[test]
+fn an_explicit_collector_step_pays_for_its_work() {
+    // `collectgarbage("step")` does work that grows with `setstepmul` and
+    // with the slots a sweep visits, free ones included. It pays for the
+    // work, as the collector's own steps do (a step per 64 units), not for
+    // the kilobytes it names.
+    let lua = Lua::new();
+    lua.load("collectgarbage('setstepmul', 1000) do local t = {} for i = 1, 100000 do t[i] = {i} end end n = 0")
+        .exec()
+        .unwrap();
+    lua.set_step_limit(Some(100_000));
+    let e = lua
+        .load("while true do collectgarbage('step', 1) n = n + 1 end")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(e, Error::StepLimit), "{e:?}");
+    // 1 KB at multiplier 1000 is 5,120 units: 80 steps a call.
+    let n: i64 = lua.globals().get("n").unwrap();
+    assert!(n < 2 * 100_000 / 80, "{n} calls");
+
+    // A large request does at most a cycle, and pays for that alone.
+    let lua = state();
+    let ended: bool = lua
+        .load("return collectgarbage('step', 1 << 30)")
+        .eval()
+        .unwrap();
+    assert!(ended);
+}
+
+#[test]
 fn finalizers_stay_within_the_limits() {
     // A finalizer that never ends is stopped by the step limit, which no
     // finalizer can catch.

@@ -674,7 +674,10 @@ fn collectgarbage(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         }
         b"step" => {
             // As much work as allocating that many kilobytes would pay
-            // for; a basic step for 0. True if a cycle ended.
+            // for; a basic step for 0. True if a cycle ended. Paid for as
+            // the automatic steps are, by the work done: it grows with
+            // `setstepmul` and with the slots a sweep visits, and a large
+            // request does at most what is left of the cycle.
             let kb = vm.opt_int(&a, 1, 0)?;
             let bytes = if kb <= 0 {
                 0
@@ -682,10 +685,9 @@ fn collectgarbage(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                 (kb as u64).saturating_mul(1024)
             };
             let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-            // A basic step does as much as 8 KB allocated pay for.
-            vm.charge_bytes(if bytes == 0 { 8 << 10 } else { bytes })?;
             let units = vm.step_units_for(bytes);
-            let ended = vm.gc_work(units, call_end);
+            let (ended, done) = vm.gc_work(units, call_end);
+            vm.charge_gc_work(done)?;
             vm.ret(&a, &[Value::Bool(ended)])
         }
         b"isrunning" => vm.ret(&a, &[Value::Bool(!vm.gc_stopped)]),

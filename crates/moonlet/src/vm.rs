@@ -1211,6 +1211,13 @@ impl Vm {
         self.gc_work(units, end);
     }
 
+    /// Charges `units` of collection work as the automatic steps are
+    /// charged: for `collectgarbage("step")`, whose work grows with
+    /// `setstepmul` and with the slots a sweep visits.
+    pub(crate) fn charge_gc_work(&mut self, units: usize) -> Result<(), RtError> {
+        self.charge_steps(units / GC_UNITS_PER_STEP)
+    }
+
     /// What allocating `bytes` pays for; a basic step for 0.
     pub(crate) fn step_units_for(&self, bytes: usize) -> usize {
         let bytes = if bytes == 0 { STEP_BYTES } else { bytes };
@@ -1218,20 +1225,21 @@ impl Vm {
     }
 
     /// Does about `units` of collection work, starting a cycle if none is
-    /// running; true when a cycle ended. `call_end` is as for
-    /// `collect_from`.
-    pub(crate) fn gc_work(&mut self, mut units: usize, call_end: Option<usize>) -> bool {
+    /// running; true when a cycle ended, and the units done (fewer when a
+    /// cycle ends first). `call_end` is as for `collect_from`.
+    pub(crate) fn gc_work(&mut self, units: usize, call_end: Option<usize>) -> (bool, usize) {
+        let mut left = units;
         let ended = loop {
             match self.heap.gc.phase {
                 Phase::Pause => self.start_cycle(),
                 Phase::Mark => {
-                    if !self.heap.propagate_some(&mut units) {
+                    if !self.heap.propagate_some(&mut left) {
                         break false;
                     }
                     self.atomic(call_end);
                 }
                 Phase::Sweep => {
-                    let done = self.heap.sweep_some(&mut units);
+                    let done = self.heap.sweep_some(&mut left);
                     self.free_collected_threads();
                     break done;
                 }
@@ -1243,7 +1251,7 @@ impl Vm {
         if self.gc_stopped {
             self.heap.mem.threshold = usize::MAX;
         }
-        ended
+        (ended, units.saturating_sub(left))
     }
 
     /// The first stack slot no frame uses.
