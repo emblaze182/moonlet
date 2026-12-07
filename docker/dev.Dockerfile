@@ -40,7 +40,22 @@ RUN set -eu; \
     mkdir /tmp/lua && tar -xzf /tmp/lua.tar.gz -C /tmp/lua --strip-components=1; \
     make -C /tmp/lua linux >/dev/null; \
     install -m 0755 /tmp/lua/src/lua /usr/local/bin/lua5.4; \
+    cd /tmp/lua/src && install -m 0644 lua.h luaconf.h lualib.h lauxlib.h lua.hpp /usr/local/include/; \
     rm -rf /tmp/lua /tmp/lua.tar.gz
+
+# The reference for moonlet-json: lua-cjson 2.1.0.20 (the maintained line,
+# MIT), built against the Lua above, for differential tests only, as C Lua
+# is. Its own tests are kept in /opt/lua-cjson-tests. Pinned by SHA-256.
+ARG CJSON_VERSION=2.1.0.20
+ARG CJSON_SHA256=a99fb872aa731274ac70453cd4e6b2e0e8fb978893063d512ca67c7c332510e1
+RUN set -eu; \
+    curl -sSfL -o /tmp/cjson.tar.gz "https://github.com/openresty/lua-cjson/archive/refs/tags/$CJSON_VERSION.tar.gz"; \
+    echo "$CJSON_SHA256  /tmp/cjson.tar.gz" | sha256sum -c -; \
+    mkdir /tmp/cjson && tar -xzf /tmp/cjson.tar.gz -C /tmp/cjson --strip-components=1; \
+    make -C /tmp/cjson LUA_VERSION=5.4 LUA_INCLUDE_DIR=/usr/local/include >/dev/null; \
+    install -D -m 0644 /tmp/cjson/cjson.so /usr/local/lib/lua/5.4/cjson.so; \
+    mkdir -p /opt/lua-cjson-tests && cp -r /tmp/cjson/tests /tmp/cjson/lua /tmp/cjson/LICENSE /opt/lua-cjson-tests/; \
+    rm -rf /tmp/cjson /tmp/cjson.tar.gz
 
 # The official Lua 5.4.7 test suite (MIT, notice in the archive), the judge
 # of correctness. Only its .lua files are used; its C helpers are not built.
