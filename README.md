@@ -43,6 +43,8 @@ moonlet = { git = "https://github.com/emblaze182/moonlet", tag = "v0.1.0" }
 
 It needs Rust 1.85 or later and nothing else: no C compiler, no build script, no dependencies. `cargo doc --open` in a project that uses it shows the API documentation, every public item documented.
 
+The [manual](crates/moonlet/manual/README.md) shows how to run scripts, give them functions, keep them within limits, pause them and write libraries for them, with examples that run as tests.
+
 ## What it promises
 
 - **A script cannot crash, hang or exhaust its host.** No panic is reachable from a script or from source bytes. Deep recursion is a Lua "stack overflow" error. Deeply nested source is refused. Memory and steps are limited by the engine itself, and fuzzing (`./run fuzz`) checks it.

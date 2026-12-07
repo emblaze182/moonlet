@@ -49,6 +49,27 @@ pub use api::{
 };
 pub use error::{Error, Result};
 
+/// The manual's chapters, whose Rust examples run as doctests.
+#[cfg(doctest)]
+mod manual {
+    #[doc = include_str!("../manual/01-getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../manual/02-values.md")]
+    struct Values;
+    #[doc = include_str!("../manual/03-limits.md")]
+    struct Limits;
+    #[doc = include_str!("../manual/04-sandboxing.md")]
+    struct Sandboxing;
+    #[doc = include_str!("../manual/05-errors.md")]
+    struct Errors;
+    #[doc = include_str!("../manual/06-pausing.md")]
+    struct Pausing;
+    #[doc = include_str!("../manual/07-libraries.md")]
+    struct Libraries;
+    #[doc = include_str!("../manual/08-scripts.md")]
+    struct Scripts;
+}
+
 #[cfg(feature = "coverage")]
 #[doc(hidden)]
 pub use cov::take_coverage;

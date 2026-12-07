@@ -57,7 +57,7 @@ impl StdLib {
     pub const DEBUG: StdLib = StdLib(1 << 6);
     /// None but the base library.
     pub const NONE: StdLib = StdLib(0);
-    /// Every library but `OS`.
+    /// Every library but `OS` and `DEBUG`.
     pub const ALL_SAFE: StdLib = StdLib(1 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5);
 
     /// Whether every library of `other` is in `self`.
@@ -985,7 +985,7 @@ impl Lua {
     /// Charges `steps` of a host function's work against the step limit of
     /// the call that runs it. The engine's library functions charge a step
     /// for each KB they build and one for each 64 bytes they parse or
-    /// decode (a step is about what ten instructions of a script cost); a
+    /// decode (a step is what one instruction of a script costs); a
     /// host library that charges at those rates is limited as they are.
     ///
     /// Past the limit it returns [`Error::StepLimit`]: returned from the
@@ -2415,7 +2415,8 @@ fn bad_argument(i: usize, cause: Error, absent: bool) -> Error {
     }
 }
 
-/// Any number of values of one type, at the end of a tuple of arguments.
+/// Any number of values of one type: all of a host function's arguments,
+/// or all the values it returns. (Unlike mlua's, it cannot end a tuple.)
 #[derive(Clone, Debug, Default)]
 pub struct Variadic<T>(pub Vec<T>);
 
