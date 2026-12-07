@@ -87,6 +87,8 @@ fn error(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let v = vm.arg(&a, 0);
     let level = vm.opt_int(&a, 1, 1)?;
     if let (Value::Str(s), true) = (v, level > 0) {
+        // Finding the level looks at the frames down to it.
+        vm.charge_frames(level as usize, vm.frames.len())?;
         if let Some(at) = vm.position(level as usize) {
             let mut text = at.into_bytes();
             text.push(b' ');

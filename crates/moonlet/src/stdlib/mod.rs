@@ -28,6 +28,9 @@ pub(crate) const BYTES_PER_STEP: usize = 1024;
 /// Bytes parsed or decoded per step charged: a byte read that way costs
 /// about what ten copied do.
 pub(crate) const SCAN_BYTES_PER_STEP: usize = 64;
+/// Stack frames looked at per step charged (a traceback, or finding a
+/// level), as values copied on the stack are.
+pub(crate) const FRAMES_PER_STEP: usize = 16;
 
 /// Continuations of library functions: their state while a call they
 /// asked for runs.
@@ -415,6 +418,19 @@ impl Vm {
     /// time and a memory limit is still reached before a step limit.
     pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), RtError> {
         self.charge_steps(bytes / BYTES_PER_STEP)
+    }
+
+    /// Charges looking at the frames down to `level` of a thread `depth`
+    /// frames deep (see `FRAMES_PER_STEP`): a stack 200,000 frames deep
+    /// would otherwise make each walk of it cost as little as a shallow
+    /// one.
+    #[inline]
+    pub(crate) fn charge_frames(&mut self, level: usize, depth: usize) -> Result<(), RtError> {
+        // Most walks are short and cost nothing more than the call.
+        if level < FRAMES_PER_STEP {
+            return Ok(());
+        }
+        self.charge_steps(level.min(depth) / FRAMES_PER_STEP)
     }
 
     /// Charges parsing or decoding `bytes` bytes (see `SCAN_BYTES_PER_STEP`).

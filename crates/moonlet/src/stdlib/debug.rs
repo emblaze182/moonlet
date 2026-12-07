@@ -57,6 +57,9 @@ fn traceback(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         }
     };
     let level = usize::try_from(level).unwrap_or(usize::MAX);
+    // A traceback looks at every frame of the thread.
+    let depth = inspect::depth(vm, co);
+    vm.charge_frames(depth, depth)?;
     let text = match co {
         // Level 0 of the running thread is this function.
         None if level == 0 => {
@@ -428,6 +431,7 @@ mod inspect {
             return vm.ret(&a, &[name]);
         }
         let level = vm.check_int(&a, arg)?;
+        charge_level(vm, co, level)?;
         let Ok(found) = find_local(vm, co, level, n, &a) else {
             return Err(vm.arg_error(&a, arg, "level out of range"));
         };
@@ -445,6 +449,7 @@ mod inspect {
         let (co, arg) = thread_arg(vm, &a);
         let level = vm.check_int(&a, arg)?;
         let n = vm.check_int(&a, arg + 1)?;
+        charge_level(vm, co, level)?;
         let Ok(found) = find_local(vm, co, level, n, &a) else {
             return Err(vm.arg_error(&a, arg, "level out of range"));
         };
@@ -457,6 +462,20 @@ mod inspect {
         }
         let name = vm.new_string(&name)?;
         vm.ret(&a, &[name])
+    }
+
+    /// The frames of the running thread, or of coroutine `co`.
+    pub(super) fn depth(vm: &Vm, co: Option<u32>) -> usize {
+        match co {
+            None => vm.frames.len(),
+            Some(id) => vm.saved(id).map_or(0, |s| s.frames.len()),
+        }
+    }
+
+    /// Charges finding stack `level`: the frames down to it.
+    fn charge_level(vm: &mut Vm, co: Option<u32>, level: i64) -> Result<(), RtError> {
+        let walk = usize::try_from(level).unwrap_or(0);
+        vm.charge_frames(walk, depth(vm, co))
     }
 
     /// The hook settings of the running thread, or of coroutine `co`.
@@ -565,6 +584,9 @@ mod inspect {
             f @ (Value::Closure(_) | Value::Native(_)) => function(vm, f),
             _ => {
                 let level = vm.check_int(&a, arg)?;
+                // Finding the level looks at the frames down to it.
+                let walk = usize::try_from(level).unwrap_or(0);
+                vm.charge_frames(walk, depth(vm, co))?;
                 match usize::try_from(level)
                     .ok()
                     .and_then(|l| at_level(vm, co, l, &a))
@@ -689,10 +711,12 @@ mod inspect {
                 (&saved.frames[..], &saved.stack[..], &saved.conts[..])
             }
         };
-        // Innermost first; nothing from the bottom of a coroutine down.
+        // Innermost first; nothing from the bottom of a coroutine down; as
+        // far as the level and its caller.
         let list: Vec<usize> = (0..frames.len())
             .rev()
             .take_while(|&i| !matches!(frames[i].kind, Kind::CoBase))
+            .take(level.saturating_add(2))
             .collect();
         let named_by =
             |caller: Option<&usize>| caller.and_then(|&i| call_name(vm, frames, conts, i));

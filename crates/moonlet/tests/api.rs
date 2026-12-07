@@ -424,6 +424,43 @@ fn an_explicit_collector_step_pays_for_its_work() {
 }
 
 #[test]
+fn walking_a_deep_stack_pays_for_the_frames() {
+    // A traceback looks at every frame, and `error` with a level and the
+    // debug functions with a level look at frames down to it: a step per
+    // 16 frames, at a depth of 50,000 about 3,000 steps a walk.
+    let walks = [
+        "debug.traceback('x')",
+        "debug.traceback(co, 'x')",
+        "pcall(error, 'x', 1000000)",
+        "debug.getinfo(40000, 'l')",
+        "debug.getinfo(co, 40000, 'l')",
+        "debug.getlocal(40000, 1)",
+        "debug.getlocal(co, 40000, 1)",
+        "debug.setlocal(40000, 1, 0)",
+    ];
+    for walk in walks {
+        let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+        lua.load(
+            "local function deep(d) if d == 0 then coroutine.yield() end return deep(d - 1) + 1 end
+             co = coroutine.create(deep) coroutine.resume(co, 50000) n = 0",
+        )
+        .exec()
+        .unwrap();
+        lua.set_step_limit(Some(1_000_000));
+        let e = lua
+            .load(format!(
+                "local function deep(d) if d == 0 then while true do {walk} n = n + 1 end end \
+                 return deep(d - 1) + 1 end deep(50000)"
+            ))
+            .exec()
+            .unwrap_err();
+        assert!(matches!(e, Error::StepLimit), "{walk}: {e:?}");
+        let n: i64 = lua.globals().get("n").unwrap();
+        assert!(n < 1_000, "{walk}: {n} walks");
+    }
+}
+
+#[test]
 fn finalizers_stay_within_the_limits() {
     // A finalizer that never ends is stopped by the step limit, which no
     // finalizer can catch.
