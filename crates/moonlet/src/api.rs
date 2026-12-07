@@ -2,11 +2,11 @@
 //! changes little to use moonlet.
 
 use crate::error::{Error, Result};
-use crate::heap::{Native, NativeKind};
+use crate::heap::{MemoryError, Native, NativeKind};
 use crate::stack::StackGuard;
 use crate::value::Value as V;
 use crate::vm::{Exit, MAX_HOST_DEPTH, RtError, Vm};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -17,6 +17,9 @@ pub(crate) struct Inner {
     pub vm: RefCell<Vm>,
     /// Root slots of dropped handles, to free at the next chance.
     pub released: Rc<RefCell<Vec<u32>>>,
+    /// Bytes of buffers dropped while the state was in use, to stop
+    /// counting at the next chance.
+    pub freed: Cell<usize>,
 }
 
 /// A Lua state.
@@ -345,6 +348,27 @@ pub(crate) struct Root {
     lua: Weak<Inner>,
     released: Weak<RefCell<Vec<u32>>>,
     slot: u32,
+    /// The object in the slot: alive while the root is, so no other
+    /// object has its reference meanwhile.
+    obj: V,
+}
+
+/// Whether two roots hold the same object: as `rawequal`, of the same
+/// live state.
+fn same_object(a: &Rc<Root>, b: &Rc<Root>) -> bool {
+    if Rc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.lua.strong_count() == 0 || !Weak::ptr_eq(&a.lua, &b.lua) {
+        return false;
+    }
+    match (a.obj, b.obj) {
+        (V::Table(x), V::Table(y)) => x == y,
+        (V::Closure(x), V::Closure(y)) => x == y,
+        (V::Native(x), V::Native(y)) => x == y,
+        (V::Thread(x), V::Thread(y)) => x == y,
+        _ => false,
+    }
 }
 
 impl Drop for Root {
@@ -410,6 +434,205 @@ impl fmt::Debug for Table {
     }
 }
 
+/// Two handles are equal when they hold the same table, as `rawequal`
+/// compares (`__eq` is not asked). A handle whose state is gone is equal
+/// only to its own clones.
+impl PartialEq for Table {
+    fn eq(&self, other: &Self) -> bool {
+        same_object(&self.root, &other.root)
+    }
+}
+
+/// Two handles are equal when they hold the same function, as `rawequal`
+/// compares. A handle whose state is gone is equal only to its own clones.
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        same_object(&self.root, &other.root)
+    }
+}
+
+/// Two handles are equal when they hold the same coroutine. A handle whose
+/// state is gone is equal only to its own clones.
+impl PartialEq for Thread {
+    fn eq(&self, other: &Self) -> bool {
+        same_object(&self.root, &other.root)
+    }
+}
+
+/// A byte buffer for a host library to build its results in (an encoder's
+/// text, say) as the engine's own library functions build theirs: its
+/// bytes count against the state's memory limit while it holds them, its
+/// spare capacity included, and scripts see them in
+/// `collectgarbage("count")`. Made by [`Lua::create_buffer`]; dropping it
+/// gives the memory back.
+///
+/// ```
+/// let lua = moonlet::Lua::new();
+/// let times = lua.create_function(|lua, (text, n): (moonlet::String, usize)| {
+///     let mut out = lua.create_buffer()?;
+///     for _ in 0..n {
+///         out.push(text.as_bytes())?;
+///     }
+///     out.take_string()
+/// })?;
+/// lua.globals().set("times", times)?;
+/// lua.set_memory_limit(1 << 20)?;
+/// assert_eq!(lua.load("return times('ab', 3)").eval::<String>()?, "ababab");
+/// // Past the limit, a memory error, which the script may catch.
+/// assert!(!lua.load("return pcall(times, 'x', 1 << 21)").eval::<bool>()?);
+/// # Ok::<(), moonlet::Error>(())
+/// ```
+pub struct Buffer {
+    lua: Weak<Inner>,
+    bytes: Vec<u8>,
+    /// Bytes counted in the state's memory: the capacity of `bytes`.
+    counted: usize,
+    /// Bytes pushed since a step was last charged for them.
+    uncharged: usize,
+}
+
+impl Buffer {
+    fn state(&self) -> Result<Rc<Inner>> {
+        self.lua
+            .upgrade()
+            .ok_or(Error::StateUnavailable("the Lua state is gone"))
+    }
+
+    /// Adds `bytes` at the end, and charges a step for each KB added, as
+    /// the engine's library functions do (see [`Lua::charge_steps`]).
+    /// Fails with [`Error::MemoryError`] rather than pass the memory limit
+    /// (after collecting garbage, as the engine does for its own), or with
+    /// [`Error::StepLimit`] past the step limit; the buffer is then as it
+    /// was.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        let uncharged = self.uncharged + bytes.len();
+        if bytes.len() <= self.bytes.capacity() - self.bytes.len()
+            && uncharged < crate::stdlib::BYTES_PER_STEP
+            && self.lua.strong_count() > 0
+        {
+            self.bytes.extend_from_slice(bytes);
+            self.uncharged = uncharged;
+            return Ok(());
+        }
+        self.push_counted(bytes)
+    }
+
+    /// `push` when the buffer grows or a step is due.
+    fn push_counted(&mut self, bytes: &[u8]) -> Result<()> {
+        let inner = self.state()?;
+        let mut vm = inner.vm()?;
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(memory_error)?;
+        if needed > self.bytes.capacity() {
+            self.grow(&mut vm, needed)?;
+        }
+        let uncharged = self.uncharged + bytes.len();
+        charge(&mut vm, (uncharged / crate::stdlib::BYTES_PER_STEP) as u64)?;
+        self.uncharged = uncharged % crate::stdlib::BYTES_PER_STEP;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Room for `needed` bytes: twice the capacity if the limit allows,
+    /// else just what is needed.
+    fn grow(&mut self, vm: &mut Vm, needed: usize) -> Result<()> {
+        let doubled = self.bytes.capacity().saturating_mul(2).max(64);
+        let target = if doubled > needed && vm.heap.mem.charge(doubled - self.counted).is_ok() {
+            doubled
+        } else {
+            let more = needed - self.counted;
+            with_room(vm, |vm| vm.heap.mem.charge(more))?;
+            needed
+        };
+        if self
+            .bytes
+            .try_reserve_exact(target - self.bytes.len())
+            .is_err()
+        {
+            vm.heap.mem.release(target - self.counted);
+            return Err(memory_error());
+        }
+        // The allocator may give more than asked for; that counts too.
+        let capacity = self.bytes.capacity();
+        vm.heap.mem.used = vm.heap.mem.used.saturating_add(capacity - target);
+        self.counted = capacity;
+        Ok(())
+    }
+
+    /// The bytes pushed so far; none once the state is gone.
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.lua.strong_count() == 0 {
+            return &[];
+        }
+        &self.bytes
+    }
+
+    /// The number of bytes pushed so far; 0 once the state is gone.
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    /// Whether the buffer holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Keeps the first `len` bytes, or all if there are fewer. The
+    /// capacity stays, and is still counted.
+    pub fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+
+    /// Takes all the bytes away. The capacity stays, and is still counted.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    /// The bytes as a Lua string; the buffer is empty afterwards, keeps its
+    /// capacity and may be used again. The string is a copy in the state's
+    /// memory, so it needs room of its own while the buffer still holds
+    /// the bytes: past the limit, [`Error::MemoryError`], and the buffer as
+    /// it was.
+    pub fn take_string(&mut self) -> Result<String> {
+        let inner = self.state()?;
+        let mut vm = inner.vm()?;
+        let bytes = &self.bytes;
+        let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
+        let out = String {
+            bytes: vm.heap.str(s).bytes.clone(),
+        };
+        self.bytes.clear();
+        Ok(out)
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.counted == 0 {
+            return;
+        }
+        if let Some(inner) = self.lua.upgrade() {
+            match inner.vm.try_borrow_mut() {
+                Ok(mut vm) => vm.heap.mem.release(self.counted),
+                // In use: a collection freed the function that held the
+                // buffer. Released at the next chance.
+                Err(_) => inner
+                    .freed
+                    .set(inner.freed.get().saturating_add(self.counted)),
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Buffer({} bytes)", self.len())
+    }
+}
+
 impl fmt::Debug for Function {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Function({})", self.root.slot)
@@ -426,6 +649,49 @@ impl Inner {
     fn vm(&self) -> Result<std::cell::RefMut<'_, Vm>> {
         self.vm.try_borrow_mut().map_err(|_| busy())
     }
+}
+
+/// Stops counting the buffers dropped while the state was in use.
+fn release_buffers(vm: &mut Vm, inner: &Inner) {
+    let bytes = inner.freed.replace(0);
+    if bytes > 0 {
+        vm.heap.mem.release(bytes);
+    }
+}
+
+/// Charges a host function's `steps` (see `Lua::charge_steps`).
+fn charge(vm: &mut Vm, steps: u64) -> Result<()> {
+    if vm.host_depth == 0 {
+        return Ok(());
+    }
+    let n = i64::try_from(steps).unwrap_or(i64::MAX);
+    if vm.step_limit.is_none() {
+        // No limit: the work may end a slice, never the call.
+        if vm.slack > 0 {
+            vm.steps = vm.steps.saturating_sub(n).max(-vm.slack);
+        }
+        return Ok(());
+    }
+    vm.steps = vm.steps.saturating_sub(n);
+    vm.charge_steps(0).map_err(|_| Error::StepLimit)
+}
+
+/// Runs `f`; if the memory limit stops it, collects garbage and runs it
+/// once more, as the engine does for its own instructions. The collection
+/// costs steps as an explicit one does.
+fn with_room<T>(
+    vm: &mut Vm,
+    mut f: impl FnMut(&mut Vm) -> std::result::Result<T, MemoryError>,
+) -> Result<T> {
+    if let Ok(v) = f(vm) {
+        return Ok(v);
+    }
+    charge(
+        vm,
+        (vm.heap.mem.total() / crate::stdlib::BYTES_PER_STEP) as u64,
+    )?;
+    vm.collect();
+    f(vm).map_err(|_| memory_error())
 }
 
 /// Frees the root slots of dropped handles.
@@ -459,6 +725,7 @@ impl Lua {
             lua: Rc::downgrade(&self.inner),
             released: Rc::downgrade(&self.inner.released),
             slot,
+            obj: v,
         })
     }
 
@@ -558,6 +825,7 @@ impl Lua {
             inner: Rc::new(Inner {
                 vm: RefCell::new(vm),
                 released,
+                freed: Cell::new(0),
             }),
         })
     }
@@ -574,6 +842,7 @@ impl Lua {
                         lua: Weak::new(),
                         released: Weak::new(),
                         slot: u32::MAX,
+                        obj: V::Nil,
                     }),
                 };
             }
@@ -689,11 +958,18 @@ impl Lua {
         Ok(before)
     }
 
-    /// Bytes the state holds now: its objects, and the room kept for
-    /// objects it freed. This is what the memory limit bounds; scripts see
-    /// only the first part in `collectgarbage("count")`.
+    /// Bytes the state holds now: its objects, the host's buffers
+    /// ([`Buffer`]), and the room kept for objects it freed. This is what
+    /// the memory limit bounds; scripts see the first two in
+    /// `collectgarbage("count")`.
     pub fn used_memory(&self) -> usize {
-        self.inner.vm().map(|vm| vm.heap.mem.total()).unwrap_or(0)
+        self.inner
+            .vm()
+            .map(|mut vm| {
+                release_buffers(&mut vm, &self.inner);
+                vm.heap.mem.total()
+            })
+            .unwrap_or(0)
     }
 
     /// Limits the steps one call from the host may run; `None` for no
@@ -704,6 +980,84 @@ impl Lua {
         if let Ok(mut vm) = self.inner.vm() {
             vm.step_limit = steps;
         }
+    }
+
+    /// Charges `steps` of a host function's work against the step limit of
+    /// the call that runs it. The engine's library functions charge a step
+    /// for each KB they build and one for each 64 bytes they parse or
+    /// decode (a step is about what ten instructions of a script cost); a
+    /// host library that charges at those rates is limited as they are.
+    ///
+    /// Past the limit it returns [`Error::StepLimit`]: returned from the
+    /// host function, it stops the script, and `pcall` cannot catch it. The
+    /// steps stay spent if the error is dropped, so the script stops when
+    /// the host function returns. In a pausable call ([`Function::start`]),
+    /// steps that use up the slice make the call pause when the host
+    /// function returns. With no call running, or with no step limit
+    /// outside a pausable call, it charges nothing.
+    ///
+    /// ```
+    /// let lua = moonlet::Lua::new();
+    /// lua.set_step_limit(Some(10_000));
+    /// let parse = lua.create_function(|lua, text: moonlet::String| {
+    ///     lua.charge_steps(text.as_bytes().len() as u64 / 64)?;
+    ///     Ok(text.as_bytes().len())
+    /// })?;
+    /// lua.globals().set("parse", parse)?;
+    /// assert_eq!(lua.load("return parse(('x'):rep(1000))").eval::<i64>()?, 1000);
+    /// let e = lua.load("pcall(parse, ('x'):rep(1000000))").exec().unwrap_err();
+    /// assert!(matches!(e, moonlet::Error::StepLimit));
+    /// # Ok::<(), moonlet::Error>(())
+    /// ```
+    pub fn charge_steps(&self, steps: u64) -> Result<()> {
+        let mut vm = self.inner.vm()?;
+        charge(&mut vm, steps)
+    }
+
+    /// An empty byte buffer whose bytes count against the state's memory
+    /// limit (see [`Buffer`]).
+    pub fn create_buffer(&self) -> Result<Buffer> {
+        Ok(Buffer {
+            lua: Rc::downgrade(&self.inner),
+            bytes: Vec::new(),
+            counted: 0,
+            uncharged: 0,
+        })
+    }
+
+    /// The error a library function raises: the message after the
+    /// position of the Lua code that called the running host function
+    /// (`"handler.lua:10: message"`), as C Lua's `luaL_error` writes it.
+    /// With no Lua code calling (the host called the function, or a
+    /// library function such as `pcall` did), or outside a host function,
+    /// the message alone. A script sees the text as it is.
+    ///
+    /// ```
+    /// let lua = moonlet::Lua::new();
+    /// let check = lua.create_function(|lua, n: i64| {
+    ///     if n < 0 {
+    ///         return Err(lua.error_with_position("negative"));
+    ///     }
+    ///     Ok(n)
+    /// })?;
+    /// lua.globals().set("check", check)?;
+    /// let (ok, e): (bool, String) = lua
+    ///     .load("return pcall(function()\n  check(-1)\nend)")
+    ///     .set_name("=handler")
+    ///     .eval()?;
+    /// assert_eq!((ok, e.as_str()), (false, "handler:2: negative"));
+    /// # Ok::<(), moonlet::Error>(())
+    /// ```
+    pub fn error_with_position(&self, message: impl fmt::Display) -> Error {
+        let at = self
+            .inner
+            .vm()
+            .ok()
+            .and_then(|vm| vm.host_caller_position());
+        Error::RuntimeError(match at {
+            Some(at) => format!("{at} {message}"),
+            None => message.to_string(),
+        })
     }
 
     /// A function that yields to the host from a pausable call (`Call`):
@@ -742,6 +1096,8 @@ impl Lua {
         let mut vm = self.inner.vm()?;
         release_roots(&mut vm, &self.inner.released);
         vm.collect();
+        // Buffers the collection freed (held by host functions).
+        release_buffers(&mut vm, &self.inner);
         Ok(())
     }
 
@@ -836,6 +1192,7 @@ impl Lua {
             // script's to pay for.
             vm.heap.strings.work.set(0);
             release_roots(&mut vm, &self.inner.released);
+            release_buffers(&mut vm, &self.inner);
         } else if vm.guard.is_some_and(|g| g.exhausted()) {
             return Err(Error::RuntimeError("C stack overflow".into()));
         }
@@ -1324,6 +1681,50 @@ impl Table {
             return Err(Error::runtime("not a table"));
         };
         vm.raw_set(tr, k, v).map_err(|e| to_error(&mut vm, e))
+    }
+
+    /// The table's metatable, read raw as C Lua's `lua_getmetatable`
+    /// reads it: a `__metatable` field does not hide it.
+    pub fn metatable(&self) -> Result<Option<Table>> {
+        let lua = self.lua()?;
+        let mut vm = lua.inner.vm()?;
+        let V::Table(t) = lua.rooted(&vm, &self.root)? else {
+            return Err(Error::runtime("not a table"));
+        };
+        Ok(vm.heap.table(t).meta.map(|m| Table {
+            root: lua.root(&mut vm, V::Table(m)),
+        }))
+    }
+
+    /// Sets the table's metatable, or with `None` takes it away, raw as C
+    /// Lua's `lua_setmetatable` does: a `__metatable` field does not stop
+    /// it. A metatable with a `__gc` field marks the table for
+    /// finalization, as `setmetatable` does.
+    ///
+    /// ```
+    /// let lua = moonlet::Lua::new();
+    /// let point = lua.create_table()?;
+    /// let class = lua.load("return {__index = {kind = 'point'}}").eval::<moonlet::Table>()?;
+    /// point.set_metatable(Some(class.clone()))?;
+    /// assert_eq!(point.get::<String>("kind")?, "point");
+    /// assert!(point.metatable()? == Some(class));
+    /// # Ok::<(), moonlet::Error>(())
+    /// ```
+    pub fn set_metatable(&self, metatable: Option<Table>) -> Result<()> {
+        let lua = self.lua()?;
+        let mut vm = lua.inner.vm()?;
+        let V::Table(t) = lua.rooted(&vm, &self.root)? else {
+            return Err(Error::runtime("not a table"));
+        };
+        let mt = match &metatable {
+            None => None,
+            Some(m) => match lua.rooted(&vm, &m.root)? {
+                V::Table(m) => Some(m),
+                _ => return Err(Error::runtime("not a table")),
+            },
+        };
+        vm.set_metatable(V::Table(t), mt);
+        Ok(())
     }
 
     /// `#t`, with `__len`.

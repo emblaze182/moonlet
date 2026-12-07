@@ -1,5 +1,9 @@
-//! Numbers: conversion from and to strings, and the arithmetic of integers
-//! and floats as §3.4.1 to §3.4.4 of the manual give it.
+//! Numbers as the engine writes them, for host libraries that write
+//! numbers as Lua does.
+//!
+//! (Inside the engine, this is also where numbers are read from strings and
+//! where the arithmetic of integers and floats is, as §3.4.1 to §3.4.4 of
+//! the manual give them.)
 
 use crate::lexer::is_space;
 
@@ -262,15 +266,33 @@ fn scale_by_power_of_two(mut x: f64, mut n: i64) -> f64 {
 /// A float written as `%.14g` writes it, with `.0` added when it would read
 /// back as an integer: how `tostring` writes floats.
 pub(crate) fn float_to_string(f: f64) -> String {
-    let mut text = format_g(f, 14, false);
+    let mut text = format_g(f, 14);
     if text.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
         text.push_str(".0");
     }
     text
 }
 
+/// C's `%.<precision>g`, as `string.format` writes it: every digit
+/// exact, rounded as C rounds them; `inf`, `-inf`, `nan` and `-nan` for
+/// what is not finite. `tostring` writes floats with `format_g(x, 14)`
+/// (and adds `.0` to those that would read back as integers).
+///
+/// ```
+/// use moonlet::number::format_g;
+/// assert_eq!(format_g(0.1, 14), "0.1");
+/// assert_eq!(format_g(1.0 / 3.0, 14), "0.33333333333333");
+/// assert_eq!(format_g(1e15, 14), "1e+15");
+/// assert_eq!(format_g(0.1, 17), "0.10000000000000001");
+/// ```
+pub fn format_g(x: f64, precision: usize) -> String {
+    // A double has at most 767 significant digits; asked for more, C
+    // writes the same as for 800, since it drops the trailing zeros.
+    format_g_alt(x, precision.min(800), false)
+}
+
 /// C's `%.<precision>g`, with `alt` for the `#` flag.
-pub(crate) fn format_g(f: f64, precision: usize, alt: bool) -> String {
+pub(crate) fn format_g_alt(f: f64, precision: usize, alt: bool) -> String {
     if !f.is_finite() {
         return non_finite(f);
     }
@@ -551,9 +573,9 @@ mod tests {
         assert_eq!(float_to_string(f64::INFINITY), "inf");
         assert_eq!(float_to_string(f64::NEG_INFINITY), "-inf");
         assert_eq!(float_to_string(1e300 * 10.0), "1e+301");
-        assert_eq!(format_g(0.5, 1, false), "0.5");
-        assert_eq!(format_g(99999.5, 5, false), "1e+05");
-        assert_eq!(format_g(100.0, 6, true), "100.000");
+        assert_eq!(format_g(0.5, 1), "0.5");
+        assert_eq!(format_g(99999.5, 5), "1e+05");
+        assert_eq!(format_g_alt(100.0, 6, true), "100.000");
         assert_eq!(format_e(12345.678, 2, false), "1.23e+04");
         assert_eq!(format_f(2.5, 0, false), "2");
         assert_eq!(format_f(0.125, 2, false), "0.12");

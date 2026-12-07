@@ -4,6 +4,13 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Added:** what a library outside the engine needs to be held to the same limits as the engine's own:
+  - `Lua::charge_steps`, which charges a host function's work against the step limit; past it the script stops, and `pcall` cannot catch it;
+  - `Buffer` (`Lua::create_buffer`), bytes counted against the memory limit while the host builds them, a step charged for each KB;
+  - `Lua::error_with_position`, an error with the position of the Lua code that called the host function, as a library function raises it;
+  - `Table::metatable` and `Table::set_metatable`, raw;
+  - `PartialEq` for `Table`, `Function` and `Thread`: equal when they hold the same object;
+  - the public module `number`, with `format_g`, C's `%.<precision>g` as `string.format` writes it.
 - **Fixed:** a multiple assignment that assigns an upvalue and, before it, a field of it named by a constant (`b, a.x, a = a, 10, 20` in a closure, or `x, _ENV = 1, t`) set the field in the upvalue's new value.
 - **Fixed:** `os.date` and `os.time` gave dates whose year, less 1900, does not fit a C `int`; they refuse them now, as C Lua does.
 - **Tests:** two more files of the official suite, attrib.lua and files.lua, run with what moonlet leaves out set aside, and pass.

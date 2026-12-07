@@ -1,7 +1,7 @@
 //! The embedding API: a server's use of it, and the limits a script must
 //! never get past.
 
-use moonlet::{Error, Function, Lua, LuaOptions, StdLib, Value};
+use moonlet::{Error, Function, Lua, LuaOptions, StdLib, Table, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -1304,5 +1304,411 @@ fn too_many_results_for_the_resumer_are_an_error_resume_returns() {
             false,
             "too many results to resume".into()
         )
+    );
+}
+
+// ---- what a library outside the engine needs to be as safe as its own ----
+
+/// `work(n)` charges `n` steps, as a host library charges its work;
+/// `ignore(n)` charges them and drops the error.
+fn with_work(lua: &Lua) {
+    let work = lua
+        .create_function(|lua, n: u64| lua.charge_steps(n))
+        .unwrap();
+    let ignore = lua
+        .create_function(|lua, n: u64| {
+            let _ = lua.charge_steps(n);
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("work", work).unwrap();
+    lua.globals().set("ignore", ignore).unwrap();
+}
+
+#[test]
+fn a_host_function_charges_its_work_against_the_step_limit() {
+    let lua = state();
+    lua.set_step_limit(Some(10_000));
+    with_work(&lua);
+    let lines = with_log(&lua);
+    lua.load("for i = 1, 9 do work(1000) end").exec().unwrap();
+    let err = lua.load("work(20000)").exec().unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+    // pcall cannot catch it.
+    let err = lua
+        .load("pcall(work, 20000) pcall(function() work(20000) end) log('caught')")
+        .exec()
+        .unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+    // Ignored, the steps stay spent: the script stops as the host
+    // function returns.
+    let err = lua.load("ignore(20000) log('after')").exec().unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+    assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+    // The next call has the whole limit again.
+    lua.load("work(9000)").exec().unwrap();
+}
+
+#[test]
+fn charging_steps_costs_nothing_without_a_limit_or_a_call() {
+    let lua = state();
+    lua.set_step_limit(None);
+    with_work(&lua);
+    lua.load("for i = 1, 3 do work(math.maxinteger) end")
+        .exec()
+        .unwrap();
+    // Between calls nothing runs, so nothing is charged.
+    lua.set_step_limit(Some(1000));
+    lua.charge_steps(u64::MAX).unwrap();
+    lua.load("local x = 0 for i = 1, 100 do x = x + i end")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn a_host_function_s_steps_end_a_slice_of_a_pausable_call() {
+    for limit in [None, Some(1_000_000)] {
+        let lua = Lua::new();
+        lua.set_step_limit(limit);
+        with_work(&lua);
+        let f: Function = lua
+            .load("return function() for i = 1, 3 do work(150) end return 'done' end")
+            .eval()
+            .unwrap();
+        let mut call = f.start(()).unwrap();
+        let mut pauses = 0;
+        loop {
+            match call.resume((), Some(100)).unwrap() {
+                moonlet::Poll::Paused => pauses += 1,
+                moonlet::Poll::Done(_) => break,
+                moonlet::Poll::Yielded(_) => panic!("it does not yield"),
+            }
+            assert!(pauses < 10);
+        }
+        assert_eq!(pauses, 3, "{limit:?}");
+    }
+}
+
+#[test]
+fn limits_a_host_function_returns_act_as_the_engine_s_own() {
+    let lua = state();
+    let oom = lua
+        .create_function(|_, ()| -> moonlet::Result<()> {
+            Err(Error::MemoryError("the host ran out".into()))
+        })
+        .unwrap();
+    let oos = lua
+        .create_function(|_, ()| -> moonlet::Result<()> { Err(Error::StepLimit) })
+        .unwrap();
+    lua.globals().set("oom", oom).unwrap();
+    lua.globals().set("oos", oos).unwrap();
+    let r: (bool, String, bool, String) = lua
+        .load("local a, b = pcall(oom) local c, d = pcall(string.rep, 'x', 1 << 25) return a, b, c, d")
+        .eval()
+        .unwrap();
+    assert!(!r.2);
+    assert_eq!((r.0, r.1), (r.2, r.3));
+    let err = lua.load("pcall(oos)").exec().unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+}
+
+#[test]
+fn a_buffer_counts_against_the_memory_limit() {
+    let lua = state();
+    lua.gc_collect().unwrap();
+    let before = lua.used_memory();
+    let seen = |lua: &Lua| {
+        lua.load("return collectgarbage('count') * 1024")
+            .eval::<f64>()
+            .unwrap()
+    };
+    let seen_before = seen(&lua);
+    let mut b = lua.create_buffer().unwrap();
+    b.push(&[b'x'; 100_000]).unwrap();
+    assert_eq!(b.len(), 100_000);
+    assert!(lua.used_memory() >= before + 100_000);
+    // A script sees it too.
+    assert!(seen(&lua) >= seen_before + 100_000.0);
+    drop(b);
+    assert!(lua.used_memory() < before + 50_000);
+
+    // Rather than pass the limit, a push fails and leaves the bytes as
+    // they were.
+    lua.set_memory_limit(lua.used_memory() + 50_000).unwrap();
+    let mut b = lua.create_buffer().unwrap();
+    b.push(b"abc").unwrap();
+    let e = b.push(&[0; 100_000]).unwrap_err();
+    assert!(matches!(e, Error::MemoryError(_)), "{e:?}");
+    assert_eq!(b.as_bytes(), b"abc");
+    b.push(&[b'y'; 10_000]).unwrap();
+    let s = b.take_string().unwrap();
+    assert_eq!(s.as_bytes().len(), 10_003);
+    assert!(s.as_bytes().starts_with(b"abcy"));
+    assert!(b.is_empty());
+    b.push(b"again").unwrap();
+    b.truncate(3);
+    assert_eq!(b.take_string().unwrap(), "aga");
+    b.push(b"x").unwrap();
+    b.clear();
+    assert_eq!(b.len(), 0);
+}
+
+#[test]
+fn a_buffer_s_string_needs_room_of_its_own() {
+    let lua = state();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 150_000).unwrap();
+    let mut b = lua.create_buffer().unwrap();
+    b.push(&[b'y'; 100_000]).unwrap();
+    let e = b.take_string().unwrap_err();
+    assert!(matches!(e, Error::MemoryError(_)), "{e:?}");
+    assert_eq!(b.len(), 100_000);
+}
+
+#[test]
+fn a_buffer_charges_a_step_for_each_kb() {
+    let lua = state();
+    lua.set_step_limit(Some(1_000));
+    let build = lua
+        .create_function(|lua, kb: usize| {
+            let mut b = lua.create_buffer()?;
+            for _ in 0..kb {
+                b.push(&[b'z'; 1024])?;
+            }
+            b.take_string()
+        })
+        .unwrap();
+    let bytes = lua
+        .create_function(|lua, n: usize| {
+            let mut b = lua.create_buffer()?;
+            for _ in 0..n {
+                b.push(b"z")?;
+            }
+            Ok(b.len())
+        })
+        .unwrap();
+    lua.globals().set("build", build).unwrap();
+    lua.globals().set("bytes", bytes).unwrap();
+    let n: i64 = lua
+        .load("return #build(100) + bytes(100000)")
+        .eval()
+        .unwrap();
+    assert_eq!(n, 202_400);
+    let err = lua.load("build(5000)").exec().unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+    let err = lua.load("bytes(5000000)").exec().unwrap_err();
+    assert!(matches!(err, Error::StepLimit), "{err:?}");
+}
+
+#[test]
+fn a_buffer_freed_with_the_function_that_held_it_gives_its_memory_back() {
+    let lua = state();
+    lua.gc_collect().unwrap();
+    let before = lua.used_memory();
+    {
+        let mut b = lua.create_buffer().unwrap();
+        b.push(&[1; 200_000]).unwrap();
+        let held = RefCell::new(b);
+        let f = lua
+            .create_function(move |_, ()| Ok(held.borrow().len()))
+            .unwrap();
+        lua.globals().set("f", f).unwrap();
+        let n: usize = lua.load("return f()").eval().unwrap();
+        assert_eq!(n, 200_000);
+        lua.globals().set("f", Value::Nil).unwrap();
+    }
+    assert!(lua.used_memory() >= before + 200_000);
+    // The collector frees the function, and the buffer with it.
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    assert!(
+        lua.used_memory() < before + 100_000,
+        "{} {}",
+        before,
+        lua.used_memory()
+    );
+}
+
+#[test]
+fn a_buffer_whose_state_is_gone_holds_nothing() {
+    let lua = Lua::new();
+    let mut b = lua.create_buffer().unwrap();
+    b.push(b"abc").unwrap();
+    drop(lua);
+    assert!(matches!(b.push(b"d"), Err(Error::StateUnavailable(_))));
+    assert!(b.as_bytes().is_empty());
+    assert_eq!(b.len(), 0);
+    assert!(matches!(b.take_string(), Err(Error::StateUnavailable(_))));
+}
+
+#[test]
+fn metatables_are_read_and_set_raw() {
+    let lua = Lua::new();
+    let lines = with_log(&lua);
+    let t = lua.create_table().unwrap();
+    assert!(t.metatable().unwrap().is_none());
+    let mt = lua.create_table().unwrap();
+    mt.set("__index", lua.create_table_from([("x", 1)]).unwrap())
+        .unwrap();
+    t.set_metatable(Some(mt.clone())).unwrap();
+    assert!(t.metatable().unwrap() == Some(mt.clone()));
+    assert_eq!(t.get::<i64>("x").unwrap(), 1);
+    t.set_metatable(None).unwrap();
+    assert!(t.metatable().unwrap().is_none());
+
+    // A protected metatable: the script sees its field, the host the
+    // table, and the host may change it.
+    let p: Table = lua
+        .load("p = setmetatable({}, {__metatable = 'locked'}) return p")
+        .eval()
+        .unwrap();
+    let field: String = p.metatable().unwrap().unwrap().get("__metatable").unwrap();
+    assert_eq!(field, "locked");
+    p.set_metatable(None).unwrap();
+    assert!(
+        lua.load("return getmetatable(p) == nil")
+            .eval::<bool>()
+            .unwrap()
+    );
+
+    // `__gc` counts as with `setmetatable`.
+    let gc: Table = lua
+        .load("return {__gc = function() log('collected') end}")
+        .eval()
+        .unwrap();
+    lua.create_table().unwrap().set_metatable(Some(gc)).unwrap();
+    lua.load("collectgarbage()").exec().unwrap();
+    assert_eq!(*lines.borrow(), ["collected"]);
+
+    let other = Lua::new();
+    let foreign = other.create_table().unwrap();
+    let e = t.set_metatable(Some(foreign)).unwrap_err();
+    assert!(matches!(e, Error::StateUnavailable(_)), "{e:?}");
+}
+
+#[test]
+fn handles_are_equal_when_they_hold_the_same_object() {
+    use moonlet::Thread;
+    let lua = Lua::new();
+    assert!(lua.globals() == lua.globals());
+    let a = lua.create_table().unwrap();
+    let b = lua.create_table().unwrap();
+    assert!(a != b);
+    lua.globals().set("a", a.clone()).unwrap();
+    let again: Table = lua.globals().get("a").unwrap();
+    assert!(again == a);
+    // `__eq` is not asked.
+    let (x, y): (Table, Table) = lua
+        .load("local mt = {__eq = function() return true end} return setmetatable({}, mt), setmetatable({}, mt)")
+        .eval()
+        .unwrap();
+    assert!(x != y);
+    let f: Function = lua.load("return print").eval().unwrap();
+    let g: Function = lua.globals().get("print").unwrap();
+    let h: Function = lua.globals().get("type").unwrap();
+    assert!(f == g && f != h);
+    let co: Thread = lua
+        .load("co = coroutine.create(print) return co")
+        .eval()
+        .unwrap();
+    let co2: Thread = lua.globals().get("co").unwrap();
+    let co3: Thread = lua.load("return coroutine.create(print)").eval().unwrap();
+    assert!(co == co2 && co != co3);
+    let other = Lua::new();
+    assert!(other.globals() != lua.globals());
+    // With the state gone, only clones of one handle are equal.
+    let kept = a.clone();
+    drop(lua);
+    assert!(kept == a && again != a);
+}
+
+#[test]
+fn a_host_function_raises_errors_with_its_caller_s_position() {
+    let lua = Lua::new();
+    let fail = lua
+        .create_function(|lua, ()| -> moonlet::Result<()> {
+            Err(lua.error_with_position("bad thing"))
+        })
+        .unwrap();
+    lua.globals().set("fail", fail).unwrap();
+    let out: (String, String, String, String) = lua
+        .load(
+            "local _, a = pcall(function()\n\
+             \x20 fail()\n\
+             end)\n\
+             local _, b = pcall(function()\n\
+             \x20 error('bad thing')\n\
+             end)\n\
+             local _, c = pcall(fail)\n\
+             local _, d = coroutine.resume(coroutine.create(function()\n\
+             \n\
+             \x20 fail() end))\n\
+             return a, b, c, d",
+        )
+        .set_name("=t")
+        .eval()
+        .unwrap();
+    assert_eq!(
+        out,
+        (
+            "t:2: bad thing".into(),
+            "t:5: bad thing".into(),
+            "bad thing".into(),
+            "t:10: bad thing".into()
+        )
+    );
+    let e = lua.load("\nfail()").set_name("=u").exec().unwrap_err();
+    assert!(
+        matches!(&e, Error::RuntimeError(m) if m == "u:2: bad thing"),
+        "{e:?}"
+    );
+    // With no Lua code calling, the message alone.
+    let e = lua.error_with_position("alone");
+    assert!(
+        matches!(&e, Error::RuntimeError(m) if m == "alone"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn numbers_are_written_as_string_format_writes_them() {
+    use moonlet::number::format_g;
+    let lua = Lua::new();
+    let values = [
+        0.0,
+        -0.0,
+        0.1,
+        1.0 / 3.0,
+        0.5,
+        2.5,
+        100.0,
+        12345.678,
+        1e-5,
+        1e15,
+        1e16,
+        123456789012345678.0,
+        5e-324,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        -7.25e-300,
+    ];
+    for x in values {
+        lua.globals().set("x", x).unwrap();
+        for p in [0, 1, 6, 14, 17, 40] {
+            let theirs: String = lua
+                .load(format!("return string.format('%.{p}g', x)"))
+                .eval()
+                .unwrap();
+            assert_eq!(format_g(x, p), theirs, "{x:e} {p}");
+        }
+    }
+    assert_eq!(format_g(f64::INFINITY, 14), "inf");
+    assert_eq!(format_g(f64::NEG_INFINITY, 14), "-inf");
+    assert_eq!(format_g(f64::NAN, 14), "nan");
+    assert_eq!(format_g(-f64::NAN, 14), "-nan");
+    // Every digit there is, however many are asked for.
+    assert_eq!(
+        format_g(0.1, usize::MAX),
+        "0.1000000000000000055511151231257827021181583404541015625"
     );
 }

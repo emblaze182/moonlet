@@ -2,7 +2,8 @@
 //! two states at once, with values passed between them (which must be an
 //! error, never a confusion of the two).
 
-use moonlet::{Error, Function, Lua, LuaOptions, MultiValue, StdLib, Value};
+use moonlet::{Buffer, Error, Function, Lua, LuaOptions, MultiValue, StdLib, Value};
+use std::cell::RefCell;
 
 const SNIPPETS: &[&str] = &[
     "return ...",
@@ -65,7 +66,7 @@ fn new_state(limit: usize) -> Lua {
 }
 
 fn host_function(lua: &Lua, kind: u8) -> moonlet::Result<Function> {
-    match kind % 5 {
+    match kind % 9 {
         0 => lua.create_function(|_, args: MultiValue| Ok(args)),
         1 => lua.create_function(|_, ()| Err::<(), _>(Error::runtime("host error"))),
         // Calls back into Lua.
@@ -75,6 +76,29 @@ fn host_function(lua: &Lua, kind: u8) -> moonlet::Result<Function> {
         }),
         // Takes typed arguments, which may not convert.
         3 => lua.create_function(|_, (a, b): (i64, std::string::String)| Ok(format!("{a}{b}"))),
+        // Work charged as a library outside the engine charges it.
+        5 => lua.create_function(|lua, n: i64| lua.charge_steps(n as u64)),
+        // A result built in a counted buffer.
+        6 => lua.create_function(|lua, (s, n): (moonlet::String, i64)| {
+            let mut out = lua.create_buffer()?;
+            for _ in 0..n.clamp(0, 1 << 16) {
+                out.push(s.as_bytes())?;
+            }
+            if n % 3 == 0 {
+                out.truncate(n.unsigned_abs() as usize % 7);
+            }
+            out.take_string()
+        }),
+        7 => lua.create_function(|lua, ()| Err::<(), _>(lua.error_with_position("positioned"))),
+        // Holds a buffer until the collector frees the function.
+        8 => {
+            let held = RefCell::new(lua.create_buffer()?);
+            lua.create_function(move |_, s: moonlet::String| {
+                let mut held = held.borrow_mut();
+                held.push(s.as_bytes())?;
+                Ok(held.len())
+            })
+        }
         _ => lua.create_function(|lua, ()| {
             let f: Function = lua.globals().get("f")?;
             f.call::<Value>(())
@@ -88,6 +112,7 @@ pub fn run(input: &[u8]) {
     let limits = [256 << 10, 4 << 20, 64 << 20];
     let mut states = [new_state(limits[1]), new_state(limits[2])];
     let mut pool: Vec<Value> = Vec::new();
+    let mut buffers: Vec<Buffer> = Vec::new();
     let mut calls = 0;
     while !b.done() && calls < 300 {
         calls += 1;
@@ -101,7 +126,7 @@ pub fn run(input: &[u8]) {
                 pool[b.byte() as usize % pool.len()].clone()
             }
         };
-        match (op >> 1) % 26 {
+        match (op >> 1) % 30 {
             0 => {
                 if let Ok(t) = lua.create_table() {
                     pool.push(Value::Table(t));
@@ -262,6 +287,73 @@ pub fn run(input: &[u8]) {
             18 => {
                 let v = pick(&mut b, &pool);
                 let _ = (v.type_name(), v.is_nil(), format!("{v:?}"));
+                let bits = (0..8).fold(0u64, |n, _| n << 8 | u64::from(b.byte()));
+                let precision = match b.byte() {
+                    255 => usize::MAX,
+                    p => usize::from(p) * 4,
+                };
+                let _ = moonlet::number::format_g(f64::from_bits(bits), precision);
+            }
+            // Metatables, raw; another state's must be an error.
+            26 => {
+                if let Value::Table(t) = pick(&mut b, &pool) {
+                    let _ = match pick(&mut b, &pool) {
+                        Value::Table(m) if b.byte() % 4 != 0 => t.set_metatable(Some(m)),
+                        Value::Nil => t.set_metatable(None),
+                        _ => t.metatable().map(|m| pool.extend(m.map(Value::Table))),
+                    };
+                }
+            }
+            // Identity: a handle equals its clones, whatever the state.
+            27 => {
+                let (x, y) = (pick(&mut b, &pool), pick(&mut b, &pool));
+                match (&x, &y) {
+                    (Value::Table(p), Value::Table(q)) => {
+                        assert!(p == &p.clone());
+                        let _ = p == q;
+                    }
+                    (Value::Function(p), Value::Function(q)) => {
+                        assert!(p == &p.clone());
+                        let _ = p == q;
+                    }
+                    (Value::Thread(p), Value::Thread(q)) => {
+                        assert!(p == &p.clone());
+                        let _ = p == q;
+                    }
+                    _ => {}
+                }
+                let _ = lua.charge_steps(u64::from(b.byte()) << (b.byte() % 64));
+            }
+            // Buffers the host keeps, which may outlive their state.
+            28 => {
+                if let Ok(buffer) = lua.create_buffer() {
+                    buffers.push(buffer);
+                }
+            }
+            29 => {
+                if !buffers.is_empty() {
+                    let i = b.byte() as usize % buffers.len();
+                    let n = 1usize << (b.byte() % 21);
+                    let _ = match b.byte() % 6 {
+                        0 | 1 => buffers[i].push(&vec![b'b'; n]),
+                        2 => buffers[i]
+                            .take_string()
+                            .map(|s| pool.push(Value::String(s))),
+                        3 => {
+                            buffers[i].truncate(n);
+                            Ok(())
+                        }
+                        4 => {
+                            let _ = (buffers[i].as_bytes().len(), buffers[i].is_empty());
+                            buffers[i].clear();
+                            Ok(())
+                        }
+                        _ => {
+                            buffers.swap_remove(i);
+                            Ok(())
+                        }
+                    };
+                }
             }
             _ => {
                 let copy = lua.clone();

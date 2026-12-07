@@ -3,7 +3,7 @@
 
 use super::base::plain_tostring;
 use super::{new_lib, set_field};
-use crate::number::{format_e, format_f, format_g};
+use crate::number::{format_e, format_f, format_g_alt};
 use crate::proto::ArithOp;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Cont, Flow, RtError, Vm};
@@ -638,7 +638,7 @@ fn format_from(
                         }
                         b'f' => format_f(x, spec.precision.unwrap_or(6), spec.alt),
                         _ => {
-                            let t = format_g(x, spec.precision.unwrap_or(6), spec.alt);
+                            let t = format_g_alt(x, spec.precision.unwrap_or(6), spec.alt);
                             if upper { t.to_uppercase() } else { t }
                         }
                     }

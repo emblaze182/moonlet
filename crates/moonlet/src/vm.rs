@@ -774,6 +774,16 @@ impl Vm {
         Some(format!("{}:{}:", proto.source, line))
     }
 
+    /// The position of the Lua code that called the running host function,
+    /// as a library function's error gives it; `None` outside a host
+    /// function, or when no Lua code called it.
+    pub(crate) fn host_caller_position(&self) -> Option<String> {
+        if self.host_floors.is_empty() {
+            return None;
+        }
+        self.position(1)
+    }
+
     /// A stack traceback from `level` (1: the innermost frame), as C Lua
     /// writes it: past 22 levels, the first 10, a line saying how many are
     /// skipped (one fewer than are, as C Lua counts), and the last 11.

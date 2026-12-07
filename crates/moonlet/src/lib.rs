@@ -32,7 +32,7 @@ mod error;
 mod heap;
 mod hook;
 mod lexer;
-mod number;
+pub mod number;
 mod parser;
 mod proto;
 mod stack;
@@ -43,7 +43,7 @@ mod value;
 mod vm;
 
 pub use api::{
-    Call, Chunk, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, LuaOptions,
+    Buffer, Call, Chunk, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, LuaOptions,
     MultiValue, Poll, StdLib, String, Table, TablePairs, TableSequence, Thread, ThreadStatus,
     Value, Variadic,
 };
