@@ -1384,8 +1384,8 @@ impl Chunk<'_> {
             Some(t) => Some(self.lua.rooted(&vm, &t.root)?),
             None => None,
         };
-        let f =
-            crate::stdlib::load_chunk(&mut vm, &self.source, &name, env).map_err(|e| match e {
+        let f = crate::stdlib::load_chunk_with_room(&mut vm, &self.source, &name, env, None)
+            .map_err(|e| match e {
                 crate::stdlib::LoadError::Syntax(message, incomplete_input) => Error::SyntaxError {
                     message: crate::text::for_host(message),
                     incomplete_input,

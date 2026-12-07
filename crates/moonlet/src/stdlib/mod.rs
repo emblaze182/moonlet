@@ -195,6 +195,28 @@ pub(crate) enum LoadError {
     Memory,
 }
 
+/// `load_chunk` for a chunk the host or a script loads: out of memory, it
+/// collects garbage and compiles again, once, as every other allocation
+/// does, the collection paid for as an explicit one is. `call_end` ends
+/// the arguments of the library function that loads, as for
+/// `Vm::collect_from`; `None` from the host.
+pub(crate) fn load_chunk_with_room(
+    vm: &mut Vm,
+    source: &[u8],
+    name: &str,
+    env: Option<Value>,
+    call_end: Option<usize>,
+) -> Result<Value, LoadError> {
+    match load_chunk(vm, source, name, env) {
+        // Outside a call there is nothing to pay.
+        Err(LoadError::Memory) if vm.host_depth == 0 || vm.pay_for_emergency_collection() => {
+            vm.collect_from(call_end);
+            load_chunk(vm, source, name, env)
+        }
+        other => other,
+    }
+}
+
 /// Compiles `source` into a function whose `_ENV` is `env` (the globals
 /// when `None`).
 pub(crate) fn load_chunk(

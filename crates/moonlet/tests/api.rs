@@ -1778,3 +1778,76 @@ fn numbers_are_written_as_string_format_writes_them() {
         "0.1000000000000000055511151231257827021181583404541015625"
     );
 }
+
+/// A state whose garbage (a 1 MB string, the collector stopped) fills it
+/// to 64 KB below its memory limit, a global `source` that needs more than
+/// that to compile (about 200 KB), and `script` compiled before the limit
+/// was set.
+fn full_of_garbage(script: &str) -> (Lua, Function) {
+    let lua = Lua::new();
+    lua.globals().set("source", "x = 1\n".repeat(400)).unwrap();
+    let f = lua.load(script).into_function().unwrap();
+    lua.load("collectgarbage('stop') garbage = string.rep('x', 1 << 20) garbage = nil")
+        .exec()
+        .unwrap();
+    assert!(lua.used_memory() > 1 << 20);
+    lua.set_memory_limit(lua.used_memory() + (64 << 10))
+        .unwrap();
+    (lua, f)
+}
+
+#[test]
+fn compiling_collects_garbage_before_it_runs_out_of_memory() {
+    let (lua, _) = full_of_garbage("");
+    let source: String = lua.globals().get("source").unwrap();
+    lua.load(&source).exec().unwrap();
+    assert_eq!(lua.globals().get::<i64>("x").unwrap(), 1);
+}
+
+#[test]
+fn a_script_s_load_collects_garbage_before_it_runs_out_of_memory() {
+    let (_lua, f) = full_of_garbage("local f = assert(load(source)) f() return x");
+    assert_eq!(f.call::<i64>(()).unwrap(), 1);
+}
+
+#[test]
+fn load_from_a_reader_calls_it_once_through_when_memory_runs_out() {
+    // The reader gives the 2,400 bytes in pieces of 256, then "": read
+    // twice, the second load would see an empty chunk.
+    let (_lua, f) = full_of_garbage(
+        "local at, calls = 1, 0
+         local f = assert(load(function()
+             calls = calls + 1
+             local piece = source:sub(at, at + 255)
+             at = at + 256
+             return piece
+         end))
+         f()
+         return calls, x",
+    );
+    let (calls, x): (i64, i64) = f.call(()).unwrap();
+    assert_eq!(x, 1);
+    assert_eq!(calls, 11);
+}
+
+#[test]
+fn a_load_that_runs_out_of_memory_pays_for_its_collection() {
+    // 32 MB held, so each collection costs 32,768 steps. The source never
+    // fits: 30 failed loads fit in the limit if the collection is free, 12
+    // when it is paid for.
+    let lua = Lua::new();
+    lua.globals().set("source", "x = 1\n".repeat(4000)).unwrap();
+    lua.globals().set("n", 0).unwrap();
+    let f = lua
+        .load("while true do pcall(load, source) n = n + 1 end")
+        .into_function()
+        .unwrap();
+    lua.load("held = string.rep('x', 32 << 20)").exec().unwrap();
+    lua.set_memory_limit(lua.used_memory() + (16 << 10))
+        .unwrap();
+    lua.set_step_limit(Some(1_000_000));
+    let e = f.call::<()>(()).unwrap_err();
+    assert!(matches!(e, Error::StepLimit), "{e:?}");
+    let n: i64 = lua.globals().get("n").unwrap();
+    assert!(n > 0 && n < 20, "{n} loads");
+}

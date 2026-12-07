@@ -2605,6 +2605,16 @@ impl Vm {
         Ok(())
     }
 
+    /// Charges the full collection that follows a memory error as an
+    /// explicit one is charged. False past the step limit: then there is
+    /// no collection, the error stands, and the next charge stops the
+    /// script.
+    pub(crate) fn pay_for_emergency_collection(&mut self) -> bool {
+        let cost = self.heap.mem.total() / crate::stdlib::BYTES_PER_STEP;
+        self.steps = self.steps.saturating_sub(cost as i64);
+        self.steps >= -self.slack
+    }
+
     /// After a memory error in a Lua instruction: collect and run the
     /// instruction again, once.
     fn retry_after_memory_error(&mut self) -> bool {
@@ -2620,11 +2630,7 @@ impl Vm {
             self.retried = None;
             return false;
         }
-        // The collection costs steps as an explicit one does; past the
-        // limit there is no retry, and the next charge stops the script.
-        let cost = self.heap.mem.total() / crate::stdlib::BYTES_PER_STEP;
-        self.steps = self.steps.saturating_sub(cost as i64);
-        if self.steps < -self.slack {
+        if !self.pay_for_emergency_collection() {
             return false;
         }
         let Some(frame) = self.frames.last_mut() else {

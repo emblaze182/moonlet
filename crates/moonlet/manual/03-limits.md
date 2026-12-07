@@ -40,7 +40,7 @@ fn main() -> moonlet::Result<()> {
 
 - **What is counted:** every object, what it owns (a string's bytes, a table's parts, a coroutine's stack), and the host's buffers ([Writing a library](07-libraries.md)). Compiling counts too, so source too large for what the limit leaves is a memory error.
 - **What freeing gives back:** when the collector frees an object, what the object owned is given back. Its slot, a few dozen bytes, is kept for the next object and still counts. So a state that once held a million tables keeps a million slots. A script's `collectgarbage("count")` shows the objects alone; `used_memory()` shows the kept slots as well.
-- **Reaching the limit** is the error "not enough memory". Before an allocation fails, moonlet collects garbage once and tries again. Compiling a chunk is an exception for now: it fails at once if the source does not fit in what the limit leaves. A script may catch the error with `pcall`, and the state goes on.
+- **Reaching the limit** is the error "not enough memory". Before an allocation fails, moonlet collects garbage once and tries again, compiling included. A script may catch the error with `pcall`, and the state goes on.
 
 ## Steps
 

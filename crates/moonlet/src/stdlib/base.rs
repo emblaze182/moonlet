@@ -527,7 +527,15 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             let source = vm.heap.str(s).bytes.clone();
             // C Lua takes the name as a C string: up to its first zero byte.
             let name = name.map_or_else(|| crate::text::name(&source), |n| crate::text::name(&n));
-            finish_load(vm, a.base, &source, &name, mode.as_deref(), env)
+            finish_load(
+                vm,
+                a.base,
+                a.base + a.n,
+                &source,
+                &name,
+                mode.as_deref(),
+                env,
+            )
         }
         reader if reader.is_function() => {
             // Call the reader until it gives nil or an empty string.
@@ -581,7 +589,17 @@ pub(super) fn load_resume(
                 .as_ref()
                 .map_or_else(|| "=(load)".to_string(), |n| crate::text::name(n));
             let source = std::mem::take(&mut state.pieces);
-            finish_load(vm, base, &source, &name, state.mode.as_deref(), state.env)
+            // The arguments are still below the reader's slot, `env` among
+            // them.
+            finish_load(
+                vm,
+                base,
+                at,
+                &source,
+                &name,
+                state.mode.as_deref(),
+                state.env,
+            )
         }
         _ => {
             let msg = vm.new_string(b"reader function must return a string")?;
@@ -593,10 +611,11 @@ pub(super) fn load_resume(
 }
 
 /// Compiles a whole chunk and puts the function (or nil and the message)
-/// at `base`.
+/// at `base`; `load`'s arguments end at `call_end`.
 fn finish_load(
     vm: &mut Vm,
     base: usize,
+    call_end: usize,
     source: &[u8],
     name: &str,
     mode: Option<&[u8]>,
@@ -632,7 +651,7 @@ fn finish_load(
     // Compiling costs up to about 100 ns a byte (a table of names): one
     // step per byte keeps a step's time bounded.
     vm.charge_steps(source.len())?;
-    match super::load_chunk(vm, source, name, env) {
+    match super::load_chunk_with_room(vm, source, name, env, Some(call_end)) {
         Ok(f) => {
             vm.stack[base] = f;
             Ok(Flow::Return(1))
