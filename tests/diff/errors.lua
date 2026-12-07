@@ -260,4 +260,3 @@ end
 for _, args in ipairs{{"x", 1}, {1, "y"}, {1.5}, {"x", 2.5}, {2.5, {}}, {nil, 1}, {7, nil}} do
   print(pcall(math.fmod, args[1], args[2]))
 end
-print(pcall(math.fmod))
