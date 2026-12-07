@@ -66,7 +66,7 @@ The differential tests compare output byte for byte; these differences are delib
 - **Limits are the engine's own:** 200,000 frames and a million stack slots (C Lua counts slots, so very deep recursion stops at another depth and a traceback skips another number of levels); `pcall` may nest as deep as calls do (C Lua stops at about 200 C levels); a `__call` chain stops at 2000; and every step, memory byte and compiled node counts against the host's limits.
 - **Errors:** a syntax error anywhere in a chunk is reported before a `goto` or `break` error or an assignment to a `<const>` variable (moonlet parses the whole chunk before it compiles; C Lua does both at once); a host function called through an expression with no name is `'?'` in messages (C Lua searches the loaded modules for a name); a `__close` run because of an error runs above the function that failed, where C Lua first drops the frames down to the `pcall` (seen only by a traceback or `error(msg, 2)` inside such a `__close`).
 - **Hooks:** a count hook counts moonlet's instructions, which are C Lua's for most code but not every expression (`x = a and b or c` takes other instructions). Line hooks report C Lua's lines.
-- **Time:** `os.date` treats UTC as local time.
+- **Time:** `os.date` treats UTC as local time. `os.time` gives -1 for 1969-12-31 23:59:59, which C Lua refuses: the C library's `mktime` returns -1 for that second and for its errors alike.
 
 ## Not done, by design
 
@@ -96,7 +96,7 @@ The aim is C Lua's own speed everywhere. The slowest now are calls (`fib`, closu
 
 ## Official test suite
 
-24 of the 32 files of the Lua 5.4.7 suite pass. Of the others, most need `io`, binary chunks or the module system. Four of them (calls, db, errors, locals) also run with only those parts set aside, line by line, each with its reason (`tests/suite-parts`), and the rest of each passes. The suite runs with moonlet as it ships (the command-line runner loads every library, as `lua` does).
+24 of the 32 files of the Lua 5.4.7 suite pass. Of the others, most need `io`, binary chunks or the module system. Six of them (attrib, calls, db, errors, files, locals) also run with only those parts set aside, line by line, each with its reason (`tests/suite-parts`), and the rest of each passes. The suite runs with moonlet as it ships (the command-line runner loads every library, as `lua` does).
 
 ## Building and testing
 

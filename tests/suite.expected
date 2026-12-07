@@ -31,7 +31,9 @@ PASS utf8.lua
 PASS vararg.lua
 FAIL verybig.lua: moonlet: verybig.lua:141: attempt to call a nil value (field 'tmpname')
 suite: 24 passed, 8 failed
+PASS part of attrib.lua
 PASS part of calls.lua
 PASS part of db.lua
 PASS part of errors.lua
+PASS part of files.lua
 PASS part of locals.lua

@@ -2,6 +2,12 @@
 
 moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, ...) may change the API, and a new patch version does not.
 
+## Unreleased
+
+- **Fixed:** a multiple assignment that assigns an upvalue and, before it, a field of it named by a constant (`b, a.x, a = a, 10, 20` in a closure, or `x, _ENV = 1, t`) set the field in the upvalue's new value.
+- **Fixed:** `os.date` and `os.time` gave dates whose year, less 1900, does not fit a C `int`; they refuse them now, as C Lua does.
+- **Tests:** two more files of the official suite, attrib.lua and files.lua, run with what moonlet leaves out set aside, and pass.
+
 ## 0.1.0 (2026-12-06)
 
 The first release.
