@@ -1330,10 +1330,17 @@ impl Compiler<'_> {
             self.check_assignable(&exp)?;
             self.line = saved;
             // A local assigned here and used as a table by an earlier
-            // target must be read before the assignment changes it.
-            if let E::Local(r) = exp.e {
-                self.check_conflict(&mut lhs, r)?;
+            // target must be read before the assignment changes it; so
+            // must an upvalue an earlier target indexes by a constant name
+            // (`b, a.x, a = ...`, or a global and `_ENV`). The copy is on
+            // the variable's line, as C Lua's.
+            self.line = t.end_line;
+            match exp.e {
+                E::Local(r) => self.check_conflict(&mut lhs, r)?,
+                E::Upval(up) => self.check_conflict_up(&mut lhs, up)?,
+                _ => {}
             }
+            self.line = saved;
             lhs.push(exp);
         }
         if lhs.len() == 1 && exprs.len() == 1 {
@@ -1376,6 +1383,40 @@ impl Compiler<'_> {
                     if *key == u16::from(local) {
                         *key = u16::from(copy);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// As `check_conflict`, for an upvalue: earlier targets that index it
+    /// by a constant name read it only when they are stored to, after it
+    /// is assigned, so they index a copy of it taken now. (An upvalue used
+    /// as a table with any other key, or as a key, is in a register
+    /// already.)
+    fn check_conflict_up(&mut self, lhs: &mut [Exp], up: u8) -> R<()> {
+        if !lhs
+            .iter()
+            .any(|e| matches!(e.e, E::IndexUp { up: u, .. } if u == up))
+        {
+            return Ok(());
+        }
+        let copy = self.reserve(1)?;
+        self.emit(Op::GetUpval { a: copy, up });
+        for e in lhs.iter_mut() {
+            if let E::IndexUp { up: u, k } = e.e {
+                if u == up {
+                    let key = if (k as usize) < MAX_RK_CONST {
+                        RK_CONST + k
+                    } else {
+                        let r = self.reserve(1)?;
+                        self.emit(Op::LoadK {
+                            a: r,
+                            k: u32::from(k),
+                        });
+                        u16::from(r)
+                    };
+                    e.e = E::Index { t: copy, key };
                 }
             }
         }

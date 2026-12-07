@@ -186,6 +186,11 @@ print(14, trace("print('x')\nlocal t = setmetatable({}, {__index = function(t, k
 print(15, trace("error('boom')", "cr"))
 print(16, trace("local function f(...) return ... end\nreturn f(1, 2, 3)", "crl"))
 print(17, trace("local function f(n) if n > 0 then return f(n - 1) end return 0 end\nreturn f(2)", "cr"))
+-- A variable assigned with a field of it, over several lines: its copy is on its own line.
+print(18, trace("local a, b = {}, nil\nb,\na.x,\na\n= a,\n10, 20\nreturn b.x", "l"))
+local up = "local a, b = {}, nil\nlocal function f()\n  b,\n  a.x,\n  a\n  = a,\n  10, 20\nend\nf()\nreturn b.x"
+print(19, trace(up, "l"))
+print(20, trace(up, "", 1))
 do
   local log = {}
   debug.sethook(function(e, l)

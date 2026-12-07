@@ -77,6 +77,13 @@ fn broken_down(t: i64) -> Tm {
     }
 }
 
+/// Whether a date can be represented as C's broken-down time holds it:
+/// its year, less 1900, in a C `int`, as C Lua requires of what `os.date`
+/// shows and what `os.time` normalizes.
+fn representable(tm: &Tm) -> bool {
+    i32::try_from(tm.year - 1900).is_ok()
+}
+
 fn now() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
@@ -144,19 +151,15 @@ fn time(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let m0 = month - 1;
     let y = year + m0.div_euclid(12);
     let m = m0.rem_euclid(12) + 1;
-    if !(-(1 << 40)..(1 << 40)).contains(&y) {
-        return Err(vm.rt_msg("field 'year' is out-of-bound"));
-    }
     let days = days_from_civil(y, m, 1) + (day - 1);
     let total = days
         .checked_mul(86_400)
         .and_then(|s| s.checked_add(hour.checked_mul(3600)?))
         .and_then(|s| s.checked_add(min.checked_mul(60)?))
         .and_then(|s| s.checked_add(sec));
-    match total {
-        Some(time) => {
+    match total.map(|time| (time, broken_down(time))) {
+        Some((time, tm)) if representable(&tm) => {
             // As C Lua: the table gets the normalized date back.
-            let tm = broken_down(time);
             for (name, v) in [
                 ("year", tm.year),
                 ("month", tm.month),
@@ -172,7 +175,7 @@ fn time(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             set_field(vm, t, "isdst", Value::Bool(false))?;
             vm.ret(&a, &[Value::Int(time)])
         }
-        None => Err(vm.rt_msg("time result cannot be represented in this installation")),
+        _ => Err(vm.rt_msg("time result cannot be represented in this installation")),
     }
 }
 
@@ -365,6 +368,9 @@ fn date(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let utc = fmt.starts_with(b"!");
     let fmt: &[u8] = fmt.strip_prefix(b"!").unwrap_or(&fmt);
     let tm = broken_down(t);
+    if !representable(&tm) {
+        return Err(vm.rt_msg("date result cannot be represented in this installation"));
+    }
     if fmt.starts_with(b"*t") {
         let table = vm.heap.new_table(0, 9)?;
         for (name, v) in [

@@ -26,3 +26,30 @@ arr[k], k = 10, 2 print(arr[1], arr[2], k)
 k = 1 k, arr[k] = 3, 30 print(arr[1], arr[3], k)
 local s = setmetatable({}, {__newindex = function(_, k2, v) L(k2 .. "<-" .. v) end})
 s.a, s.b, s.c = 1, 2, 3 print(table.concat(log, " ")) log = {}
+-- An upvalue assigned in the same statement as a field of it named by a
+-- constant: the field is set in the table the upvalue held before.
+do
+  local a, b = {}, nil
+  local function f() b, a.x, a = a, 10, 20 end
+  f() print(a, b.x)
+  a = {}
+  local function g() a, b, a.y = 5, a, 7 end
+  g() print(a, b.y)
+  local c = {} local old = c
+  local function h() c.p, c.q, c = 1, 2, 3 end
+  h() print(c, old.p, old.q)
+  local d = {} old = d
+  local function k() d, d.w = 4, 5 end
+  k() print(d, old.w)
+end
+do -- a global and _ENV, through an upvalue
+  local p, G, t = print, {}, {}
+  local _ENV = G
+  local function f() gz, _ENV = 3, t end
+  f() p(G.gz, t.gz, _ENV == t)
+end
+local G, env = _G, {}
+gx, _ENV = 1, env
+G.print(G.gx, env.gx)
+_ENV = G
+gx = nil
