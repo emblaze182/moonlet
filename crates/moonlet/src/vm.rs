@@ -65,10 +65,18 @@ pub(crate) struct Args {
     pub func: NativeRef,
 }
 
-/// What a library function asks for when it is done.
+/// What a library function asks for when it is done: almost always to
+/// return `n` values. Anything else it asks for it puts in `Vm::request`
+/// first (`Vm::ask`), so that this, or an error, fits in two registers.
 pub(crate) enum Flow {
     /// It returns `n` values, put from `Args::base` on.
     Return(usize),
+    /// What `Vm::request` holds.
+    Request,
+}
+
+/// What a library function asks for besides returning.
+pub(crate) enum Request {
     /// Call the function at `at` with the `nargs` values after it, then
     /// go on with `then` and the results.
     Call { at: usize, nargs: usize, then: Cont },
@@ -136,9 +144,16 @@ pub(crate) enum Cont {
 /// The host's function for warnings.
 pub(crate) type WarnFn = Rc<dyn Fn(&str)>;
 
-/// An error on its way to a `pcall` or to the host.
+/// An error on its way to a `pcall` or to the host. One pointer, so that
+/// every function that may fail returns its result in registers, not
+/// through memory; what it holds is boxed, an allocation only when an
+/// error is raised.
 #[derive(Debug)]
-pub(crate) enum RtError {
+pub(crate) struct RtError(pub(crate) Box<Raised>);
+
+/// What an error holds.
+#[derive(Debug)]
+pub(crate) enum Raised {
     /// A Lua error value.
     Value(Value),
     /// A message, position included, not yet made a Lua string.
@@ -147,7 +162,8 @@ pub(crate) enum RtError {
     Memory,
     /// Out of steps; `pcall` does not catch this.
     Steps,
-    /// An error a host function returned.
+    /// An error a host function returned (boxed again: it is large, and
+    /// the common errors stay small).
     Host(Box<crate::Error>),
     /// What the message handler of the `xpcall` at frame `depth` made of
     /// an error, on its way to that `xpcall`.
@@ -157,10 +173,41 @@ pub(crate) enum RtError {
     Closing,
 }
 
+/// The constructors run only when an error is raised: cold, so that what
+/// calls them keeps its fast path small.
 impl RtError {
+    #[cold]
+    pub(crate) fn value(v: Value) -> RtError {
+        RtError(Box::new(Raised::Value(v)))
+    }
+    #[cold]
+    pub(crate) fn msg(m: String) -> RtError {
+        RtError(Box::new(Raised::Msg(m)))
+    }
+    #[cold]
+    pub(crate) fn memory() -> RtError {
+        RtError(Box::new(Raised::Memory))
+    }
+    #[cold]
+    pub(crate) fn steps() -> RtError {
+        RtError(Box::new(Raised::Steps))
+    }
+    #[cold]
+    pub(crate) fn host(e: crate::Error) -> RtError {
+        RtError(Box::new(Raised::Host(Box::new(e))))
+    }
+    #[cold]
+    pub(crate) fn handled(depth: usize, value: Value) -> RtError {
+        RtError(Box::new(Raised::Handled { depth, value }))
+    }
+    #[cold]
+    pub(crate) fn closing() -> RtError {
+        RtError(Box::new(Raised::Closing))
+    }
+
     /// The value this error holds, for the collector.
     pub(crate) fn values(&self, out: &mut Vec<Value>) {
-        if let RtError::Value(v) | RtError::Handled { value: v, .. } = self {
+        if let Raised::Value(v) | Raised::Handled { value: v, .. } = &*self.0 {
             out.push(*v);
         }
     }
@@ -168,7 +215,7 @@ impl RtError {
 
 impl From<MemoryError> for RtError {
     fn from(_: MemoryError) -> Self {
-        RtError::Memory
+        RtError::memory()
     }
 }
 
@@ -490,6 +537,9 @@ pub(crate) struct Vm {
     pub warn_on: bool,
     /// Where warnings go: the host's function, if it set one.
     pub warn_fn: Option<WarnFn>,
+    /// What the library function that returned `Flow::Request` asks for;
+    /// taken at once by the call that ran it.
+    pub(crate) request: Option<Request>,
 }
 
 /// The metamethod event an instruction calls, when it calls one.
@@ -632,6 +682,7 @@ impl Vm {
             slice: None,
             warn_on: false,
             warn_fn: None,
+            request: None,
         })
     }
 
@@ -688,7 +739,7 @@ impl Vm {
     #[cold]
     fn overflow(&self) -> RtError {
         if self.in_handler() {
-            RtError::Msg("error in error handling".into())
+            RtError::msg("error in error handling".into())
         } else {
             self.rt_msg("stack overflow")
         }
@@ -930,7 +981,7 @@ impl Vm {
             Ok(Exit::HostCall) => {
                 self.pending = None;
                 self.end_call();
-                return Err(RtError::Msg(
+                return Err(RtError::msg(
                     "a host function was called during library setup".into(),
                 ));
             }
@@ -952,8 +1003,8 @@ impl Vm {
         #[cfg(feature = "coverage")]
         crate::cov::hit_message(&msg.to_string());
         match self.position(1) {
-            Some(at) => RtError::Msg(format!("{at} {msg}")),
-            None => RtError::Msg(msg.to_string()),
+            Some(at) => RtError::msg(format!("{at} {msg}")),
+            None => RtError::msg(msg.to_string()),
         }
     }
 
@@ -1119,7 +1170,7 @@ impl Vm {
             }
             Err(KeyError::Nil) => Err(self.rt_msg("table index is nil")),
             Err(KeyError::NaN) => Err(self.rt_msg("table index is NaN")),
-            Err(KeyError::Memory) => Err(RtError::Memory),
+            Err(KeyError::Memory) => Err(RtError::memory()),
         }
     }
 
@@ -1696,10 +1747,8 @@ impl Vm {
             }
         };
         let Flow::Return(n) = flow else {
-            return self.builtin_flow(func, nres, ret, flow);
+            return self.builtin_flow(func, nres, ret);
         };
-        // `Return` holds nothing to drop, and the drop of a `Flow` is a call.
-        std::mem::forget(flow);
         if self.hook.mask != 0 {
             return self.native_return_hooked(func, func + 1, n, nres, ret);
         }
@@ -1707,22 +1756,24 @@ impl Vm {
         Ok(Called::Done)
     }
 
+    /// Asks, from a library function, for `r` instead of returning.
+    #[inline]
+    pub(crate) fn ask(&mut self, r: Request) -> Flow {
+        self.request = Some(r);
+        Flow::Request
+    }
+
     /// What a library function asked for besides returning: to call a
     /// function, resume or leave a coroutine, close one.
     #[inline(never)]
-    fn builtin_flow(
-        &mut self,
-        func: usize,
-        nres: i32,
-        ret: Ret,
-        flow: Flow,
-    ) -> Result<Called, RtError> {
-        match flow {
-            Flow::Return(n) => {
-                self.finish_call(func, func + 1, n, nres, ret);
-                Ok(Called::Done)
-            }
-            Flow::Call { at, nargs, then } => {
+    fn builtin_flow(&mut self, func: usize, nres: i32, ret: Ret) -> Result<Called, RtError> {
+        let Some(request) = self.request.take() else {
+            return Err(RtError::msg(
+                "moonlet: a library function asked for nothing".into(),
+            ));
+        };
+        match request {
+            Request::Call { at, nargs, then } => {
                 self.push_cont(func, nres, ret, then, at)?;
                 match self.call_value(at, nargs, -1, Ret::Values)? {
                     Called::Lua => Ok(Called::Lua),
@@ -1732,15 +1783,15 @@ impl Vm {
                     Called::Done => Ok(Called::Lua),
                 }
             }
-            Flow::Resume { co, base, n, wrap } => {
+            Request::Resume { co, base, n, wrap } => {
                 match self.do_resume(co, base, n, func, nres, ret, wrap)? {
                     Some(Called::Host) => Ok(Called::Host),
                     Some(_) => Ok(Called::Lua),
                     None => Ok(Called::Done),
                 }
             }
-            Flow::Yield { base, n } => self.do_yield(base, n, func, nres, ret),
-            Flow::Close { co } => self.do_close(co, func, nres, ret),
+            Request::Yield { base, n } => self.do_yield(base, n, func, nres, ret),
+            Request::Close { co } => self.do_close(co, func, nres, ret),
         }
     }
 
@@ -1955,10 +2006,7 @@ impl Vm {
             };
             self.error_slot = Value::Nil;
             self.pop_for_unwind();
-            return Err(RtError::Handled {
-                depth: depth as usize,
-                value,
-            });
+            return Err(RtError::handled(depth as usize, value));
         }
         if let Cont::Unwind = cont {
             // A `__close` returned: the error it was called for goes on.
@@ -1966,7 +2014,7 @@ impl Vm {
             self.conts.pop();
             let e = self.unwinding.pop();
             return Err(
-                e.unwrap_or_else(|| RtError::Msg("moonlet: an unwinding lost its error".into()))
+                e.unwrap_or_else(|| RtError::msg("moonlet: an unwinding lost its error".into()))
             );
         }
         let n = self.top.saturating_sub(at);
@@ -1984,7 +2032,12 @@ impl Vm {
                 }
                 None => Ok(Called::Done),
             },
-            Flow::Call { at, nargs, then } => {
+            Flow::Request => {
+                let Some(Request::Call { at, nargs, then }) = self.request.take() else {
+                    return Err(RtError::msg(
+                        "moonlet: a continuation asked to switch threads".into(),
+                    ));
+                };
                 if let Some(Frame {
                     kind: Kind::Cont { at: a },
                     ..
@@ -2008,9 +2061,6 @@ impl Vm {
                     _ => Ok(Called::Lua),
                 }
             }
-            Flow::Resume { .. } | Flow::Yield { .. } | Flow::Close { .. } => Err(RtError::Msg(
-                "moonlet: a continuation asked to switch threads".into(),
-            )),
         }
     }
 
@@ -2025,7 +2075,7 @@ impl Vm {
         match cont {
             Cont::HookCall { nargs } => {
                 let Value::Native(n) = self.stack[func] else {
-                    return Err(RtError::Msg(
+                    return Err(RtError::msg(
                         "moonlet: a hooked call lost its function".into(),
                     ));
                 };
@@ -2077,11 +2127,11 @@ impl Vm {
                     self.ensure_stack(at + 2 + MIN_NATIVE_STACK)?;
                     self.stack[at] = f;
                     self.stack[at + 1] = o;
-                    Ok(Flow::Call {
+                    Ok(self.ask(Request::Call {
                         at,
                         nargs: 1,
                         then: Cont::Finalize,
-                    })
+                    }))
                 }
                 None => Ok(Flow::Return(0)),
             },
@@ -2124,18 +2174,18 @@ impl Vm {
 
     /// The Lua value of an error, which stays as it is.
     pub(crate) fn error_value_of(&mut self, e: &RtError) -> Value {
-        match e {
-            RtError::Value(v) | RtError::Handled { value: v, .. } => *v,
-            RtError::Closing => Value::Nil,
-            RtError::Msg(m) => match self.heap.new_str(&crate::text::to_bytes(m)) {
+        match &*e.0 {
+            Raised::Value(v) | Raised::Handled { value: v, .. } => *v,
+            Raised::Closing => Value::Nil,
+            Raised::Msg(m) => match self.heap.new_str(&crate::text::to_bytes(m)) {
                 Ok(s) => Value::Str(s),
                 Err(_) => self.memory_value(),
             },
-            RtError::Memory => self.memory_value(),
-            RtError::Steps => self
+            Raised::Memory => self.memory_value(),
+            Raised::Steps => self
                 .new_string(b"too many steps")
                 .unwrap_or(self.memory_value()),
-            RtError::Host(e) => {
+            Raised::Host(e) => {
                 let text = e.script_text();
                 match self.heap.new_str(text.as_bytes()) {
                     Ok(s) => Value::Str(s),
@@ -2210,9 +2260,9 @@ impl Vm {
         // Again from here after an error leaves a coroutine through `wrap`:
         // the resumer may have an `xpcall` of its own.
         'threads: loop {
-            let catchable = !matches!(e, RtError::Steps);
+            let catchable = !matches!(*e.0, Raised::Steps);
             // A new error, not one on its way to an `xpcall` or a close.
-            let fresh = catchable && !matches!(e, RtError::Handled { .. } | RtError::Closing);
+            let fresh = catchable && !matches!(*e.0, Raised::Handled { .. } | Raised::Closing);
             // While a coroutine is closed, its frames below this catch
             // nothing.
             let mut floor = self.closing_floor();
@@ -2242,7 +2292,7 @@ impl Vm {
                             let value = self
                                 .new_string(b"error in error handling")
                                 .unwrap_or(self.memory_value());
-                            e = RtError::Handled { depth, value };
+                            e = RtError::handled(depth, value);
                             continue 'threads;
                         }
                     }
@@ -2301,7 +2351,7 @@ impl Vm {
                         let v = self.error_value(e);
                         return self.deliver_results(Value::Nil, v);
                     }
-                    (Kind::Cont { .. }, Some(Cont::Xpcall { .. })) if matches!(e, RtError::Handled { depth, .. } if depth == fi) =>
+                    (Kind::Cont { .. }, Some(Cont::Xpcall { .. })) if matches!(*e.0, Raised::Handled { depth, .. } if depth == fi) =>
                     {
                         let base = frame.base;
                         self.close_upvals(base);
@@ -2328,7 +2378,7 @@ impl Vm {
                             .new_string(b"error in error handling")
                             .unwrap_or(self.memory_value());
                         self.pop_for_unwind();
-                        e = RtError::Handled { depth, value };
+                        e = RtError::handled(depth, value);
                         continue 'threads;
                     }
                     _ => {
@@ -2563,7 +2613,9 @@ impl Vm {
         loop {
             match self.run_frames() {
                 Ok(exit) => return Ok(exit),
-                Err(RtError::Memory) if self.retry_after_memory_error() => continue,
+                Err(e) if matches!(*e.0, Raised::Memory) && self.retry_after_memory_error() => {
+                    continue;
+                }
                 Err(e) => {
                     self.unwind(e)?;
                     if self.pending.is_some() {
@@ -2581,7 +2633,7 @@ impl Vm {
     /// again.
     fn slice_ended(&mut self) -> Result<(), RtError> {
         if self.steps < -self.slack {
-            return Err(RtError::Steps);
+            return Err(RtError::steps());
         }
         let own = self.pause_thread == Some(self.current)
             && self.frames.last().is_some_and(|f| f.guards.pausable())
@@ -2760,15 +2812,15 @@ impl Vm {
                 // Slices: their pointers and lengths are values in
                 // registers, which no store into the stack can change.
                 let Some((mut below, rest)) = vec.split_at_mut_checked(base) else {
-                    return Err(RtError::Msg("moonlet: frame outside the stack".into()));
+                    return Err(RtError::msg("moonlet: frame outside the stack".into()));
                 };
                 let Some((regs, _)) = rest.split_at_mut_checked(WINDOW) else {
-                    return Err(RtError::Msg(
+                    return Err(RtError::msg(
                         "moonlet: frame window outside the stack".into(),
                     ));
                 };
                 let Ok(mut regs) = <&mut [Value; WINDOW]>::try_from(regs) else {
-                    return Err(RtError::Msg(
+                    return Err(RtError::msg(
                         "moonlet: frame window of the wrong size".into(),
                     ));
                 };
@@ -2814,7 +2866,7 @@ impl Vm {
                             if steps >= -self.slack {
                                 return Ok(None);
                             }
-                            return Err(RtError::Steps);
+                            return Err(RtError::steps());
                         }
                     };
                 }
@@ -3952,7 +4004,7 @@ impl Vm {
             }
             (None, _) => {
                 let Kind::Lua { closure, .. } = self.frames[fi].kind else {
-                    return Err(RtError::Msg("moonlet: no Lua frame".into()));
+                    return Err(RtError::msg("moonlet: no Lua frame".into()));
                 };
                 self.exec_slow(slow, closure, base, fi)?
             }
@@ -4909,7 +4961,7 @@ impl Vm {
             if in_lua {
                 self.rt_msg(msg)
             } else {
-                RtError::Msg(msg)
+                RtError::msg(msg)
             }
         };
         let info = |slot: u8| {
@@ -5148,7 +5200,7 @@ impl Vm {
                 }
                 // The limit is checked before the bytes are gathered.
                 if self.heap.mem.total().saturating_add(len) > self.heap.mem.limit {
-                    return Err(RtError::Memory);
+                    return Err(RtError::memory());
                 }
                 let mut out = Vec::with_capacity(len);
                 for i in first..top {
@@ -5380,8 +5432,8 @@ impl Vm {
     /// reach the host as it made them.
     pub(crate) fn host_failed(&mut self, e: RtError) -> Result<(), RtError> {
         self.host_floors.pop();
-        let e = match e {
-            RtError::Host(e) => match &*e {
+        let e = match &*e.0 {
+            Raised::Host(h) => match &**h {
                 crate::Error::BadArgument { pos, cause } => {
                     let text = self.arg_message(
                         self.call_site_name(),
@@ -5391,9 +5443,9 @@ impl Vm {
                     );
                     self.rt_msg(text)
                 }
-                _ => RtError::Host(e),
+                _ => e,
             },
-            e => e,
+            _ => e,
         };
         self.unwind(e)
     }
@@ -5441,5 +5493,22 @@ mod frame_tests {
             "{}",
             size_of::<super::Frame>()
         );
+    }
+
+    /// Every function that may fail returns its result in registers, not
+    /// through memory: the error is one pointer.
+    #[test]
+    fn an_error_is_one_pointer() {
+        assert_eq!(size_of::<super::RtError>(), 8);
+        // And what it points to is small: one allocation of a few words.
+        assert!(
+            size_of::<super::Raised>() <= 32,
+            "{}",
+            size_of::<super::Raised>()
+        );
+        assert!(size_of::<Result<super::Next, super::RtError>>() <= 16);
+        assert!(size_of::<Result<usize, super::RtError>>() <= 16);
+        // A library function's result too.
+        assert!(size_of::<Result<super::Flow, super::RtError>>() <= 16);
     }
 }

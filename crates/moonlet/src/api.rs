@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::heap::{MemoryError, Native, NativeKind};
 use crate::stack::StackGuard;
 use crate::value::Value as V;
-use crate::vm::{Exit, MAX_HOST_DEPTH, RtError, Vm};
+use crate::vm::{Exit, MAX_HOST_DEPTH, Raised, RtError, Vm};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
@@ -787,15 +787,15 @@ fn memory_error() -> Error {
 
 /// Turns an engine error into the host's.
 fn to_error(vm: &mut Vm, e: RtError) -> Error {
-    match e {
-        RtError::Memory => memory_error(),
-        RtError::Steps => Error::StepLimit,
-        RtError::Msg(m) => Error::RuntimeError(crate::text::for_host(m)),
-        RtError::Host(e) => *e,
-        RtError::Handled { value, .. } => to_error(vm, RtError::Value(value)),
+    match *e.0 {
+        Raised::Memory => memory_error(),
+        Raised::Steps => Error::StepLimit,
+        Raised::Msg(m) => Error::RuntimeError(crate::text::for_host(m)),
+        Raised::Host(e) => *e,
+        Raised::Handled { value, .. } => to_error(vm, RtError::value(value)),
         // Never leaves a coroutine being closed.
-        RtError::Closing => Error::RuntimeError("moonlet: a close escaped its coroutine".into()),
-        RtError::Value(v) => Error::RuntimeError(match v {
+        Raised::Closing => Error::RuntimeError("moonlet: a close escaped its coroutine".into()),
+        Raised::Value(v) => Error::RuntimeError(match v {
             V::Str(s) => std::string::String::from_utf8_lossy(vm.heap.bytes(s)).into_owned(),
             V::Int(_) | V::Float(_) => vm
                 .tostring_basic(v)
@@ -1152,9 +1152,9 @@ impl Lua {
     fn call_internal(&self, f: V, args: &[V]) -> Result<MultiValue> {
         self.call_with(|vm| {
             if vm.closed {
-                return Err(RtError::Host(Box::new(Error::StateUnavailable(
+                return Err(RtError::host(Error::StateUnavailable(
                     "the state is closed",
-                ))));
+                )));
             }
             vm.start_call(f, args)
         })
@@ -1241,14 +1241,14 @@ impl Lua {
                             None => vm
                                 .host_results(pending, &internal)
                                 .or_else(|e| vm.host_failed(e)),
-                            Some(e) => vm.host_failed(RtError::Host(Box::new(e))),
+                            Some(e) => vm.host_failed(RtError::host(e)),
                         }
                     }
                     Err(e) => {
                         let e = match e {
-                            Error::MemoryError(_) => RtError::Memory,
-                            Error::StepLimit => RtError::Steps,
-                            other => RtError::Host(Box::new(other)),
+                            Error::MemoryError(_) => RtError::memory(),
+                            Error::StepLimit => RtError::steps(),
+                            other => RtError::host(other),
                         };
                         vm.host_failed(e)
                     }
@@ -2285,7 +2285,7 @@ impl Thread {
         if matches!((v, vm.memory_value()), (V::Str(a), V::Str(b)) if a == b) {
             return Err(memory_error());
         }
-        Err(to_error(&mut vm, RtError::Value(v)))
+        Err(to_error(&mut vm, RtError::value(v)))
     }
 
     /// Where the coroutine stands.

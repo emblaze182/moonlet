@@ -6,7 +6,7 @@ use super::{new_lib, set_field};
 use crate::number::{format_e, format_f, format_g_alt};
 use crate::proto::ArithOp;
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Flow, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Flow, Request, RtError, Vm};
 
 /// The longest string the library builds.
 const MAX_STRING: usize = i32::MAX as usize;
@@ -69,7 +69,7 @@ fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, R
     // The other operand may have the metamethod.
     let event = vm.new_string(op.event().as_bytes())?;
     let Value::Str(event) = event else {
-        return Err(RtError::Memory);
+        return Err(RtError::memory());
     };
     if !matches!(y, Value::Str(_)) {
         let h = vm.metamethod(y, event);
@@ -78,11 +78,11 @@ fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, R
             vm.stack[at] = h;
             vm.stack[at + 1] = x;
             vm.stack[at + 2] = y;
-            return Ok(Flow::Call {
+            return Ok(vm.ask(Request::Call {
                 at,
                 nargs: 2,
                 then: Cont::Lib(Box::new(super::LibCont::Truncate(1))),
-            });
+            }));
         }
     }
     Err(vm.rt_msg(format!(
@@ -154,6 +154,7 @@ fn end_pos(j: i64, len: usize) -> usize {
     }
 }
 
+#[inline]
 fn str_result(vm: &mut Vm, a: &Args, bytes: &[u8]) -> Result<Flow, RtError> {
     let s = vm.new_string(bytes)?;
     vm.ret(a, &[s])
@@ -679,11 +680,11 @@ fn format_from(
                             width: spec.width,
                             precision: spec.precision,
                         };
-                        return Ok(Flow::Call {
+                        return Ok(vm.ask(Request::Call {
                             at,
                             nargs: 1,
                             then: Cont::Lib(Box::new(super::LibCont::Format(Box::new(state)))),
-                        });
+                        }));
                     }
                 }
             }

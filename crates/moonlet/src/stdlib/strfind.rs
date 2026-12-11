@@ -5,13 +5,13 @@ use super::base::{Lookup, lookup};
 use super::pattern::{Capture, Matcher, PatError, SPECIALS, first_byte};
 use crate::heap::{Native, NativeKind};
 use crate::value::*;
-use crate::vm::{Args, Cont, Flow, RtError, Vm};
+use crate::vm::{Args, Cont, Flow, Request, RtError, Vm};
 use std::rc::Rc;
 
 fn pattern_error(vm: &Vm, e: PatError) -> RtError {
     match e {
         PatError::Bad(msg) => vm.rt_msg(msg),
-        PatError::Steps => RtError::Steps,
+        PatError::Steps => RtError::steps(),
     }
 }
 
@@ -27,6 +27,7 @@ fn start_pos(i: i64, len: usize) -> usize {
     }
 }
 
+#[inline]
 fn capture_value(vm: &mut Vm, m: &Matcher, i: usize, s: usize, e: usize) -> Result<Value, RtError> {
     match m
         .get_capture(i, s, e)
@@ -81,7 +82,7 @@ fn find_aux(vm: &mut Vm, a: Args, find: bool) -> Result<Flow, RtError> {
             let mut budget = vm.step_budget();
             let found = plain_find(hay, &pat, &mut budget);
             vm.set_step_budget(budget);
-            found.ok_or(RtError::Steps)?
+            found.ok_or_else(RtError::steps)?
         };
         return match found {
             Some(i) => {
@@ -150,7 +151,7 @@ pub(super) fn gmatch(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let s = string_value(vm, &a, 0)?;
     let p = string_value(vm, &a, 1)?;
     let Value::Str(sr) = s else {
-        return Err(RtError::Memory);
+        return Err(RtError::memory());
     };
     let len = vm.heap.bytes(sr).len();
     // A start past the end goes beyond the last position, where not even
@@ -387,11 +388,11 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                                 vm.stack[at + 1] = obj;
                                 vm.stack[at + 2] = key;
                                 st.pending = (s, e);
-                                return Ok(Flow::Call {
+                                return Ok(vm.ask(Request::Call {
                                     at,
                                     nargs: 2,
                                     then: Cont::Lib(Box::new(LibCont::Gsub(st))),
-                                });
+                                }));
                             }
                         }
                     }
@@ -402,11 +403,11 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                         vm.stack[at] = f;
                         let n = put_captures(vm, &m, s, e, at + 1, true)?;
                         st.pending = (s, e);
-                        return Ok(Flow::Call {
+                        return Ok(vm.ask(Request::Call {
                             at,
                             nargs: n,
                             then: Cont::Lib(Box::new(LibCont::Gsub(st))),
-                        });
+                        }));
                     }
                 }
                 st.pos = e;

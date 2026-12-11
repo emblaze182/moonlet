@@ -9,7 +9,7 @@ use super::{LibCont, LoadError, set_field};
 use crate::heap::{Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Event, Flow, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Event, Flow, Request, RtError, Vm};
 use std::borrow::Cow;
 
 /// The Lua versions, for tables with metamethods. Errors carry no position
@@ -172,13 +172,13 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
     }
     set_field(vm, helpers, "maxint", Value::Int(i64::MAX))?;
     let chunk = super::load_chunk(vm, IN_LUA.as_bytes(), "=[C]", None).map_err(|e| match e {
-        LoadError::Syntax(m, _) => RtError::Msg(m),
-        LoadError::Memory => RtError::Memory,
+        LoadError::Syntax(m, _) => RtError::msg(m),
+        LoadError::Memory => RtError::memory(),
     })?;
     // Run the chunk now, with the helpers, to get the Lua versions.
     let impls = vm.run_now(chunk, &[Value::Table(helpers)])?;
     let Some(Value::Table(impls)) = impls.first().copied() else {
-        return Err(RtError::Msg("table library did not load".into()));
+        return Err(RtError::msg("table library did not load".into()));
     };
     vm.registry.push(Value::Table(impls));
 
@@ -385,11 +385,11 @@ fn to_lua(vm: &mut Vm, a: &Args) -> Result<Flow, RtError> {
     vm.ensure_stack(at + a.n + 2)?;
     vm.stack[at] = slow;
     vm.stack.copy_within(a.base..a.base + a.n, at + 1);
-    Ok(Flow::Call {
+    Ok(vm.ask(Request::Call {
         at,
         nargs: a.n,
         then: Cont::Lib(Box::new(LibCont::Pass)),
-    })
+    }))
 }
 
 fn insert(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -549,7 +549,7 @@ fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let Some(t) = plain(vm, vm.arg(&a, 0)) else {
         if vm.arg(&a, 0).is_nil() && vm.arg(&a, 2).is_nil() {
             // Raised inside a library function: no position, as in C Lua.
-            return Err(RtError::Msg("attempt to get length of a nil value".into()));
+            return Err(RtError::msg("attempt to get length of a nil value".into()));
         }
         return to_lua(vm, &a);
     };

@@ -6,7 +6,7 @@
 
 use crate::heap::Upval;
 use crate::value::*;
-use crate::vm::{Args, Cont, Flow, Frame, Kind, MAX_HOST_DEPTH, Ret, RtError, Vm};
+use crate::vm::{Args, Cont, Flow, Frame, Kind, MAX_HOST_DEPTH, Raised, Request, Ret, RtError, Vm};
 
 /// How far coroutines may resume each other, as C Lua's C stack limit.
 const MAX_RESUME_DEPTH: usize = MAX_HOST_DEPTH as usize;
@@ -344,7 +344,7 @@ impl Vm {
     /// `resume` takes the results.
     fn switch_back(&mut self) -> Result<usize, RtError> {
         let Some(resumer) = self.resume_chain.pop() else {
-            return Err(RtError::Msg("moonlet: no thread to return to".into()));
+            return Err(RtError::msg("moonlet: no thread to return to".into()));
         };
         self.switch_to(resumer);
         self.info[resumer as usize].status = Status::Running;
@@ -369,7 +369,7 @@ impl Vm {
         }
         const MSG: &str = "too many results to resume";
         if matches!(self.conts.last(), Some(Cont::Wrap)) {
-            return Err(RtError::Msg(MSG.into()));
+            return Err(RtError::msg(MSG.into()));
         }
         let m = self.new_string(MSG.as_bytes())?;
         self.ensure_stack(at + 2 + crate::vm::MIN_NATIVE_STACK)?;
@@ -392,12 +392,12 @@ impl Vm {
         crate::cov::hit_str("coroutine: yield");
         if self.current == 0 {
             // Raised in `yield`, a library function: no position, as in C Lua.
-            return Err(RtError::Msg(
+            return Err(RtError::msg(
                 "attempt to yield from outside a coroutine".into(),
             ));
         }
         if !self.yieldable() {
-            return Err(RtError::Msg(
+            return Err(RtError::msg(
                 "attempt to yield across a C-call boundary".into(),
             ));
         }
@@ -449,7 +449,7 @@ impl Vm {
         raised_by: Option<NativeRef>,
     ) -> Result<Option<RtError>, RtError> {
         let me = self.current;
-        if matches!(e, RtError::Steps) {
+        if matches!(*e.0, Raised::Steps) {
             // Out of steps: nothing more runs, not even `__close`.
             self.info[me as usize].status = Status::Dead;
             self.info[me as usize].closing = None;
@@ -457,13 +457,14 @@ impl Vm {
             self.unwinding.clear();
             self.back_to_resumer(Value::Bool(false), &[Value::Nil])?;
             self.release_thread_stack(me);
-            return Ok(Some(RtError::Steps));
+            return Ok(Some(RtError::steps()));
         }
         if self.info[me as usize].closing.is_some() {
             // Its variables are closed: the coroutine is done for good.
-            let (ok, value) = match e {
-                RtError::Closing => (true, Value::Nil),
-                other => (false, self.error_value(other)),
+            let (ok, value) = if matches!(*e.0, Raised::Closing) {
+                (true, Value::Nil)
+            } else {
+                (false, self.error_value(e))
             };
             let info = &mut self.info[me as usize];
             info.closing = None;
@@ -487,7 +488,7 @@ impl Vm {
             // A `wrap` function closes the coroutine, then raises the
             // error (or one from a `__close`).
             self.info[me as usize].closing = Some(self.frames.len());
-            return Ok(Some(RtError::Value(value)));
+            return Ok(Some(RtError::value(value)));
         }
         if let Some(n) = raised_by {
             self.keep_raiser(n);
@@ -538,18 +539,18 @@ impl Vm {
         // Out of memory stays that, for the host to tell.
         if let (Value::Str(a), Value::Str(b)) = (value, self.memory_value()) {
             if a == b {
-                return Some(RtError::Memory);
+                return Some(RtError::memory());
             }
         }
         Some(match value {
             Value::Str(s) => {
                 let msg = crate::text::lossless(self.heap.bytes(s));
                 match self.caller_position_below_cont() {
-                    Some(at) => RtError::Msg(format!("{at}{msg}")),
-                    None => RtError::Value(value),
+                    Some(at) => RtError::msg(format!("{at}{msg}")),
+                    None => RtError::value(value),
                 }
             }
-            other => RtError::Value(other),
+            other => RtError::value(other),
         })
     }
 
@@ -679,9 +680,9 @@ impl Vm {
             info.closing = Some(floor);
             info.error = None;
             return Err(if dead {
-                RtError::Value(error)
+                RtError::value(error)
             } else {
-                RtError::Closing
+                RtError::closing()
             });
         };
         self.ensure_stack(func + 1 + results.len() + crate::vm::MIN_NATIVE_STACK)?;
@@ -738,12 +739,12 @@ pub(crate) fn create(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 pub(crate) fn resume(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let co = check_co(vm, &a, 0)?;
-    Ok(Flow::Resume {
+    Ok(vm.ask(Request::Resume {
         co,
         base: a.base + 1,
         n: a.n.saturating_sub(1),
         wrap: false,
-    })
+    }))
 }
 
 pub(crate) fn wrap(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -767,19 +768,19 @@ pub(crate) fn wrapped(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let Some(Value::Thread(co)) = vm.heap.native(a.func).upvals.first().copied() else {
         return Err(vm.rt_msg("cannot resume dead coroutine"));
     };
-    Ok(Flow::Resume {
+    Ok(vm.ask(Request::Resume {
         co,
         base: a.base,
         n: a.n,
         wrap: true,
-    })
+    }))
 }
 
-pub(crate) fn yield_(_: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    Ok(Flow::Yield {
+pub(crate) fn yield_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    Ok(vm.ask(Request::Yield {
         base: a.base,
         n: a.n,
-    })
+    }))
 }
 
 pub(crate) fn status(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -821,5 +822,5 @@ pub(crate) fn isyieldable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 pub(crate) fn close(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let co = check_co(vm, &a, 0)?;
-    Ok(Flow::Close { co })
+    Ok(vm.ask(Request::Close { co }))
 }

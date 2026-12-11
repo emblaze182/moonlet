@@ -6,7 +6,7 @@ use super::{LibCont, LoadError, new_lib, set_field};
 use crate::heap::{Native, NativeKind};
 use crate::number::float_to_int;
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Flow, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Flow, Request, RtError, Vm};
 use std::borrow::Cow;
 
 /// `min` and `max` for anything but numbers: C Lua compares the arguments
@@ -62,8 +62,8 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
     ];
     let lib = new_lib(vm, "math", &funcs)?;
     let chunk = super::load_chunk(vm, IN_LUA.as_bytes(), "=[C]", None).map_err(|e| match e {
-        LoadError::Syntax(m, _) => RtError::Msg(m),
-        LoadError::Memory => RtError::Memory,
+        LoadError::Syntax(m, _) => RtError::msg(m),
+        LoadError::Memory => RtError::memory(),
     })?;
     let slow = vm.run_now(chunk, &[])?;
     for (i, (name, f)) in [("min", min as Builtin), ("max", max)]
@@ -297,11 +297,11 @@ fn best_of(vm: &mut Vm, a: Args, better: fn(Value, Value) -> bool) -> Result<Flo
         vm.ensure_stack(at + a.n + 2)?;
         vm.stack[at] = slow;
         vm.stack.copy_within(a.base..a.base + a.n, at + 1);
-        return Ok(Flow::Call {
+        return Ok(vm.ask(Request::Call {
             at,
             nargs: a.n,
             then: Cont::Lib(Box::new(LibCont::Truncate(1))),
-        });
+        }));
     }
     let mut best = args[0];
     for &v in &args[1..] {

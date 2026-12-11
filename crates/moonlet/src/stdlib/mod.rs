@@ -482,6 +482,7 @@ impl Vm {
     }
 
     /// Charges library work against the step limit.
+    #[inline]
     pub(crate) fn charge_steps(&mut self, n: usize) -> Result<(), RtError> {
         // With the long strings read through meanwhile.
         let work = self.heap.strings.work.replace(0);
@@ -491,7 +492,7 @@ impl Vm {
         // Within the slack, a slice ends: the driver pauses at the next
         // instruction, not in the middle of this one.
         if self.steps < -self.slack {
-            return Err(RtError::Steps);
+            return Err(RtError::steps());
         }
         Ok(())
     }
@@ -500,7 +501,7 @@ impl Vm {
     /// library functions to check before they build something large.
     pub(crate) fn check_room(&self, bytes: usize) -> Result<(), RtError> {
         if self.heap.mem.total().saturating_add(bytes) > self.heap.mem.limit {
-            return Err(RtError::Memory);
+            return Err(RtError::memory());
         }
         Ok(())
     }
