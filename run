@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One command for everything. It all runs inside Docker, so builds and tests
 # are the same on any machine and in CI.
-#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
+#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | jsondiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -51,6 +51,9 @@ case "${1:-help}" in
       git archive HEAD | docker compose run --rm -T dev bash -c 'rm -rf /tmp/head && mkdir -p /tmp/head && tar -x -C /tmp/head \
         && (cd /tmp/head && cargo build --release --locked -q -p moonlet-cli --target-dir /target/head) \
         && cargo build --release --locked -q -p moonlet-cli && scripts/ab.sh "$@"' ab "$@" ;;
+  # moonlet-json against lua-cjson on generated texts and values:
+  # ./run jsondiff [count] [seed], the count per generator in tests/json/gen.
+  jsondiff) shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-cli && scripts/jsondiff.sh "$@"' jsondiff "$@" ;;
   speed) in_docker bash -c 'cargo build --release --locked -q -p moonlet-cli && scripts/speed.sh' ;;
   # Measures, C Lua and the last commit (built in /target/head) against the
   # working tree: `count` instructions run (cachegrind) for the benchmarks
@@ -71,8 +74,9 @@ case "${1:-help}" in
        perf report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40" ;;
   shell) in_docker bash ;;
   # Everything CI runs: also the comparisons with C Lua (the diff scripts,
-  # and 300 generated programs with a fixed seed, so a failure replays).
-  check) "$0" lint && "$0" test && "$0" suite && "$0" diff && "$0" gendiff 300 1 \
+  # 300 generated programs and 3,000 generated JSON texts, with fixed seeds,
+  # so a failure replays).
+  check) "$0" lint && "$0" test && "$0" suite && "$0" diff && "$0" gendiff 300 1 && "$0" jsondiff 3000 1 \
          && "$0" replay tests/fuzz/*.lua ;;
   *) sed -n '4p' "$0"; exit 1 ;;
 esac

@@ -4,24 +4,18 @@
 # files: a shell variable would drop zero bytes). Run by `./run diff`.
 #
 # The scripts in tests/json load `json` and `json.safe`: moonlet-json in
-# moonlet, lua-cjson in lua5.4, loaded under those names through loadlib so
-# that the name cjson never enters package.loaded. Its `_NAME` is set to
-# "json", the one difference by name alone. A script joins the default
-# list when moonlet-json passes it.
+# moonlet, lua-cjson in lua5.4, loaded under those names by
+# scripts/cjson-as-json.lua. A script joins the default list when
+# moonlet-json passes it.
 set -uo pipefail
 MOONLET=${MOONLET:-/target/release/moonlet}
 files=("$@")
 [ ${#files[@]} -eq 0 ] && files=(tests/diff/*.lua tests/json/decode.lua)
-cjson='local p = package.searchpath("cjson", package.cpath)
-for name, open in pairs{json = "luaopen_cjson", ["json.safe"] = "luaopen_cjson_safe"} do
-  local f = assert(package.loadlib(p, open))
-  package.preload[name] = function (...) local m = f(...) m._NAME = "json" return m end
-end'
 out=$(mktemp -d)
 bad=0
 for f in "${files[@]}"; do
   ref=(lua5.4)
-  case $f in tests/json/*) ref=(lua5.4 -e "$cjson") ;; esac
+  case $f in tests/json/*) ref=(lua5.4 -e "dofile'scripts/cjson-as-json.lua'") ;; esac
   # Error lines differ only in the program's name.
   "${ref[@]}" "$f" 2>&1 | sed 's/^lua5\.4: //' > "$out/want"
   "$MOONLET" "$f" 2>&1 | sed 's/^moonlet: //' > "$out/got"
