@@ -1,7 +1,8 @@
 //! What the comparison scripts in tests/json cannot check: where
 //! moonlet-json differs from lua-cjson by decision, and its limits.
 
-use moonlet::{Error, Lua, Value};
+use moonlet::{Error, Function, Lua, MultiValue, Value};
+use std::time::{Duration, Instant};
 
 /// A state with both modules, as `json` and `safe`.
 fn state() -> Lua {
@@ -121,4 +122,110 @@ fn the_memory_limit_stops_a_large_decode() {
         .eval()
         .expect("eval");
     assert_eq!(n, 2);
+}
+
+/// A table whose `__len` says it is huge is written element by element:
+/// the step limit ends it, as the memory limit does, which a script may
+/// catch.
+#[test]
+fn the_limits_stop_a_huge_length() {
+    const HUGE: &str = "setmetatable({}, {__len = function () return 1 << 40 end})";
+    let lua = state();
+    lua.set_step_limit(Some(100_000));
+    let e = lua.load(format!("json.encode({HUGE})")).exec().unwrap_err();
+    assert!(matches!(e, Error::StepLimit), "{e}");
+    let lua = state();
+    lua.set_memory_limit(4 << 20).expect("limit");
+    let (ok, e): (bool, String) = lua
+        .load(format!("return pcall(json.encode, {HUGE})"))
+        .eval()
+        .expect("eval");
+    assert_eq!((ok, e.as_str()), (false, "not enough memory"));
+    let text: String = lua.load("return json.encode({1})").eval().expect("eval");
+    assert_eq!(text, "[1]");
+}
+
+/// lua-cjson's output is corrupted when `encode` runs inside a `__len` of
+/// the value being encoded, as its buffer is shared; here each call writes
+/// its own text. A setting changed meanwhile waits for the next call.
+#[test]
+fn an_encode_inside_len_writes_its_own_text() {
+    let lua = state();
+    let (outer, inner, sorted): (String, String, String) = lua
+        .load(
+            r#"
+            local inner
+            local t = setmetatable({}, {__len = function ()
+              inner = json.encode({b = 1, a = {2, 3}})
+              json.encode_sort_keys(true)
+              return 1
+            end})
+            local outer = json.encode({x = {t}, y = {1}})
+            return outer, inner, json.encode({y = 1, x = 2})
+            "#,
+        )
+        .eval()
+        .expect("eval");
+    let (a, b) = (r#"{"x":[[null]],"y":[1]}"#, r#"{"y":[1],"x":[[null]]}"#);
+    assert!(outer == a || outer == b, "{outer}");
+    let (a, b) = (r#"{"b":1,"a":[2,3]}"#, r#"{"a":[2,3],"b":1}"#);
+    assert!(inner == a || inner == b, "{inner}");
+    assert_eq!(sorted, r#"{"x":2,"y":1}"#);
+}
+
+/// A `__len` that is a table calling itself through `__call` is stopped as
+/// the engine stops such a call. (C Lua 5.4.6 calls it forever, so this is
+/// not compared.)
+#[test]
+fn a_call_chain_that_loops_is_an_error() {
+    let lua = state();
+    let (ok, e): (bool, String) = lua
+        .load(
+            "local t = setmetatable({}, {}) getmetatable(t).__call = t
+             return pcall(json.encode, setmetatable({}, {__len = t}))",
+        )
+        .eval()
+        .expect("eval");
+    assert_eq!(
+        (ok, e.as_str()),
+        (false, "'__call' chain too long; possible loop")
+    );
+}
+
+/// An object written again keeps the classes of the tables inside it, and
+/// finds each at once when the new walk reaches it: a long walk first, over
+/// tables that are not kept, costs no more for a deep chain of kept ones.
+#[test]
+fn kept_classes_are_found_at_once() {
+    let lua = state();
+    let setup: Function = lua
+        .load(
+            r#"
+            local depth = ...
+            local j = json.new()
+            j.encode_sort_keys(true)
+            local big = {}
+            for i = 1, 20000 do big[i] = {} end
+            local chain = {}
+            local c = chain
+            for _ = 1, depth do local n = {} c[1] = n c = n end
+            c[1] = print
+            return function () return pcall(j.encode, {chain, ["!"] = big}) end
+            "#,
+        )
+        .into_function()
+        .expect("setup");
+    let time = |depth: i64| -> Duration {
+        let encode: Function = setup.call(depth).expect("encode");
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                let _ = encode.call::<MultiValue>(()).expect("call");
+                start.elapsed()
+            })
+            .min()
+            .expect("runs")
+    };
+    let (shallow, deep) = (time(0), time(990));
+    assert!(deep < shallow * 3, "{shallow:?} against {deep:?}");
 }

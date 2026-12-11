@@ -6,8 +6,9 @@
 //! - `parse`: the input as source, compiled only.
 //! - `run`: the input as source, run with a memory and a step limit.
 //! - `api`: the input as host API calls in any order, on two states.
-//! - `json`: the input as a JSON text, decoded by moonlet-json with a
-//!   memory and a step limit.
+//! - `json`: the input as a JSON text, decoded by moonlet-json and encoded
+//!   again, and as steps that build a value to encode, with a memory and a
+//!   step limit; a text written must decode.
 //!
 //! Inputs come from seed files, from mutating the corpus, and from a
 //! grammar of Lua programs. An input that reaches coverage no earlier one

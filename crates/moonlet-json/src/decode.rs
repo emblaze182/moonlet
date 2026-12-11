@@ -729,7 +729,7 @@ fn scale(m: u64, sticky: bool, e: i64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{count_elements, decode};
-    use crate::{Fail, Settings, Shared, Weight};
+    use crate::{Fail, Settings, Weight, test_shared as shared};
     use moonlet::{Error, Function, Lua};
 
     /// Shows a value as tests/json/decode.lua does, `mt` marking `array_mt`.
@@ -752,16 +752,6 @@ mod tests {
           return (getmetatable(v) == mt and "mt" or "") .. "{" .. table.concat(out, ",") .. "}"
         end
         return show"#;
-
-    fn shared(lua: &Lua) -> Shared {
-        let null = lua.create_function(|_, ()| Ok(())).expect("null");
-        Shared {
-            empty_array: null.clone(),
-            null,
-            array_mt: lua.create_table().expect("array_mt"),
-            empty_array_mt: lua.create_table().expect("empty_array_mt"),
-        }
-    }
 
     /// Each text decoded with `settings`, shown, or "E" and the message.
     fn check(settings: &Settings, cases: &[(&str, &str)]) {

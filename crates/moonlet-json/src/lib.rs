@@ -15,8 +15,10 @@
 #![warn(missing_docs)]
 
 mod decode;
+mod encode;
 
 use moonlet::{Buffer, Error, FromLua, Function, Lua, MultiValue, Table, Value};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// The two modules of a state: they share `null`, `empty_array`,
@@ -56,7 +58,28 @@ struct Shared {
 }
 
 /// The settings of one module, with lua-cjson's defaults.
+#[derive(Clone)]
 struct Settings {
+    /// An excessively sparse array is an object instead of an error. An
+    /// array is excessively sparse when the ratio is not 0, its largest
+    /// index passes the safe limit, and it is more than the ratio times
+    /// its count of elements.
+    encode_sparse_convert: bool,
+    encode_sparse_ratio: u32,
+    encode_sparse_safe: u32,
+    /// Tables nested deeper are an error.
+    encode_max_depth: usize,
+    /// Significant digits of floats.
+    encode_number_precision: usize,
+    encode_invalid_numbers: Invalid,
+    /// An empty table is `{}`, else `[]`.
+    encode_empty_table_as_object: bool,
+    /// `/` is written `\/`.
+    encode_escape_forward_slash: bool,
+    /// Functions and threads are left out instead of an error.
+    encode_skip_unsupported_value_types: bool,
+    /// Object keys in the byte order of their texts.
+    encode_sort_keys: bool,
     /// Arrays and objects nested deeper are an error.
     decode_max_depth: usize,
     /// NaN, infinities, hexadecimal, `+` and leading zeros read.
@@ -70,6 +93,16 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            encode_sparse_convert: false,
+            encode_sparse_ratio: 2,
+            encode_sparse_safe: 10,
+            encode_max_depth: 1000,
+            encode_number_precision: 14,
+            encode_invalid_numbers: Invalid::Refuse,
+            encode_empty_table_as_object: true,
+            encode_escape_forward_slash: true,
+            encode_skip_unsupported_value_types: false,
+            encode_sort_keys: false,
             decode_max_depth: 1000,
             decode_invalid_numbers: true,
             decode_array_with_array_mt: false,
@@ -78,9 +111,26 @@ impl Default for Settings {
     }
 }
 
-/// One module: `json` or `json.safe`.
+/// What `encode_invalid_numbers` makes of NaN and the infinities.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "set from Lua with the other settings' functions")
+)]
+enum Invalid {
+    /// An error.
+    Refuse,
+    /// `NaN`, `Infinity` and `-Infinity`.
+    Write,
+    /// `null`.
+    Null,
+}
+
+/// One module: `json`, `json.safe`, or one made by `new()`.
 struct Module {
-    settings: Settings,
+    /// Copied when a call starts: a setting changed while it runs, from a
+    /// `__len` or a finalizer, waits for the next call.
+    settings: RefCell<Settings>,
     /// Reports errors instead of raising them.
     safe: bool,
     shared: Rc<Shared>,
@@ -95,17 +145,33 @@ fn refuse_call(lua: &Lua, message: &'static str) -> moonlet::Result<Function> {
 
 fn module(lua: &Lua, shared: &Rc<Shared>, safe: bool) -> moonlet::Result<Table> {
     let m = Rc::new(Module {
-        settings: Settings::default(),
+        settings: RefCell::new(Settings::default()),
         safe,
         shared: shared.clone(),
     });
-    let t = lua.create_table_with_capacity(0, 8)?;
+    let t = lua.create_table_with_capacity(0, 16)?;
     t.raw_set("_NAME", "json")?;
     t.raw_set("_VERSION", env!("CARGO_PKG_VERSION"))?;
     t.raw_set("null", &shared.null)?;
     t.raw_set("empty_array", &shared.empty_array)?;
     t.raw_set("array_mt", &shared.array_mt)?;
     t.raw_set("empty_array_mt", &shared.empty_array_mt)?;
+    let shared = shared.clone();
+    t.raw_set(
+        "new",
+        lua.create_function(move |lua, _: MultiValue| module(lua, &shared, safe))?,
+    )?;
+    t.raw_set(
+        "encode_sort_keys",
+        flag_setting(lua, &m, |s| &mut s.encode_sort_keys)?,
+    )?;
+    let e = m.clone();
+    t.raw_set(
+        "encode",
+        lua.create_function(move |lua, args: MultiValue| {
+            finish(lua, e.safe, encode_call(lua, &e, &args))
+        })?,
+    )?;
     t.raw_set(
         "decode",
         lua.create_function(move |lua, args: MultiValue| {
@@ -113,6 +179,55 @@ fn module(lua: &Lua, shared: &Rc<Shared>, safe: bool) -> moonlet::Result<Table> 
         })?,
     )?;
     Ok(t)
+}
+
+/// A setting function for a flag: `true`, `false`, "on" or "off" sets it,
+/// nil or nothing keeps it; it returns the flag. A bad argument raises in
+/// both modules, as in lua-cjson.
+fn flag_setting(
+    lua: &Lua,
+    m: &Rc<Module>,
+    field: fn(&mut Settings) -> &mut bool,
+) -> moonlet::Result<Function> {
+    let m = m.clone();
+    lua.create_function(move |lua, args: MultiValue| {
+        let mut settings = m.settings.borrow_mut();
+        let flag = field(&mut settings);
+        match args.as_slice() {
+            [] | [Value::Nil] => {}
+            [Value::Boolean(b)] => *flag = *b,
+            [Value::String(s)] if s == "on" => *flag = true,
+            [Value::String(s)] if s == "off" => *flag = false,
+            [v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))] => {
+                let text = moonlet::String::from_lua(v.clone(), lua)?;
+                let option = format!("invalid option '{}'", text.to_string_lossy());
+                return Err(bad_argument(1, option));
+            }
+            [v] => {
+                let expected = format!("string expected, got {}", v.type_name());
+                return Err(bad_argument(1, expected));
+            }
+            _ => return Err(bad_argument(2, "found too many arguments".into())),
+        }
+        Ok(*flag)
+    })
+}
+
+fn bad_argument(pos: usize, message: String) -> Error {
+    Error::BadArgument {
+        pos,
+        cause: Rc::new(Error::RuntimeError(message)),
+    }
+}
+
+/// `encode(value)`.
+fn encode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
+    let [value] = args else {
+        return Err(Fail::Arg(1, "expected 1 argument".into()));
+    };
+    let settings = m.settings.borrow().clone();
+    let text = encode::encode(lua, value.clone(), &settings, &m.shared)?;
+    Ok(Value::String(text))
 }
 
 /// `decode(text)`: a string, or a number read as its text.
@@ -132,7 +247,8 @@ fn decode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
             ));
         }
     };
-    decode::decode(lua, text.as_bytes(), &m.settings, &m.shared)
+    let settings = m.settings.borrow().clone();
+    decode::decode(lua, text.as_bytes(), &settings, &m.shared)
 }
 
 /// Why a call failed.
@@ -153,18 +269,16 @@ impl From<Error> for Fail {
 
 /// A call's result: raised as lua-cjson raises it, or, in a safe module,
 /// reported as `nil` and the message, as `cjson.safe` reports it. The step
-/// limit is never reported.
+/// limit is never reported. Inlined in each module function: with two
+/// callers the compiler did not, and a `decode` call cost 85 instructions
+/// more, and its loop more too, the code around it placed worse.
+#[inline(always)]
 fn finish(lua: &Lua, safe: bool, r: Result<Value, Fail>) -> moonlet::Result<MultiValue> {
     let message = match r {
         Ok(v) => return Ok(MultiValue::from_vec(vec![v])),
         Err(Fail::Lua(Error::StepLimit)) => return Err(Error::StepLimit),
         Err(Fail::Text(m)) if !safe => return Err(lua.error_with_position(m)),
-        Err(Fail::Arg(pos, m)) if !safe => {
-            return Err(Error::BadArgument {
-                pos,
-                cause: Rc::new(Error::RuntimeError(m)),
-            });
-        }
+        Err(Fail::Arg(pos, m)) if !safe => return Err(bad_argument(pos, m)),
         Err(Fail::Lua(e)) if !safe => return Err(e),
         Err(Fail::Text(m)) => m,
         Err(Fail::Arg(pos, m)) => format!("bad argument #{pos} to '?' ({m})"),
@@ -209,5 +323,17 @@ impl Weight {
             self.buffer.push(&ZEROS[..n])?;
         }
         Ok(())
+    }
+}
+
+/// What the modules share, for the tests of the encoder and the decoder.
+#[cfg(test)]
+fn test_shared(lua: &Lua) -> Shared {
+    let function = || lua.create_function(|_, ()| Ok(())).expect("function");
+    Shared {
+        null: function(),
+        empty_array: function(),
+        array_mt: lua.create_table().expect("array_mt"),
+        empty_array_mt: lua.create_table().expect("empty_array_mt"),
     }
 }
