@@ -1,0 +1,15 @@
+[package]
+name = "moonlet-json"
+description = "JSON for moonlet's scripts, with lua-cjson's interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/emblaze182/moonlet"
+publish = false
+
+[dependencies]
+moonlet = { path = "../moonlet" }
+
+[lints]
+workspace = true

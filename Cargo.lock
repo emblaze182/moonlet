@@ -11,10 +11,19 @@ name = "moonlet-cli"
 version = "0.1.0"
 dependencies = [
  "moonlet",
+ "moonlet-json",
 ]
 
 [[package]]
 name = "moonlet-fuzz"
+version = "0.1.0"
+dependencies = [
+ "moonlet",
+ "moonlet-json",
+]
+
+[[package]]
+name = "moonlet-json"
 version = "0.1.0"
 dependencies = [
  "moonlet",

@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 moonlet = { path = "../moonlet" }
+moonlet-json = { path = "../moonlet-json" }
 
 [lints]
 workspace = true

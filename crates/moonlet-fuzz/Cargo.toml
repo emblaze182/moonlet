@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 moonlet = { path = "../moonlet", features = ["coverage"] }
+moonlet-json = { path = "../moonlet-json" }
 
 [lints]
 workspace = true

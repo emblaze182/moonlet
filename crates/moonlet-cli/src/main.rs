@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use moonlet::{Lua, LuaOptions, StdLib, Value};
+use std::cell::OnceCell;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,6 +85,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// `json` and `json.safe` from moonlet-json, for `require`. Both are made
+/// at the first `require` of either, so that a script that uses neither
+/// does not pay for them, and the two share `null` and the metatables.
+fn add_json(lua: &Lua, preload: &moonlet::Table) -> moonlet::Result<()> {
+    let made: Rc<OnceCell<moonlet_json::Modules>> = Rc::default();
+    for name in ["json", "json.safe"] {
+        let made = made.clone();
+        let loader = lua.create_function(move |lua, _: moonlet::MultiValue| {
+            let pick = |m: &moonlet_json::Modules| match name {
+                "json" => m.json.clone(),
+                _ => m.safe.clone(),
+            };
+            if let Some(modules) = made.get() {
+                return Ok(pick(modules));
+            }
+            let modules = moonlet_json::open(lua)?;
+            let module = pick(&modules);
+            let _ = made.set(modules);
+            Ok(module)
+        })?;
+        preload.raw_set(name, loader)?;
+    }
+    Ok(())
+}
+
 /// What the runner adds for the official test suite, which the engine
 /// itself does not have: `require` (with `package.loaded` and
 /// `package.preload`) and `loadfile` for Lua files in the current folder,
@@ -107,7 +134,9 @@ fn add_runner_functions(lua: &Lua) -> moonlet::Result<()> {
         }
     }
     package.raw_set("loaded", &loaded)?;
-    package.raw_set("preload", lua.create_table()?)?;
+    let preload = lua.create_table()?;
+    add_json(lua, &preload)?;
+    package.raw_set("preload", preload)?;
     package.raw_set("path", "./?.lua")?;
     globals.raw_set("package", &package)?;
     loaded.raw_set("package", &package)?;

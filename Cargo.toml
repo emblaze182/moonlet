@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/moonlet", "crates/moonlet-cli", "crates/moonlet-fuzz"]
+members = ["crates/moonlet", "crates/moonlet-cli", "crates/moonlet-fuzz", "crates/moonlet-json"]
 
 [workspace.package]
 version = "0.1.0"

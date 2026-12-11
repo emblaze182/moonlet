@@ -37,10 +37,10 @@ case "${1:-help}" in
   # Two builds, not one: built together, the runner would get the
   # fuzzer's `coverage` feature (features are shared within one build).
   gendiff) shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-fuzz && cargo build --release --locked -q -p moonlet-cli && scripts/gendiff.sh "$@"' gendiff "$@" ;;
-  # The fuzzer: ./run fuzz parse|run|api|pause [seconds]. Findings go to the
+  # The fuzzer: ./run fuzz parse|run|api|json|pause [seconds]. Findings go to the
   # cargo-target volume, /target/fuzz/<target>/findings.
   fuzz)
-    target="${2:?parse, run or api}"; secs="${3:-60}"
+    target="${2:?parse, run, api, json or pause}"; secs="${3:-60}"
     in_docker sh -c "cargo build --release --locked -q -p moonlet-fuzz && /target/release/moonlet-fuzz $target --seconds $secs --seeds tests/diff --seeds tests/bench --seeds tests/fuzz --seeds /opt/lua-tests" ;;
   # Runs fuzzer findings again with the fuzzer's limits: ./run replay <files in /target/fuzz>.
   replay) shift; in_docker sh -c 'cargo build --release --locked -q -p moonlet-fuzz && /target/release/moonlet-fuzz replay "$@"' replay "$@" ;;

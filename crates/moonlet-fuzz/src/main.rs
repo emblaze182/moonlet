@@ -6,6 +6,8 @@
 //! - `parse`: the input as source, compiled only.
 //! - `run`: the input as source, run with a memory and a step limit.
 //! - `api`: the input as host API calls in any order, on two states.
+//! - `json`: the input as a JSON text, decoded by moonlet-json with a
+//!   memory and a step limit.
 //!
 //! Inputs come from seed files, from mutating the corpus, and from a
 //! grammar of Lua programs. An input that reaches coverage no earlier one
@@ -17,7 +19,7 @@
 //! `gendiff <count>` writes generated deterministic programs instead, for
 //! `scripts/gendiff.sh` to compare with lua5.4.
 //!
-//! Usage: moonlet-fuzz <parse|run|api|pause|gendiff> [--seconds N] [--seed N]
+//! Usage: moonlet-fuzz <parse|run|api|json|pause|gendiff> [--seconds N] [--seed N]
 //! (or `replay FILES`, `replay-pause FILES`)
 //!        [--seeds DIR]... [--out DIR] [--count N]
 
@@ -25,6 +27,7 @@
 
 mod api_target;
 mod grammar;
+mod json_target;
 mod mutate;
 mod rng;
 
@@ -49,6 +52,7 @@ enum Target {
     Parse,
     Run,
     Api,
+    Json,
     /// A deterministic program run straight and as a pausable call cut
     /// into slices of a few steps: the output must be the same.
     Pause,
@@ -130,11 +134,12 @@ fn main() {
         "parse" => Target::Parse,
         "run" => Target::Run,
         "api" => Target::Api,
+        "json" => Target::Json,
         "pause" => Target::Pause,
         "gendiff" => return gendiff(&o),
         _ => {
             eprintln!(
-                "usage: moonlet-fuzz <parse|run|api|pause|gendiff> [--seconds N] [--seed N] [--seeds DIR]... [--out DIR] [--count N]"
+                "usage: moonlet-fuzz <parse|run|api|json|pause|gendiff> [--seconds N] [--seed N] [--seeds DIR]... [--out DIR] [--count N]"
             );
             std::process::exit(1);
         }
@@ -276,6 +281,7 @@ fn next_input(rng: &mut Rng, corpus: &[Vec<u8>], target: Target) -> Vec<u8> {
     let mut input = if fresh {
         match target {
             Target::Api => (0..64 + rng.below(512)).map(|_| rng.next() as u8).collect(),
+            Target::Json => json_target::generate(rng),
             _ => {
                 let statements = 5 + rng.below(30);
                 grammar::Gen::new(rng).chaos(statements).into_bytes()
@@ -307,6 +313,7 @@ fn run_one(target: Target, input: &[u8], seen: &mut [u8]) -> Outcome {
             api_target::run(input);
             None
         }
+        Target::Json => json_target::run(input, LIMIT),
         Target::Pause => {
             if let Some(diff) = pause_differs(input) {
                 panic!("pausing changed the output: {diff}");
@@ -475,8 +482,9 @@ fn merge(coverage: &[u8], seen: &mut [u8]) -> bool {
 fn load_seeds(dirs: &[PathBuf], target: Target) -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for dir in dirs {
-        // Lua seeds are no use to the API target; its own corpus is.
-        if target == Target::Api && !dir.ends_with("corpus") {
+        // Lua seeds are no use to the API and JSON targets; their own
+        // corpus is.
+        if matches!(target, Target::Api | Target::Json) && !dir.ends_with("corpus") {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
