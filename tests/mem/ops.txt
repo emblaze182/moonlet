@@ -1,0 +1,24 @@
+start|1|
+call|10000|local function f(x) return x end for i = 1, N do f(i) end
+method|10000|local o = {m = function(self, x) return x end} for i = 1, N do o:m(i) end
+closure|10000|for i = 1, N do local f = function() return i end end
+table2|10000|for i = 1, N do local t = {i, i} end
+record|10000|for i = 1, N do local t = {x = i, y = i} end
+emptytable|10000|for i = 1, N do local t = {} end
+concat|10000|for i = 1, N do local s = "a" .. i end
+tostring|10000|for i = 1, N do local s = tostring(i) end
+format|10000|for i = 1, N do local s = string.format("%d", i) end
+sub|10000|local s = "hello world" for i = 1, N do local x = s:sub(1, 3 + i % 5) end
+insert|10000|local t = {} for i = 1, N do table.insert(t, i) end
+strkeys|10000|local t = {} for i = 1, N do t["k" .. i] = i end
+pcall|10000|local function f(x) return x end for i = 1, N do pcall(f, i) end
+varargs|10000|local function f(...) return select("#", ...) end for i = 1, N do f(i, i, i) end
+pairs|10000|local t = {a=1, b=2, c=3, d=4} for i = 1, N do for k, v in pairs(t) do end end
+ipairs|10000|local t = {1, 2, 3, 4} for i = 1, N do for k, v in ipairs(t) do end end
+meta|10000|local p = {x = 1} local o = setmetatable({}, {__index = p}) for i = 1, N do local v = o.x end
+gsub|10000|for i = 1, N do local s = ("a b c"):gsub(" ", "_") end
+find|10000|local s = "key=value" for i = 1, N do local a, b = s:find("=", 1, true) end
+coroutine|10000|for i = 1, N do local co = coroutine.wrap(function() coroutine.yield(1) end) co() end
+load|1000|for i = 1, N do local f = load("return 1") end
+upvalue|10000|local n = 0 local function inc() n = n + 1 end for i = 1, N do inc() end
+tconcat|10000|local t = {"a", "b", "c", "d"} for i = 1, N do local s = table.concat(t, ",") end

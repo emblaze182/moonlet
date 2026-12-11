@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One command for everything. It all runs inside Docker, so builds and tests
 # are the same on any machine and in CI.
-#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | profile <bench> | bench | check | shell
+#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -52,12 +52,15 @@ case "${1:-help}" in
         && (cd /tmp/head && cargo build --release --locked -q -p moonlet-cli --target-dir /target/head) \
         && cargo build --release --locked -q -p moonlet-cli && scripts/ab.sh "$@"' ab "$@" ;;
   speed) in_docker bash -c 'cargo build --release --locked -q -p moonlet-cli && scripts/speed.sh' ;;
-  # Instructions run (cachegrind), the last commit against the working tree,
-  # and C Lua: `./run count fib libcalls`. Exact, so it sees small changes.
-  count) shift; shasum -s -c .fetched-lock 2>/dev/null || fetch
+  # Measures, C Lua and the last commit (built in /target/head) against the
+  # working tree: `count` instructions run (cachegrind) for the benchmarks
+  # named, e.g. `./run count fib libcalls`, exact, so it sees small changes;
+  # `mem` live memory per object and compiling's memory (kept, real peak);
+  # `churn` allocations and bytes per operation (memcheck).
+  count|mem|churn) shasum -s -c .fetched-lock 2>/dev/null || fetch
       git archive HEAD | docker compose run --rm -T dev bash -c 'rm -rf /tmp/head && mkdir -p /tmp/head && tar -x -C /tmp/head \
         && (cd /tmp/head && cargo build --release --locked -q -p moonlet-cli --target-dir /target/head) \
-        && cargo build --release --locked -q -p moonlet-cli && scripts/count.sh "$@"' count "$@" ;;
+        && cargo build --release --locked -q -p moonlet-cli && scripts/$0.sh "$@"' "$@" ;;
   # Where the time goes: ./run profile <bench name in tests/bench>.
   profile)
     name="${2:?name of a file in tests/bench, without .lua}"
