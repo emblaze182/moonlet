@@ -1479,6 +1479,7 @@ impl Vm {
         self.steps = self.steps.saturating_sub((work / GC_UNITS_PER_STEP) as i64);
         self.heap.gc.phase = Phase::Sweep;
         self.shrink(top);
+        self.shrink_waiting();
     }
 
     /// Marks from `values` and `upvals` until nothing is gray, tracing the

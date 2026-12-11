@@ -4,6 +4,8 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** a coroutine that waits keeps only the stack it uses: each collection takes back the rest, as C Lua's does, and it grows again when the coroutine runs. 1,000 waiting coroutines take 641 KB, where they took 5.5 MB. A new coroutine starts small and grows once, and its results reach its resumer without a copy in between.
+- **Fixed:** the state each coroutine keeps (about 250 bytes) was not counted against the memory limit.
 - **Changed:** scripts compile in one pass, from the tokens straight to code, as C Lua does; the syntax tree is gone. Compiling a 200 KB script peaks at 2.2 MB, where it took 7.6 MB, and syntax errors are found in C Lua's order, with C Lua's messages. The memory a compile uses is counted against the memory limit as it grows; before, only the finished code was counted.
 - **Fixed:** a closure made in a `repeat` loop's condition that captured a local of the loop's body shared it across the iterations: each such closure saw the last iteration's value, where C Lua gives each its own.
 - **Fixed:** `table.concat` on an empty range from one end of the integers to the other overflowed.

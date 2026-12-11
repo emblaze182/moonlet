@@ -134,6 +134,17 @@ impl Vm {
         let id = match self.free_ids.pop() {
             Some(id) => id,
             None => {
+                // The two lists of thread states are counted as they grow.
+                if self.info.len() == self.info.capacity() {
+                    let more = self.info.capacity().max(4);
+                    self.heap.mem.charge(more * size_of::<Info>())?;
+                    self.info.reserve_exact(more);
+                }
+                if self.saved.len() == self.saved.capacity() {
+                    let more = self.saved.capacity().max(4);
+                    self.heap.mem.charge(more * size_of::<Saved>())?;
+                    self.saved.reserve_exact(more);
+                }
                 self.info.push(Info {
                     status: Status::Dead,
                     object: None,
@@ -146,14 +157,16 @@ impl Vm {
             }
         };
         let object = self.heap.new_thread(id)?;
-        // Slot 0 below its base frame, its function at slot 1.
-        let stack_len = 64;
+        // Slot 0 below its base frame, its function at slot 1: all it
+        // holds until it first runs, when its stack grows once (see
+        // `do_resume`).
+        let stack_len = 2;
         self.heap
             .mem
             .charge(stack_len * size_of::<Value>() + 4 * size_of::<Frame>())?;
-        let mut stack = vec![Value::Nil; stack_len];
-        stack[1] = f;
-        let frames = vec![Frame {
+        let stack = vec![Value::Nil, f];
+        let mut frames = Vec::with_capacity(4);
+        frames.push(Frame {
             func: 0,
             base: 0,
             pc: 0,
@@ -161,7 +174,7 @@ impl Vm {
             guards: Default::default(),
             ret: Ret::Values,
             kind: Kind::CoBase,
-        }];
+        });
         let hook = self.hook.inherited();
         if let Some(s) = self.saved_mut(id) {
             *s = Saved {
@@ -247,8 +260,9 @@ impl Vm {
         self.switch_to(id);
         self.info[id as usize].status = Status::Running;
         if fresh {
-            // The first resume calls its function with the arguments.
-            self.ensure_stack(2 + n + crate::vm::MIN_NATIVE_STACK)?;
+            // The first resume calls its function with the arguments: the
+            // stack grows once, to what a Lua function's frame takes.
+            self.ensure_stack(2 + (n + crate::vm::MIN_NATIVE_STACK).max(crate::vm::WINDOW))?;
             self.take_values(me, base, n, 2);
             self.top = 2 + n;
             return Ok(Some(self.call_value(1, n, -1, Ret::Values)?));
@@ -427,11 +441,17 @@ impl Vm {
     /// The running coroutine's function returned: it is dead, and its
     /// results go to its resumer.
     pub(crate) fn coroutine_done(&mut self) -> Result<(), RtError> {
-        let results: Vec<Value> = self.stack[1..self.top.max(1)].to_vec();
+        let n = self.top.max(1) - 1;
         let me = self.current;
         self.info[me as usize].status = Status::Dead;
         self.close_all_upvals();
-        self.back_to_resumer(Value::Bool(true), &results)?;
+        // Its results go straight from its stack to the resumer's.
+        let at = self.switch_back()?;
+        if self.room_for_results(at, n)? {
+            self.stack[at] = Value::Bool(true);
+            self.take_values(me, 1, n, at + 1);
+            self.top = at + 1 + n;
+        }
         self.release_thread_stack(me);
         Ok(())
     }
@@ -590,6 +610,67 @@ impl Vm {
                 ..Saved::default()
             };
             self.heap.mem.release(bytes);
+        }
+    }
+
+    /// At the end of a collection's marking, as C Lua does: each thread
+    /// that waits gives back the stack and frame space it does not use,
+    /// the register window of its innermost Lua function above all, and
+    /// the room its innermost frame keeps for work. The running one keeps
+    /// its own (`Vm::shrink`); a waiting one's grows back when it runs
+    /// again, as the values it is given are put in place (`do_resume`,
+    /// `room_for_results`) and as its Lua frame is entered.
+    /// Only the threads marking reached: the others are freed by the
+    /// sweep that follows.
+    pub(crate) fn shrink_waiting(&mut self) {
+        for id in 0..self.info.len() {
+            let info = &self.info[id];
+            let reached = info
+                .object
+                .is_some_and(|o| self.heap.gc.is_marked(Value::Thread(o)));
+            if id == self.current as usize || !reached {
+                continue;
+            }
+            let home = info.home as usize;
+            let Some(s) = self.saved.get(home) else {
+                continue;
+            };
+            let len = s.stack.len();
+            let keep = match s.frames.split_last() {
+                Some((last, below)) => {
+                    let own = match last.kind {
+                        Kind::Lua { closure, .. } => {
+                            last.base + self.heap.closure(closure).proto.max_stack as usize
+                        }
+                        Kind::Cont { at } => (at as usize).max(last.base),
+                        Kind::Boundary => last.base,
+                        Kind::CoBase => 2,
+                    };
+                    self.extent(below, 0, len).min(last.base).max(own)
+                }
+                None => 0,
+            }
+            .max(s.top)
+            .min(len);
+            let frames = s.frames.len();
+            if len <= keep + crate::vm::MIN_NATIVE_STACK && s.frames.capacity() == frames {
+                continue;
+            }
+            let Some(s) = self.saved.get_mut(home) else {
+                continue;
+            };
+            let before =
+                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
+            // Into a block of its own, and the old one freed whole: shrunk
+            // in place, the old block's rest would be a hole too small for
+            // the next coroutine's window, and the process would grow with
+            // every coroutine though the count did not.
+            s.stack = s.stack[..keep].to_vec();
+            s.frames.shrink_to_fit();
+            s.conts.shrink_to_fit();
+            let after =
+                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
+            self.heap.mem.release(before.saturating_sub(after));
         }
     }
 

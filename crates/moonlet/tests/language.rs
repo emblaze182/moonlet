@@ -280,3 +280,57 @@ fn collector_barriers_under_stress() {
     lua.globals().set("print", print).unwrap();
     lua.load(script).set_name("gcstress").exec().unwrap();
 }
+
+/// A coroutine that waits keeps only the stack it uses once a collection
+/// has run, as C Lua's does, and grows it back when it runs again: deep
+/// in calls, with open upvalues, and taking many values from `resume`.
+#[test]
+fn a_waiting_coroutine_keeps_only_what_it_uses() {
+    run(
+        "waiting",
+        r##"
+        local function kb() collectgarbage() collectgarbage() return collectgarbage("count") end
+        local before = kb()
+        local t = {}
+        for i = 1, 1000 do
+          t[i] = coroutine.create(function() coroutine.yield() end)
+          coroutine.resume(t[i])
+        end
+        local per = (kb() - before) * 1024 / 1000
+        assert(per < 1600, per)
+        t = nil
+
+        local function deep(n, acc)
+          if n == 0 then
+            local got = {coroutine.yield(acc)}
+            return #got, got[1], got[#got]
+          end
+          local x = n
+          local f = function() return x end
+          return deep(n - 1, acc + f())
+        end
+        local co = coroutine.create(deep)
+        local ok, s = coroutine.resume(co, 50, 0)
+        assert(ok and s == 1275)
+        kb()
+        local many = {}
+        for i = 1, 300 do many[i] = i end
+        local ok2, n, first, last = coroutine.resume(co, table.unpack(many))
+        assert(ok2 and n == 300 and first == 1 and last == 300)
+
+        local get, set
+        local w = coroutine.wrap(function()
+          local v = 1
+          get = function() return v end
+          set = function(x) v = x end
+          local a, b = coroutine.yield()
+          return v + a + b
+        end)
+        w()
+        kb()
+        set(42)
+        assert(get() == 42)
+        assert(w(1, 2) == 45)
+        "##,
+    );
+}

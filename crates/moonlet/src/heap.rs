@@ -585,7 +585,7 @@ impl Gc {
         }
     }
 
-    fn is_marked(&self, v: Value) -> bool {
+    pub(crate) fn is_marked(&self, v: Value) -> bool {
         match v {
             Value::Table(r) => is_set(&self.tables, r.idx),
             Value::Closure(r) => is_set(&self.closures, r.idx),
