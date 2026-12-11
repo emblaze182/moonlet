@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Cycles and instructions of the working tree and of C Lua 5.4.7, both built
-# natively on the Mac, read from the CPU's counters by Xcode's Instruments:
+# Instructions and cycles of the working tree and of C Lua 5.4.7, both built
+# natively on the Mac, as the kernel counts them for each process:
 # `scripts/macos/cycles.sh fib libcalls` (benchmarks of tests/bench).
 #
 # On a Mac, Docker's Linux VM hides the counters, so these
 # measurement builds, and only these, run on the host: offline (moonlet has
-# no dependencies), into a directory outside the project. Needs Xcode and
-# the Rust of the Docker image (1.100) in ~/.cargo/bin.
+# no dependencies), into a directory outside the project. Needs the Command
+# Line Tools (clang) and the Rust of the Docker image (1.100) in ~/.cargo/bin.
 set -eu
 cd "$(dirname "$0")/../.."
 out=${MOONLET_HOST_DIR:-${TMPDIR:-/tmp}/moonlet-host}
@@ -21,5 +21,5 @@ if [ ! -x "$out/lua/src/lua" ]; then
 fi
 scripts=()
 for b in "$@"; do scripts+=("tests/bench/$b.lua"); done
-DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer} python3 scripts/macos/counters.py \
-  scripts/macos/cpu-counters.tracetemplate "C Lua=$out/lua/src/lua" "moonlet=$out/target/release/moonlet" -- "${scripts[@]}"
+python3 scripts/macos/counters.py \
+  "C Lua=$out/lua/src/lua" "moonlet=$out/target/release/moonlet" -- "${scripts[@]}"

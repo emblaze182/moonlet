@@ -1,24 +1,27 @@
-# Cycles and instructions of several builds on several scripts, read from
-# the CPU's own counters by Xcode's Instruments:
-#   counters.py <template> label=binary ... -- script.lua ...
-# Each is run REPS times (5). Instruments sometimes loses samples, a stretch
-# of cycles and of instructions together, which only ever lowers the totals:
-# the instructions are the most any run counted, and the cycles those
-# instructions times the median of the runs' cycles per instruction, which a
-# lost stretch hardly changes. Scripts should run for a third of a second at
-# least. A recording or export that takes over two minutes is a lost run too.
-# Instruments starts the program on its own, not under the terminal, so macOS
-# asks the program itself before it reads files on an external disk, and asks
-# again for every new build: a dialog nobody answers stalls the run until it
-# is lost. Each run therefore reads a copy of the script, in its own
-# directory on the startup disk.
+# Instructions and cycles of several builds on several scripts, as the
+# kernel counts them for each process (proc_pid_rusage, which
+# `/usr/bin/time -l` prints too):
+#   counters.py label=binary ... -- script.lua ...
+# Each is run REPS times (5). The count includes the kernel's work for the
+# process, which only ever adds: the first run of a new build pays about
+# half a percent to read its pages, and now and then a run pays for
+# something else. So the table gives the fewest instructions any run took,
+# which repeats to a hundredth of a percent, with the median of the cycles,
+# which vary with whatever else the machine runs, and the ratio of each
+# build's instructions to the first's. A script that grows large arrays
+# still varies by up to 1% (`tables`): whether macOS can grow a block where
+# it lies, or must copy it, depends on where it placed memory in that run.
 # The string hash seeds are pinned, as by scripts/count.sh on Linux, by a
 # library loaded first: moonlet's seed (Rust's standard library asks
 # CCRandomGenerateBytes) is then the same in each run, and so are the keys
 # that collide. C Lua's mixes the time (pinned too) with addresses macOS
 # randomises, so C Lua's counts stay a little noisy.
-import shutil, subprocess, sys, os, re, tempfile, xml.etree.ElementTree as ET
-env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
+# A helper of our own starts each run and reads its counters after it ends,
+# before reaping it: /usr/bin/time cannot be used, because macOS drops the
+# DYLD_ variables of its own programs, and so of their children, and the
+# seeds would not be pinned.
+import os, shutil, statistics, subprocess, sys, tempfile
+
 PIN = r"""
 #include <CommonCrypto/CommonRandom.h>
 #include <string.h>
@@ -31,64 +34,64 @@ __attribute__((used)) static struct { const void *with, *instead; } interpose[]
     { (const void *)pin_time, (const void *)time },
 };
 """
-pin_dir = tempfile.mkdtemp()
-pin = os.path.join(pin_dir, "pin.dylib")
-# Xcode's own SDK: python3 started by its macOS shim names another (SDKROOT).
-subprocess.run(["xcrun", "clang", "-dynamiclib", "-O2", "-o", pin, "-x", "c", "-"], input=PIN, text=True,
-               env={k: v for k, v in env.items() if k != "SDKROOT"}, check=True)
+RUN = r"""
+#include <fcntl.h>
+#include <libproc.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    posix_spawn_file_actions_t out;
+    posix_spawn_file_actions_init(&out);
+    posix_spawn_file_actions_addopen(&out, 1, "/dev/null", O_WRONLY, 0);
+    pid_t pid;
+    if (posix_spawn(&pid, argv[1], &out, NULL, argv + 1, environ) != 0) return 2;
+    siginfo_t info;
+    struct rusage_info_v4 ru;
+    if (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) != 0
+        || proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru) != 0) return 2;
+    int status;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
+    printf("%llu %llu\n", ru.ri_instructions, ru.ri_cycles);
+    return 0;
+}
+"""
+REPS = int(os.environ.get("REPS", "5"))
+
+tools = tempfile.mkdtemp()
+pin, run = os.path.join(tools, "pin.dylib"), os.path.join(tools, "run")
+# python3 started by its macOS shim names an SDK of its own (SDKROOT).
+cc = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+subprocess.run(["xcrun", "clang", "-dynamiclib", "-O2", "-o", pin, "-x", "c", "-"],
+               input=PIN, text=True, env=cc, check=True)
+subprocess.run(["xcrun", "clang", "-O2", "-o", run, "-x", "c", "-"],
+               input=RUN, text=True, env=cc, check=True)
+env = dict(os.environ, DYLD_INSERT_LIBRARIES=pin)
+
 args = sys.argv[1:]
-template = args[0]
 sep = args.index("--")
-engines = [a.split("=", 1) for a in args[1:sep]]
+engines = [a.split("=", 1) for a in args[:sep]]
 scripts = args[sep + 1:]
-LIMIT = 120
-def run(binary, script):
-    # A run Instruments fails is tried again, twice.
-    for _ in range(3):
-        d = tempfile.mkdtemp()
-        try:
-            copy = shutil.copy(script, d)
-            return record(binary, copy, os.path.join(d, "r.trace"), d)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ET.ParseError, TypeError) as e:
-            why = (getattr(e, "stderr", None) or str(e)).strip().splitlines()[-1:]
-            print(f"  (lost: {binary} {os.path.basename(script)}: {type(e).__name__} {why})", file=sys.stderr)
-        finally:
-            subprocess.run(["rm", "-rf", d])
-    return (0, 0)
-def record(binary, script, t, d):
-    subprocess.run(["xcrun", "xctrace", "record", "--quiet", "--template", template, "--output", t,
-                    "--target-stdout", "/dev/null", "--env", f"DYLD_INSERT_LIBRARIES={pin}",
-                    "--launch", "--", binary, script], env=env,
-                   cwd=d, check=True, capture_output=True, timeout=LIMIT)
-    xml = subprocess.run(["xcrun", "xctrace", "export", "--input", t, "--xpath",
-                          '/trace-toc/run[@number="1"]/data/table[@schema="counters-profile"]'],
-                         env=env, capture_output=True, text=True, timeout=LIMIT, check=True).stdout
-    byid, total = {}, None
-    for row in ET.fromstring(xml).iter("row"):
-        pe = row.find("pmc-events")
-        if pe is None:
-            continue
-        vals = byid[pe.get("ref")] if pe.get("ref") else [int(x) for x in (pe.text or "").split()]
-        if not pe.get("ref"):
-            byid[pe.get("id")] = vals
-        total = vals if total is None else [a + b for a, b in zip(total, vals)]
-    return total[0], total[1]
-print(f"{'cycles (instructions), M':<14}" + "".join(f"{l:>24}" for l, _ in engines))
+
+def measure(binary, script):
+    r = subprocess.run([run, binary, script], env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"{binary} {script} failed: {r.stderr.strip()}")
+    instructions, cycles = map(int, r.stdout.split())
+    return instructions, cycles
+
+print(f"{'M':<10}" + "".join(f"{label + ': instr  cycles':>32}" for label, _ in engines))
 for script in scripts:
-    reps = int(os.environ.get("REPS", "5"))
-    res = []
-    for _, b in engines:
-        runs = [r for r in (run(b, script) for _ in range(reps)) if r[1] > 0]
-        if not runs:
-            res.append((0, 0))
-            continue
-        most = max(i for _, i in runs)
-        cpi = sorted(c / i for c, i in runs)[len(runs) // 2]
-        res.append((cpi * most, most))
-    base = res[0][0]
-    cells = []
-    for c, i in res:
-        ratio = c / base if base else 0
-        cells.append(f"{c/1e6:8.1f} ({i/1e6:7.0f}) {ratio:5.2f}")
-    print(f"{os.path.basename(script)[:-4]:<14}" + "".join(f"{x:>24}" for x in cells))
-shutil.rmtree(pin_dir)
+    cells, base = [], None
+    for _, binary in engines:
+        runs = [measure(binary, script) for _ in range(REPS)]
+        instr = min(i for i, _ in runs)
+        cycles = statistics.median(c for _, c in runs)
+        base = base or instr
+        cells.append(f"{instr / 1e6:9.1f} {cycles / 1e6:8.1f} {instr / base:5.3f}")
+    print(f"{os.path.basename(script)[:-4]:<10}" + "".join(f"{c:>32}" for c in cells))
+shutil.rmtree(tools)
