@@ -213,9 +213,43 @@ end
 -- rest are errors whose messages name the function.
 local others = {1, -0.0, 2^63, 1e300, math.mininteger, 0.1, -7, true, false, {}, nil}
 
+-- Settings drawn for a text, four times in ten: the same in a raising
+-- module and a safe one, both made by new(), and named in the line.
+local function modules()
+  local r = rand(10)
+  if r > 4 then return json, safe, "" end
+  local m, ms = json.new(), safe.new()
+  local function each(f) f(m) f(ms) end
+  if r == 1 then
+    each(function (x) x.decode_invalid_numbers(false) end)
+    return m, ms, "strict"
+  elseif r == 2 then
+    each(function (x) x.decode_allow_comment(true) end)
+    return m, ms, "comments"
+  elseif r == 3 then
+    local d = rand(20)
+    each(function (x) x.decode_max_depth(d) end)
+    return m, ms, "depth " .. d
+  end
+  each(function (x) x.decode_array_with_array_mt(true) end)
+  return m, ms, "array_mt"
+end
+
+-- Comments after some separators and brackets, inside strings too (a
+-- different text, valid all the same), and now and then one left open.
+local function commented(s)
+  s = s:gsub("[,:%[{]", function (c)
+    if rand(4) == 1 then return c .. pick{"/* c */", "//c\n", "/**/", " /* , */ ", "/* / * */"} end
+  end)
+  if rand(10) == 1 then s = s .. pick{"/*", "/", "//", "/* x *"} end
+  return s
+end
+
 local wide = 0
 for i = 1, count do
+  local m, ms, label = modules()
   local s = text()
+  if rand(3) == 1 then s = commented(s) end
   if rand(50) == 1 then s = others[rand(#others + 1)] end
   local skip = false
   for run in tostring(s):gmatch("%-?%d+") do skip = skip or math.type(tonumber(run)) == "float" end
@@ -223,7 +257,7 @@ for i = 1, count do
     wide = wide + 1
   else
     local shown = type(s) == "string" and string.format("%q", s) or show(s)
-    local line = table.concat({i, shown, result(json, s), result(safe, s)}, "\t")
+    local line = table.concat({i, label, shown, result(m, s), result(ms, s)}, "\t")
     -- One line a text: `%q` ends a line inside a string with a backslash.
     print((line:gsub("\n", "n")))
   end

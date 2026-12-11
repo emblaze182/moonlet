@@ -56,8 +56,10 @@ print(sorted.encode{b = 1, a = 2}) --> {"a":2,"b":1}
 
 **Metatables tell `encode` how to write a table:**
 - `json.array_mt` makes it an array of `#t` elements, read raw, so an empty one is `[]`;
-- `json.empty_array_mt` makes it an array of its index keys, other keys passed over, so a table without an index key is `[]`, empty or not;
-- any other metatable with a `__len` makes it a proxy: `__len` gives the length, and the elements are read through `__index`.
+- `json.empty_array_mt` makes it an array in every case:
+  - a table whose keys are all indexes is written to its largest index, holes `null`, the elements read through `__index`; too sparse, it is the sparse error;
+  - any other table, and a sparse one that `encode_sparse_array` converts, gives its elements up to `#t`, read raw, so a table without them is `[]`, empty or not;
+- any other metatable with a `__len`, `json.empty_array_mt` too if a script gives it one, makes it a proxy: `__len` gives the length, and the elements are read through `__index`.
 
 **Errors:**
 - a function or a coroutine: `Cannot serialise function: type not supported`, or `thread`;

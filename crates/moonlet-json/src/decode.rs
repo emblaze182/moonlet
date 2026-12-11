@@ -511,7 +511,7 @@ impl Lexer<'_> {
     /// A number starting at `at`, read as C's `strtod` reads it, with what
     /// lua-cjson allows by `decode_invalid_numbers`: when it is on, a `+`,
     /// leading zeros, hexadecimal (`0x` only), infinities and NaN; when it
-    /// is off, none of them. Signs and digits alone make an integer;
+    /// is off, none of them, and `0X` is refused as `0x` is. Signs and digits alone make an integer;
     /// beyond 64 bits it is a float, as Lua's `tonumber` reads it.
     fn number(&mut self, at: usize) -> Token {
         let s = &self.text[at - 1..];
@@ -526,7 +526,7 @@ impl Lexer<'_> {
             _ => None,
         };
         let read = match unsigned {
-            _ if !lenient && matches!(body, [b'0', b'0'..=b'9' | b'x', ..]) => None,
+            _ if !lenient && matches!(body, [b'0', b'0'..=b'9' | b'x' | b'X', ..]) => None,
             Some((n, x)) => Some((
                 n,
                 Value::Number(if s.first() == Some(&b'-') { -x } else { x }),
@@ -844,6 +844,10 @@ mod tests {
                 "[1,-]",
                 "E Expected value but found invalid number at character 4",
             ),
+            (
+                "[1,0X]",
+                "E Expected value but found invalid number at character 4",
+            ),
         ];
         for text in [
             "-",
@@ -853,6 +857,12 @@ mod tests {
             "01.5",
             "0x",
             "0x10",
+            "0X",
+            "0X1f",
+            "0X0",
+            "0Xg",
+            "0X ",
+            "-0X",
             "-nan",
             "-Infinity",
         ] {

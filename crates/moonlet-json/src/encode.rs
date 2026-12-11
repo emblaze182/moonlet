@@ -389,13 +389,12 @@ impl Encoder<'_> {
                     };
                     Walk::index(1, last, true)
                 } else if mt == self.shared.empty_array_mt {
-                    // An array of the index keys, the others passed over,
-                    // read through `__index`.
-                    match self.classify(&table, true)? {
+                    // Classified as a plain table is: an array read through
+                    // `__index`; what would be an object, or a sparse array
+                    // converted, the elements up to the raw border, raw.
+                    match self.classify(&table)? {
                         Class::Array(last) => Walk::index(1, last, true),
-                        Class::Object => Walk::Object {
-                            pairs: table.pairs(),
-                        },
+                        Class::Object => Walk::index(1, table.raw_len() as i64, false),
                         Class::Sparse => return Err(Fail::Text(SPARSE.into())),
                     }
                 } else {
@@ -472,7 +471,7 @@ impl Encoder<'_> {
                 // The keys stopped coming in order: classified now. No
                 // Lua code has run inside this table, nor any error.
                 let table = self.stack[at].table.clone();
-                match self.classify(&table, false)? {
+                match self.classify(&table)? {
                     Class::Array(last) => self.go_by_index(at, last),
                     Class::Object => self.restart(at)?,
                     Class::Sparse => return Err(Fail::Text(SPARSE.into())),
@@ -567,7 +566,7 @@ impl Encoder<'_> {
                 continue;
             }
             let table = self.stack[at].table.clone();
-            match (object, self.classify(&table, false)?) {
+            match (object, self.classify(&table)?) {
                 (Some(_), class) => {
                     self.known.resize(at, None);
                     self.known.push(Some((table, class)));
@@ -613,16 +612,13 @@ impl Encoder<'_> {
     /// What lua-cjson makes of a table by its keys: an array up to its
     /// largest index when every key is an index, else an object. An array
     /// too sparse for the settings is an error, or with `convert` an
-    /// object. `only_indexes` passes over other keys.
-    fn classify(&mut self, table: &Table, only_indexes: bool) -> Result<Class, Fail> {
+    /// object.
+    fn classify(&mut self, table: &Table) -> Result<Class, Fail> {
         let (mut count, mut last) = (0i64, 0i64);
         for pair in table.pairs::<Value, Value>() {
             let (k, _) = pair?;
             self.visit()?;
             if !is_index(&k) {
-                if only_indexes {
-                    continue;
-                }
                 return Ok(Class::Object);
             }
             // A float key that is a whole number is past the integers.
@@ -1031,6 +1027,53 @@ mod tests {
             };
             check(&s, &[(numbers, want)]);
         }
+    }
+
+    /// A table with `empty_array_mt` is classified by its keys as a plain
+    /// table is. An array is read to its last index through `__index`; what
+    /// would be an object, or a sparse array converted, is the elements up
+    /// to the raw border, read raw; a sparse array not converted is an
+    /// error. Every expected text is lua-cjson's.
+    #[test]
+    fn empty_array_mt_by_keys() {
+        let lua = Lua::new();
+        let shared = test_shared(&lua);
+        lua.globals().set("E", &shared.empty_array_mt).expect("E");
+        let convert = EncodeSettings {
+            encode_sparse_convert: true,
+            ..EncodeSettings::default()
+        };
+        let cases = [
+            ("setmetatable({}, E)", "[]"),
+            ("setmetatable({k = 1}, E)", "[]"),
+            ("setmetatable({[2] = 5, k = 1}, E)", "[]"),
+            ("setmetatable({1, 2, 3, k = 1}, E)", "[1,2,3]"),
+            ("setmetatable({1, 2, 3, [true] = 0}, E)", "[1,2,3]"),
+            ("setmetatable({[1] = 1, [20] = 2}, E)", "[1]"),
+            ("setmetatable({1, nil, 3}, E)", "[1,\"i2\",3]"),
+            (
+                "(function () local t = setmetatable({1, 2, 3, k = 1}, E) t[2] = nil return t end)()",
+                "[1,null,3]",
+            ),
+        ];
+        lua.load("E.__index = function (_, k) return 'i' .. k end")
+            .exec()
+            .expect("__index");
+        for (expr, want) in cases {
+            let v: Value = lua.load(format!("return {expr}")).eval().expect(expr);
+            let got = match encode(&lua, v, &convert, b"", &shared) {
+                Ok(text) => String::from_utf8_lossy(text.as_bytes()).into_owned(),
+                Err(Fail::Text(m)) => format!("E {m}"),
+                Err(_) => "E other".into(),
+            };
+            assert_eq!(got, want, "{expr}");
+        }
+        let v: Value = lua
+            .load("return setmetatable({[1] = 1, [20] = 2}, E)")
+            .eval()
+            .expect("sparse");
+        let r = encode(&lua, v, &EncodeSettings::default(), b"", &shared);
+        assert!(matches!(r, Err(Fail::Text(m)) if m == super::SPARSE));
     }
 
     #[test]

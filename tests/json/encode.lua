@@ -97,6 +97,14 @@ enc("array_mt {a=print}", with(A, {a = print})) enc("array_mt [true]", with(A, {
 enc("empty_array_mt {a=1}", with(E, {a = 1})) enc("empty_array_mt {1,a=1}", with(E, {1, a = 1}))
 enc("empty_array_mt [2]", with(E, {[2] = 1})) enc("empty_array_mt [100]", with(E, {[100] = 1}))
 enc("empty_array_mt {print}", with(E, {print})) enc("empty_array_mt {k=print}", with(E, {k = print}))
+-- What would be an object is written as the elements up to the border,
+-- raw; no holes here, so that the border is the same in both engines.
+enc("empty_array_mt {1,2,3,k=1}", with(E, {1, 2, 3, k = 1}))
+enc("empty_array_mt {1,2,3,[1.5]=0}", with(E, {1, 2, 3, [1.5] = 0}))
+enc("empty_array_mt {1,2,3,[true]=0}", with(E, {1, 2, 3, [true] = 0}))
+enc("empty_array_mt {[0]=1,1,2}", with(E, {[0] = 1, 1, 2})) enc("empty_array_mt {[-1]=1,1,2}", with(E, {[-1] = 1, 1, 2}))
+enc("empty_array_mt {{1,2},'x',k=1}", with(E, {{1, 2}, "x", k = 1}))
+enc("empty_array_mt {1,print,k=1}", with(E, {1, print, k = 1})) enc("empty_array_mt {1,2,k=print}", with(E, {1, 2, k = print}))
 for _, n in ipairs{0, 1, 2, 2.9, -2.5, "3.7", "2", "x", true, 0/0, -1/0} do
   enc("__len " .. tostring(n), setmetatable({10, 20, 30, 40}, {__len = function () return n end}))
 end

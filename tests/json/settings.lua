@@ -115,7 +115,10 @@ for _, mode in ipairs{true, false, "null"} do
   enc(n, "encode invalid " .. tostring(mode), {0/0, 1/0, -1/0})
 end
 n = json.new() n.decode_invalid_numbers(false)
-for _, s in ipairs{"[NaN]", "[nan]", "[Infinity]", "[-inf]", "[0x10]", "[1]", "[+1]", "[01]", "[1.]"} do dec(n, "decode no invalid " .. s, s) end
+for _, s in ipairs{"[NaN]", "[nan]", "[Infinity]", "[-inf]", "[0x10]", "[1]", "[+1]", "[01]", "[1.]",
+                   "0X", "0X1f", "0X0", "0Xg", "0X ", "-0X", "[1,0X]", "0x", "-0x1", "1X", "0a", "0e", "-01", "0-"} do
+  dec(n, "decode no invalid " .. s, s)
+end
 n = json.new() n.encode_empty_table_as_object(false) n.encode_sort_keys(true)
 enc(n, "empty as array", {a = {}, b = {{}}}) enc(n, "empty as array top", {})
 enc(json, "empty_array", {json.empty_array, {json.empty_array}})

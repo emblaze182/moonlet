@@ -92,13 +92,19 @@ end
 -- Object keys: no string key looks like a number, and no two number keys
 -- share a text.
 local string_keys = {"a", "b", "key", "long key here", "", "A", "_", "~", "é", "\0x", "z\n", "aa", "ab"}
-local number_keys = {"0", "-1", "-7", "2", "3", "100", "math.maxinteger", "math.mininteger",
-  "1.5", "-2.25", "0.5", "1e300", "-0.125", "3.75", "1e-5"}
+local integer_keys = {"0", "-1", "-7", "2", "3", "100", "math.maxinteger", "math.mininteger"}
+local float_keys = {"1.5", "-2.25", "0.5", "1e300", "-0.125", "3.75", "1e-5"}
+-- Below three digits of precision, float keys round to texts other keys
+-- have (1.5 to "2"), so they are drawn only at three or more.
+local with_float_keys = true
 
 local function key()
   -- NaN cannot be a key: the table constructor refuses it.
   if fail() then return "[" .. pick{"true", "false", "json.null", "json.empty_array", "print", "math.huge"} .. "]" end
-  if rand(3) == 1 then return "[" .. pick(number_keys) .. "]" end
+  if rand(3) == 1 then
+    local keys = (with_float_keys and rand(2) == 1) and float_keys or integer_keys
+    return "[" .. pick(keys) .. "]"
+  end
   return "[" .. string.format("%q", pick(string_keys)) .. "]"
 end
 
@@ -168,8 +174,20 @@ local function table_source(depth)
     return "setmetatable({" .. table.concat(t, ", ") .. "}, json.array_mt)"
   elseif r == 9 then
     -- json.empty_array_mt: index keys written, other keys passed over.
+    -- No holes: with other keys, its length is the raw border.
     local t = elements(depth, rand(4) - 1)
-    if rand(2) == 1 then t[#t + 1] = "x = " .. value(depth + 1) end
+    for i = 1, #t do
+      if t[i] == "nil" then t[i] = "json.null" end
+    end
+    local n = #t
+    if rand(3) == 1 then
+      -- An index past a gap beside another key: lua-cjson writes the
+      -- first #t elements, here the n before the gap.
+      t[#t + 1] = "[" .. (n + 1 + rand(25)) .. "] = " .. present(depth + 1)
+      t[#t + 1] = "x = " .. present(depth + 1)
+    elseif rand(2) == 1 then
+      t[#t + 1] = "x = " .. value(depth + 1)
+    end
     return "setmetatable({" .. table.concat(t, ", ") .. "}, json.empty_array_mt)"
   elseif r == 10 then
     -- A proxy: `__len` gives the length, `__index` the elements.
@@ -204,6 +222,45 @@ function value(depth)
   return table_source(depth)
 end
 
+-- Settings drawn for a value, half the time: the same in the three
+-- modules, made by new(), and named in the line. Settings that bring
+-- errors of their own (depth, sparse arrays) come without a planned one:
+-- their errors carry one message wherever they are met.
+local function modules()
+  local r = rand(10)
+  if r > 5 then return sorted, json, safe, "" end
+  local ms, mj, msafe = json.new(), json.new(), safe.new()
+  ms.encode_sort_keys(true)
+  local label = {}
+  local function each(name, ...)
+    for _, m in ipairs{ms, mj, msafe} do m[name](...) end
+    local args = table.pack(...)
+    for k = 1, args.n do args[k] = tostring(args[k]) end
+    label[#label + 1] = name .. "(" .. table.concat(args, ",", 1, args.n) .. ")"
+  end
+  if r <= 2 then
+    local precision = rand(16)
+    with_float_keys = precision >= 3
+    each("encode_number_precision", precision)
+    each("encode_invalid_numbers", pick{true, false, "null"})
+    each("encode_empty_table_as_object", rand(2) == 1)
+    each("encode_escape_forward_slash", rand(2) == 1)
+    -- Not an indent of digits: laid out, it joins the numbers it comes
+    -- before (settings.lua has it).
+    each("encode_indent", pick{"", "  ", "\t", " "})
+    if rand(2) == 1 then each("encode_skip_unsupported_value_types", true) end
+  elseif r == 3 then
+    each("encode_skip_unsupported_value_types", true)
+  elseif r == 4 then
+    each("encode_sparse_array", rand(2) == 1, rand(5) - 1, rand(21) - 1)
+    can_fail = false
+  else
+    each("encode_max_depth", rand(8))
+    can_fail = false
+  end
+  return ms, mj, msafe, table.concat(label, " ")
+end
+
 local env = setmetatable({json = json}, {__index = _G})
 
 local function enc(m, v) return m.encode(v) end
@@ -212,14 +269,19 @@ local function result(m, v, by_text)
   if not ok then return "E " .. text end
   if text == nil then return "nil | " .. err end
   if by_text then return text end
-  return show(json.decode(text))
+  -- An indent of digits makes a text that is not JSON: its length, then,
+  -- which does not hang on the order of the keys.
+  local decoded, value = pcall(json.decode, text)
+  if not decoded then return "not JSON, " .. #text .. " bytes" end
+  return show(value)
 end
 
 for i = 1, count do
-  can_fail = rand(3) == 1
+  can_fail, with_float_keys = rand(3) == 1, true
+  local ms, mj, msafe, label = modules()
   local source = rand(4) == 1 and value(0) or table_source(0)
   local v = assert(load("return " .. source, "=value", "t", env))()
-  local line = table.concat({i, source, result(sorted, v, true), result(json, v), result(safe, v)}, "\t")
+  local line = table.concat({i, label, source, result(ms, v, true), result(mj, v), result(msafe, v)}, "\t")
   -- One line a value: `%q` ends a line inside a string with a backslash.
   print((line:gsub("\n", "n")))
 end
