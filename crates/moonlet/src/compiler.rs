@@ -1,11 +1,8 @@
-//! The compiler: syntax tree into register bytecode.
-//!
-//! It recurses only along the tree's nesting, which the parser limits;
-//! chains are walked in loops. Each function's locals live in registers
-//! 0..n in the order they are declared; temporaries sit above them and are
-//! freed in stack order.
+//! The code generator, which the parser (`parser.rs`) calls as it reads:
+//! register bytecode for each construct. Each function's locals live in
+//! registers 0..n in the order they are declared; temporaries sit above
+//! them and are freed in stack order.
 
-use crate::ast::*;
 use crate::heap::{Heap, MemoryError};
 use crate::lexer::SyntaxError;
 use crate::proto::*;
@@ -20,6 +17,60 @@ const MAX_LOCALS: usize = 200;
 const MAX_UPVALS: usize = 255;
 /// Array items stored per `SetList`, so a constructor never needs more.
 const ITEMS_PER_FLUSH: u32 = 50;
+/// The room one constant takes in a function's map of constants: the
+/// pair, and the hash table's control byte. Counted until the compile
+/// ends, as C Lua keeps its table of constants.
+const CONST_ENTRY: usize = size_of::<(ConstKey, u32)>() + 1;
+/// An empty jump list.
+const NO_JUMP: u32 = u32::MAX;
+/// A `TestSet`'s target before it is known (no function has 255 registers).
+const NO_REG: u8 = u8::MAX;
+
+#[path = "parser.rs"]
+mod parser;
+pub(crate) use parser::compile;
+
+pub(crate) type Name = Rc<[u8]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attrib {
+    None,
+    Const,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IDiv,
+    Mod,
+    Pow,
+    Concat,
+    BAnd,
+    BOr,
+    BXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnOp {
+    Neg,
+    Not,
+    Len,
+    BNot,
+}
 
 pub(crate) enum CompileError {
     Syntax(SyntaxError),
@@ -33,52 +84,6 @@ impl From<MemoryError> for CompileError {
 }
 
 type R<T> = Result<T, CompileError>;
-
-/// Compiles a parsed chunk into its main function, which has one upvalue,
-/// `_ENV`.
-/// `ends`: the line of the chunk's end, and of its last token.
-pub(crate) fn compile(
-    block: &Block,
-    ends: (u32, u32),
-    source: Rc<str>,
-    chunkname: Rc<str>,
-    heap: &mut Heap,
-    guard: StackGuard,
-) -> R<Rc<Proto>> {
-    let mut c = Compiler {
-        funcs: Vec::new(),
-        heap,
-        source,
-        chunkname,
-        long_strings: std::collections::HashMap::new(),
-        guard,
-        line: 1,
-    };
-    let mut main = Func::new(0, true);
-    main.upvals.push(UpvalDesc {
-        in_stack: true,
-        idx: 0,
-        name: Rc::from(&b"_ENV"[..]),
-    });
-    main.close_line = ends.0;
-    c.funcs.push(main);
-    c.open_block(false);
-    // A chunk takes varargs (line 1, as C Lua's).
-    c.emit(Op::VarargPrep { n: 0 });
-    c.block_body(block, false)?;
-    // As C Lua: the last token read.
-    c.line = ends.1;
-    c.close_block()?;
-    c.emit(Op::Return {
-        a: 0,
-        b: 1,
-        close: false,
-    });
-    let func = c.funcs.pop().unwrap_or_else(|| Func::new(0, true));
-    let proto = c.finish(func, 0)?;
-    c.heap.add_proto(&proto)?;
-    Ok(proto)
-}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ConstKey {
@@ -239,6 +244,11 @@ enum E {
     Call(usize),
     /// The `...` at this pc.
     Vararg(usize),
+    /// The jump at this pc, after a comparison: taken when it is true.
+    Jmp(usize),
+    /// `not R[r]`, emitted only where a value is wanted, at the line of
+    /// the `not`; a condition tests `R[r]` the other way round.
+    Not(u8, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -248,9 +258,11 @@ struct Exp {
     info: Option<VarInfo>,
     /// For an indexed variable: what the table is called.
     tinfo: Option<VarInfo>,
-    /// For a link of a chain still to load: the line it ended on, where
-    /// C Lua loads it (the last token read), not the statement's.
-    line: Option<u32>,
+    /// The jumps taken when the expression is true (`t`) and when it is
+    /// false (`f`), not aimed yet: each list is threaded through its
+    /// `Jmp`s' offsets, `NO_JUMP` when empty (see `join`).
+    t: u32,
+    f: u32,
 }
 
 impl Exp {
@@ -259,16 +271,19 @@ impl Exp {
             e,
             info: None,
             tinfo: None,
-            line: None,
+            t: NO_JUMP,
+            f: NO_JUMP,
         }
     }
     fn named(e: E, info: VarInfo) -> Self {
         Exp {
-            e,
             info: Some(info),
-            tinfo: None,
-            line: None,
+            ..Exp::new(e)
         }
+    }
+    /// Whether its value is still to be settled by jumps.
+    fn has_jumps(&self) -> bool {
+        self.t != NO_JUMP || self.f != NO_JUMP || matches!(self.e, E::Jmp(_))
     }
 }
 
@@ -289,6 +304,22 @@ struct Compiler<'h> {
     /// Long strings already made constants in this chunk: one object for
     /// all its functions, as in C Lua.
     long_strings: std::collections::HashMap<Rc<[u8]>, crate::value::StrRef>,
+    /// An `and` or `or` decided by a constant made the value: C Lua's
+    /// would still have jumps, so it is no compile-time constant, even
+    /// folded into one. Cleared at the start of each expression of a list.
+    had_jumps: bool,
+    /// Bytes charged for the functions being compiled, as their vectors
+    /// grew: given back at the end, when the finished tree is charged.
+    charged: usize,
+    /// A charge failed: the parser stops at the next token.
+    out_of_memory: bool,
+}
+
+/// Pushes `x` onto `v`: the bytes its room grew by.
+fn push<T>(v: &mut Vec<T>, x: T) -> usize {
+    let before = v.capacity();
+    v.push(x);
+    (v.capacity() - before) * size_of::<T>()
 }
 
 fn is_multi(e: &E) -> bool {
@@ -324,13 +355,26 @@ impl Compiler<'_> {
         }
     }
 
+    /// Counts `bytes` the functions being compiled grew by. Past the
+    /// limit the parser fails at the next token, as `emit` cannot fail.
+    fn charge(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        match self.heap.mem.charge(bytes) {
+            Ok(()) => self.charged += bytes,
+            Err(_) => self.out_of_memory = true,
+        }
+    }
+
     fn emit(&mut self, op: Op) -> usize {
         crate::cov::hit_op(&op);
         let line = self.line;
         let f = self.f();
-        f.code.push(op);
-        f.lines.push(line);
-        f.code.len() - 1
+        let grown = push(&mut f.code, op) + push(&mut f.lines, line);
+        let pc = f.code.len() - 1;
+        self.charge(grown);
+        pc
     }
 
     fn pc(&self) -> usize {
@@ -346,7 +390,8 @@ impl Compiler<'_> {
 
     fn name(&mut self, pc: usize, slot: u8, info: &Option<VarInfo>) {
         if let Some(info) = info {
-            self.f().names.push((pc as u32, slot, info.clone()));
+            let grown = push(&mut self.f().names, (pc as u32, slot, info.clone()));
+            self.charge(grown);
         }
     }
 
@@ -370,6 +415,76 @@ impl Compiler<'_> {
         }
     }
 
+    // ---- jump lists ----
+
+    /// A jump not aimed yet: a list of one. Its offset -1, a jump to
+    /// itself, which no aimed jump is, ends a list.
+    fn pending_jump(&mut self) -> u32 {
+        self.emit(Op::Jmp { off: -1 }) as u32
+    }
+
+    /// The jump after `jump` in its list.
+    fn next_jump(&self, jump: u32) -> u32 {
+        match self.fr().code.get(jump as usize) {
+            Some(Op::Jmp { off }) if *off != -1 => (i64::from(jump) + 1 + i64::from(*off)) as u32,
+            _ => NO_JUMP,
+        }
+    }
+
+    /// Appends the list `other` to `list`.
+    fn join(&mut self, list: &mut u32, other: u32) {
+        if other == NO_JUMP {
+            return;
+        }
+        if *list == NO_JUMP {
+            *list = other;
+            return;
+        }
+        let mut last = *list;
+        while self.next_jump(last) != NO_JUMP {
+            last = self.next_jump(last);
+        }
+        self.patch(last as usize, other as usize);
+    }
+
+    /// The comparison or test that decides the jump at `jump`.
+    fn control(&mut self, jump: u32) -> Option<&mut Op> {
+        let pc = (jump as usize).checked_sub(1)?;
+        self.f().code.get_mut(pc)
+    }
+
+    /// Whether a jump of `list` carries no value: one no `TestSet` decides.
+    fn needs_pad(&mut self, mut list: u32) -> bool {
+        while list != NO_JUMP {
+            if !matches!(self.control(list), Some(Op::TestSet { .. })) {
+                return true;
+            }
+            list = self.next_jump(list);
+        }
+        false
+    }
+
+    /// Aims each jump of `list`: one a `TestSet` decides at `with_value`,
+    /// its value put in `reg` (with no register, or its own operand's, the
+    /// `TestSet` becomes a `Test`); any other at `target`.
+    fn patch_list(&mut self, mut list: u32, target: usize, reg: Option<u8>, with_value: usize) {
+        while list != NO_JUMP {
+            let next = self.next_jump(list);
+            let mut aim = target;
+            if let Some(op) = self.control(list) {
+                if let Op::TestSet { b, k, .. } = *op {
+                    aim = with_value;
+                    *op = match reg {
+                        Some(a) if a != b => Op::TestSet { a, b, k },
+                        _ => Op::Test { a: b, k },
+                    };
+                }
+            }
+            self.patch(list as usize, aim);
+            list = next;
+        }
+    }
+
     /// The registers the active locals use (C Lua's `luaY_nvarstack`).
     fn nactive(&self) -> u32 {
         self.level(self.fr().actives.len())
@@ -386,7 +501,8 @@ impl Compiler<'_> {
     fn reserve(&mut self, n: u32) -> R<u8> {
         let first = self.fr().free_reg;
         let after = first + n;
-        if after > MAX_REGS {
+        // As C Lua: a frame holds one register fewer than the limit.
+        if after >= MAX_REGS {
             return Err(self.error("function or expression needs too many registers"));
         }
         let f = self.f();
@@ -411,7 +527,7 @@ impl Compiler<'_> {
     }
 
     fn free_exp(&mut self, e: &E) {
-        if let E::Reg(r) = e {
+        if let E::Reg(r) | E::Not(r, _) = e {
             self.free_reg(*r);
         }
     }
@@ -465,8 +581,11 @@ impl Compiler<'_> {
         };
         let f = self.f();
         let k = f.consts.len() as u32;
-        f.consts.push(value);
+        let room = f.const_map.capacity();
+        let grown = push(&mut f.consts, value);
         f.const_map.insert(key, k);
+        let grown = grown + (f.const_map.capacity() - room) * CONST_ENTRY;
+        self.charge(grown);
         Ok(k)
     }
 
@@ -516,12 +635,15 @@ impl Compiler<'_> {
                 "too many upvalues (limit is {MAX_UPVALS}) in {where_}"
             )));
         }
-        f.upvals.push(UpvalDesc {
+        let desc = UpvalDesc {
             in_stack,
             idx,
             name: Rc::from(name),
-        });
-        Ok(Some(Var::Upval((f.upvals.len() - 1) as u8)))
+        };
+        let grown = push(&mut f.upvals, desc);
+        let u = (f.upvals.len() - 1) as u8;
+        self.charge(grown);
+        Ok(Some(Var::Upval(u)))
     }
 
     fn single_var(&mut self, name: &Name) -> R<Exp> {
@@ -551,13 +673,12 @@ impl Compiler<'_> {
     /// `exp` in a register, its names kept.
     fn put_any_named(&mut self, exp: Exp) -> R<Exp> {
         let info = exp.info.clone();
-        let local = matches!(exp.e, E::Local(_));
+        let local = matches!(exp.e, E::Local(_)) && !exp.has_jumps();
         let r = self.put_any(exp)?;
+        let e = if local { E::Local(r) } else { E::Reg(r) };
         Ok(Exp {
-            e: if local { E::Local(r) } else { E::Reg(r) },
             info,
-            tinfo: None,
-            line: None,
+            ..Exp::new(e)
         })
     }
 
@@ -589,26 +710,24 @@ impl Compiler<'_> {
             let k = self.str_const(s)?;
             if k <= u32::from(u16::MAX) {
                 return Ok(Exp {
-                    e: E::IndexUp {
-                        up: *up,
-                        k: k as u16,
-                    },
                     info,
                     tinfo,
-                    line: None,
+                    ..Exp::new(E::IndexUp {
+                        up: *up,
+                        k: k as u16,
+                    })
                 });
             }
         }
         let treg = self.put_any(t)?;
         let key_rk = self.put_rk(key)?;
         Ok(Exp {
-            e: E::Index {
-                t: treg,
-                key: key_rk,
-            },
             info,
             tinfo,
-            line: None,
+            ..Exp::new(E::Index {
+                t: treg,
+                key: key_rk,
+            })
         })
     }
 
@@ -620,12 +739,9 @@ impl Compiler<'_> {
             e,
             info,
             tinfo,
-            line,
+            t,
+            f,
         } = exp;
-        let saved = self.line;
-        if let Some(line) = line {
-            self.line = line;
-        }
         let e = match e {
             E::Upval(up) => {
                 let a = self.reserve(1)?;
@@ -663,18 +779,19 @@ impl Compiler<'_> {
             }
             other => other,
         };
-        self.line = saved;
         Ok(Exp {
-            e,
             info,
-            tinfo: None,
-            line: None,
+            t,
+            f,
+            ..Exp::new(e)
         })
     }
 
     /// Puts the value of `exp` into register `reg`.
     fn put_in(&mut self, exp: Exp, reg: u8) -> R<()> {
         let exp = self.discharge(exp)?;
+        let (mut t, f) = (exp.t, exp.f);
+        let comparison = matches!(exp.e, E::Jmp(_));
         match exp.e {
             E::Nil => {
                 self.load_nil(reg, 1);
@@ -706,8 +823,46 @@ impl Compiler<'_> {
                     self.emit(Op::Move { a: reg, b: r });
                 }
             }
+            E::Not(r, line) => {
+                let saved = std::mem::replace(&mut self.line, line);
+                self.emit(Op::Unary {
+                    op: UnaryOp::Not,
+                    a: reg,
+                    b: r,
+                });
+                self.line = saved;
+            }
             E::Upval(_) | E::IndexUp { .. } | E::Index { .. } | E::Call(_) | E::Vararg(_) => {}
+            E::Jmp(pc) => self.join(&mut t, pc as u32),
         }
+        if t == NO_JUMP && f == NO_JUMP {
+            return Ok(());
+        }
+        // The jumps land with the values they carry (C Lua's `exp2reg`):
+        // one after a `TestSet` at the end, its value put in `reg`; any
+        // other on false or true loaded into `reg`, which the value put
+        // there just now jumps over. A comparison falls through to false.
+        let (mut on_false, mut on_true, mut over) = (None, None, NO_JUMP);
+        let (pad_false, pad_true) = (comparison || self.needs_pad(f), self.needs_pad(t));
+        if (pad_false || pad_true) && !comparison {
+            over = self.pending_jump();
+        }
+        if pad_false {
+            on_false = Some(self.label_here());
+            self.emit(Op::LoadBool { a: reg, b: false });
+        }
+        if pad_false && pad_true {
+            let skip = self.pending_jump();
+            self.join(&mut over, skip);
+        }
+        if pad_true {
+            on_true = Some(self.label_here());
+            self.emit(Op::LoadBool { a: reg, b: true });
+        }
+        let end = self.label_here();
+        self.patch_list(f, on_false.unwrap_or(end), Some(reg), end);
+        self.patch_list(t, on_true.unwrap_or(end), Some(reg), end);
+        self.patch_list(over, end, None, end);
         Ok(())
     }
 
@@ -794,13 +949,19 @@ impl Compiler<'_> {
     fn put_any(&mut self, exp: Exp) -> R<u8> {
         let exp = self.discharge(exp)?;
         match exp.e {
-            E::Local(r) | E::Reg(r) => Ok(r),
+            E::Local(r) | E::Reg(r) if !exp.has_jumps() => Ok(r),
+            // A value in a temporary with jumps: they land there too.
+            E::Reg(r) => {
+                self.put_in(exp, r)?;
+                Ok(r)
+            }
             _ => self.put_next(exp),
         }
     }
 
     fn put_rk(&mut self, exp: Exp) -> R<u16> {
         let key = match &exp.e {
+            _ if exp.has_jumps() => None,
             E::Int(i) => Some(ConstKey::Int(*i)),
             E::Float(x) => Some(ConstKey::Float(x.to_bits())),
             E::Str(s) => Some(ConstKey::Str(s.clone())),
@@ -934,21 +1095,16 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn add_local(&mut self, name: Name, attrib: Attrib) -> R<()> {
-        if self.fr().actives.len() >= MAX_LOCALS {
-            let where_ = self.where_();
-            return Err(self.error(format!(
-                "too many local variables (limit is {MAX_LOCALS}) in {where_}"
-            )));
-        }
+    fn add_local(&mut self, name: Name, attrib: Attrib) {
         let level = self.nactive() + 1;
         let f = self.f();
         let locvar = f.locvars.len();
-        f.locvars.push(LocVar {
+        let var = LocVar {
             name: name.clone(),
             start_pc: f.code.len() as u32,
             end_pc: u32::MAX,
-        });
+        };
+        let grown = push(&mut f.locvars, var);
         f.actives.push(Local {
             name,
             attrib,
@@ -956,17 +1112,11 @@ impl Compiler<'_> {
             ctc: None,
             locvar: Some(locvar),
         });
-        Ok(())
+        self.charge(grown);
     }
 
     /// A `<const>` local whose value `k` is known now: no register.
-    fn add_ctc(&mut self, name: Name, k: E) -> R<()> {
-        if self.fr().actives.len() >= MAX_LOCALS {
-            let where_ = self.where_();
-            return Err(self.error(format!(
-                "too many local variables (limit is {MAX_LOCALS}) in {where_}"
-            )));
-        }
+    fn add_ctc(&mut self, name: Name, k: E) {
         let level = self.nactive();
         self.f().actives.push(Local {
             name,
@@ -975,300 +1125,27 @@ impl Compiler<'_> {
             ctc: Some(k),
             locvar: None,
         });
-        Ok(())
-    }
-
-    fn block_body(&mut self, block: &Block, is_repeat: bool) -> R<()> {
-        for (i, stat) in block.stats.iter().enumerate() {
-            let last_label = block.ret.is_none()
-                && !is_repeat
-                && block.stats[i + 1..]
-                    .iter()
-                    .all(|s| matches!(s, Stat::Label { .. }));
-            self.statement(stat, last_label)?;
-            let nactive = self.nactive();
-            self.f().free_reg = nactive;
-        }
-        if let Some(ret) = &block.ret {
-            self.return_stat(ret)?;
-        }
-        Ok(())
-    }
-
-    fn enter(&mut self) -> R<()> {
-        if self.guard.exhausted() {
-            return Err(CompileError::Syntax(SyntaxError::stack_overflow()));
-        }
-        Ok(())
     }
 
     // ---- statements ----
 
-    fn statement(&mut self, stat: &Stat, last_label: bool) -> R<()> {
-        self.enter()?;
-        match stat {
-            Stat::Call(e) => {
-                self.line = e.line;
-                let exp = self.expr(e)?;
-                self.set_returns(&exp, 0)?;
-            }
-            Stat::Local {
-                names,
-                exprs,
-                put_lines,
-                end_line,
-            } => {
-                self.line = *end_line;
-                self.local_stat(names, exprs, put_lines)?;
-            }
-            Stat::Assign {
-                targets,
-                target_lines,
-                exprs,
-                put_lines,
-                end_line,
-            } => {
-                self.line = *end_line;
-                self.assign_stat(targets, target_lines, exprs, put_lines)?;
-            }
-            Stat::Do(block) => {
-                self.open_block(false);
-                self.block_body(block, false)?;
-                self.line = block.end_line;
-                self.close_block()?;
-            }
-            Stat::While {
-                cond,
-                body,
-                line,
-                end_line,
-            } => {
-                self.line = *line;
-                let start = self.label_here();
-                let exits = self.cond_false(cond, cond.end_line)?;
-                self.open_block(true);
-                self.open_block(false);
-                self.block_body(body, false)?;
-                self.line = body.end_line;
-                self.close_block()?;
-                let back = self.jump();
-                self.patch(back, start);
-                // As C Lua: what a break leaves is closed at the loop's
-                // end, which a false condition jumps past.
-                self.line = *end_line;
-                self.close_block()?;
-                self.patch_here(&exits);
-            }
-            Stat::Repeat { body, cond, line } => {
-                self.line = *line;
-                let start = self.label_here();
-                self.open_block(true);
-                self.open_block(false);
-                self.block_body(body, true)?;
-                self.line = cond.line;
-                let captured = self
-                    .fr()
-                    .blocks
-                    .last()
-                    .is_some_and(|b| b.has_upval || b.has_tbc);
-                if captured {
-                    // Close the body's upvalues before going round again.
-                    let exits = self.cond_true(cond, cond.end_line)?;
-                    self.line = cond.end_line;
-                    let level = self.level(self.fr().blocks.last().map_or(0, |b| b.nactive));
-                    self.emit(Op::Close { a: level as u8 });
-                    let back = self.jump();
-                    self.patch(back, start);
-                    self.patch_here(&exits);
-                } else {
-                    let back = self.cond_false(cond, cond.end_line)?;
-                    for j in back {
-                        self.patch(j, start);
-                    }
-                }
-                self.line = cond.end_line;
-                self.close_block()?;
-                self.close_block()?;
-            }
-            Stat::If { arms, orelse } => self.if_stat(arms, orelse)?,
-            Stat::NumFor(nf) => self.num_for(nf)?,
-            Stat::GenFor {
-                names,
-                exprs,
-                put_lines,
-                body,
-                in_line,
-                do_line,
-                end_line,
-            } => self.gen_for(
-                names,
-                exprs,
-                put_lines,
-                body,
-                (*in_line, *do_line, *end_line),
-            )?,
-            Stat::Function { target, body, line } => {
-                self.line = *line;
-                let t = self.expr(target)?;
-                let r = self.reserve(1)?;
-                self.function(body, r)?;
-                // As C Lua: checked once the body is read, from the token
-                // after its `end`.
-                self.line = body.close_line;
-                self.check_not_ctc(target)?;
-                self.check_assignable(&t)?;
-                self.line = *line;
-                self.store(t, Exp::new(E::Reg(r)))?;
-            }
-            Stat::LocalFunction { name, body } => {
-                self.line = body.line;
-                let r = self.reserve(1)?;
-                // In scope in its own body, for recursion; a debugger sees
-                // it once it has its value (C Lua's `localfunc`).
-                self.add_local(name.clone(), Attrib::None)?;
-                self.function(body, r)?;
-                let f = self.f();
-                let pc = f.code.len() as u32;
-                if let Some(v) = f
-                    .actives
-                    .last()
-                    .and_then(|l| l.locvar)
-                    .and_then(|i| f.locvars.get_mut(i))
-                {
-                    v.start_pc = pc;
-                }
-            }
-            Stat::Break { line } => {
-                self.line = *line;
-                self.break_stat()?;
-            }
-            Stat::Goto { label, line } => {
-                self.line = *line;
-                self.goto_stat(label, *line)?;
-            }
-            Stat::Label { name, line } => {
-                self.line = *line;
-                self.label_stat(name, *line, last_label)?;
-            }
+    /// The local `name` in register `r` is closed when it goes out of
+    /// scope.
+    fn tbc(&mut self, r: u8, name: Name) {
+        self.f().needs_close = true;
+        if let Some(b) = self.f().blocks.last_mut() {
+            b.has_tbc = true;
         }
-        Ok(())
+        let pc = self.emit(Op::Tbc { a: r });
+        // For "variable 'x' got a non-closable value".
+        self.name(pc, 0, &Some(VarInfo::Local(name)));
     }
 
-    fn local_stat(&mut self, names: &[LocalName], exprs: &[Expr], put_lines: &[u32]) -> R<()> {
-        let end = self.line;
-        let base = self.nactive();
-        // As C Lua: with as many values as names, a last `<const>` whose
-        // value is a compile-time constant takes no register.
-        let mut ctc = None;
-        match (names.last(), exprs.split_last()) {
-            (Some(last), Some((last_expr, firsts)))
-                if names.len() == exprs.len() && last.attrib == Attrib::Const =>
-            {
-                self.explist_to_regs(firsts, put_lines, firsts.len())?;
-                let mut e = self.expr(last_expr)?;
-                e.line = None;
-                self.line = end;
-                match e.e {
-                    E::Nil | E::True | E::False | E::Int(_) | E::Float(_) | E::Str(_) => {
-                        ctc = Some(e.e);
-                    }
-                    _ if is_multi(&e.e) => {
-                        self.set_returns(&e, 1)?;
-                    }
-                    _ => {
-                        self.put_next(e)?;
-                    }
-                }
-            }
-            _ => self.explist_to_regs(exprs, put_lines, names.len())?,
-        }
-        self.line = end;
-        let mut tbc = None;
-        for (i, n) in names.iter().enumerate() {
-            match (&ctc, i + 1 == names.len()) {
-                (Some(k), true) => self.add_ctc(n.name.clone(), k.clone())?,
-                _ => self.add_local(n.name.clone(), n.attrib)?,
-            }
-            if n.attrib == Attrib::Close {
-                tbc = Some((base + i as u32, n.name.clone()));
-            }
-        }
-        if let Some((r, name)) = tbc {
-            self.f().needs_close = true;
-            if let Some(b) = self.f().blocks.last_mut() {
-                b.has_tbc = true;
-            }
-            let pc = self.emit(Op::Tbc { a: r as u8 });
-            // For "variable 'x' got a non-closable value".
-            self.name(pc, 0, &Some(VarInfo::Local(name)));
-        }
-        Ok(())
-    }
-
-    /// Evaluates `exprs` into `want` consecutive new registers, dropping or
-    /// filling with nil as Lua's multiple assignment does.
-    /// Each is put in its register at its line in `put_lines`, as C Lua
-    /// puts it there when it has read the comma after it.
-    fn explist_to_regs(&mut self, exprs: &[Expr], put_lines: &[u32], want: usize) -> R<()> {
-        let n = exprs.len();
-        let saved = self.line;
-        for (i, e) in exprs.iter().enumerate() {
-            let mut exp = self.expr(e)?;
-            exp.line = None;
-            self.line = put_lines.get(i).copied().unwrap_or(saved);
-            if i + 1 == n && is_multi(&exp.e) {
-                let extra = want as i32 - (n as i32 - 1);
-                if extra > 0 {
-                    // A call's base register, or the one set_returns
-                    // reserves for `...`, holds the first value.
-                    self.set_returns(&exp, extra)?;
-                    self.reserve(extra as u32 - 1)?;
-                } else if let E::Call(pc) = exp.e {
-                    // No result wanted: the base register is free again.
-                    if let Some(Op::Call { c, .. }) = self.f().code.get_mut(pc) {
-                        *c = 1;
-                    }
-                    self.f().free_reg -= 1;
-                } else if let E::Vararg(pc) = exp.e {
-                    let a = self.fr().free_reg as u8;
-                    if let Some(Op::Vararg { a: va, n }) = self.f().code.get_mut(pc) {
-                        *va = a;
-                        *n = 1;
-                    }
-                }
-                self.line = saved;
-                return Ok(());
-            }
-            if i < want {
-                self.put_next(exp)?;
-            } else {
-                // Evaluated for its effects, then dropped.
-                let exp = self.discharge(exp)?;
-                self.free_exp(&exp.e);
-            }
-        }
-        self.line = saved;
-        if n < want {
-            let from = self.reserve((want - n) as u32)?;
-            self.load_nil(from, (want - n) as u32);
-        }
-        Ok(())
-    }
-
-    /// A target that names a compile-time constant cannot be assigned.
-    fn check_not_ctc(&mut self, target: &Expr) -> R<()> {
-        let ExprKind::Name(name) = &target.kind else {
-            return Ok(());
-        };
-        let level = self.funcs.len() - 1;
-        if let Some(Var::Const(_)) = self.find_var(level, name)? {
-            let msg = format!(
-                "attempt to assign to const variable '{}'",
-                String::from_utf8_lossy(name)
-            );
-            return Err(self.error(msg));
-        }
-        Ok(())
+    fn const_error(&self, name: &[u8]) -> CompileError {
+        self.error(format!(
+            "attempt to assign to const variable '{}'",
+            String::from_utf8_lossy(name)
+        ))
     }
 
     fn check_assignable(&mut self, t: &Exp) -> R<()> {
@@ -1279,22 +1156,14 @@ impl Compiler<'_> {
                 .iter()
                 .find(|l| l.ctc.is_none() && l.level == u32::from(r) + 1);
             if let Some(local) = local.filter(|l| l.attrib != Attrib::None) {
-                let msg = format!(
-                    "attempt to assign to const variable '{}'",
-                    String::from_utf8_lossy(&local.name)
-                );
-                return Err(self.error(msg));
+                return Err(self.const_error(&local.name));
             }
         }
         if let E::Upval(u) = t.e {
             // An upvalue that is a const local of an enclosing function.
             let name = self.fr().upvals[u as usize].name.clone();
             if self.is_const_upval(&name) {
-                let msg = format!(
-                    "attempt to assign to const variable '{}'",
-                    String::from_utf8_lossy(&name)
-                );
-                return Err(self.error(msg));
+                return Err(self.const_error(&name));
             }
         }
         Ok(())
@@ -1310,57 +1179,6 @@ impl Compiler<'_> {
             }
         }
         false
-    }
-
-    fn assign_stat(
-        &mut self,
-        targets: &[Expr],
-        target_lines: &[u32],
-        exprs: &[Expr],
-        put_lines: &[u32],
-    ) -> R<()> {
-        let mut lhs: Vec<Exp> = Vec::with_capacity(targets.len());
-        for (i, t) in targets.iter().enumerate() {
-            let saved = self.line;
-            self.line = target_lines.get(i).copied().unwrap_or(saved);
-            self.check_not_ctc(t)?;
-            self.line = saved;
-            let exp = self.expr(t)?;
-            self.line = target_lines.get(i).copied().unwrap_or(saved);
-            self.check_assignable(&exp)?;
-            self.line = saved;
-            // A local assigned here and used as a table by an earlier
-            // target must be read before the assignment changes it; so
-            // must an upvalue an earlier target indexes by a constant name
-            // (`b, a.x, a = ...`, or a global and `_ENV`). The copy is on
-            // the variable's line, as C Lua's.
-            self.line = t.end_line;
-            match exp.e {
-                E::Local(r) => self.check_conflict(&mut lhs, r)?,
-                E::Upval(up) => self.check_conflict_up(&mut lhs, up)?,
-                _ => {}
-            }
-            self.line = saved;
-            lhs.push(exp);
-        }
-        if lhs.len() == 1 && exprs.len() == 1 {
-            let mut value = self.expr(&exprs[0])?;
-            // Stored, and loaded if it is still to be, at the statement's
-            // end, as C Lua does.
-            value.line = None;
-            if is_multi(&value.e) {
-                self.set_returns(&value, 1)?;
-            }
-            let target = lhs.pop().unwrap_or(Exp::new(E::Nil));
-            return self.store(target, value);
-        }
-        let base = self.fr().free_reg;
-        self.explist_to_regs(exprs, put_lines, lhs.len())?;
-        for (i, target) in lhs.into_iter().enumerate().rev() {
-            let r = (base + i as u32) as u8;
-            self.store(target, Exp::new(E::Reg(r)))?;
-        }
-        Ok(())
     }
 
     fn check_conflict(&mut self, lhs: &mut [Exp], local: u8) -> R<()> {
@@ -1427,13 +1245,14 @@ impl Compiler<'_> {
     fn store(&mut self, target: Exp, value: Exp) -> R<()> {
         match target.e {
             E::Local(r) => {
-                let value = self.discharge(value)?;
+                let mut value = self.discharge(value)?;
                 self.free_exp(&value.e);
                 // A value just made in a temporary is made in the local
-                // instead, as C Lua does (no `Move`).
+                // instead, as C Lua does (no `Move`); jumps that carry a
+                // value put theirs there too.
                 if let E::Reg(t) = value.e {
                     if self.retarget_last(t, r) {
-                        return Ok(());
+                        value.e = E::Reg(r);
                     }
                 }
                 self.put_in(value, r)?;
@@ -1461,154 +1280,6 @@ impl Compiler<'_> {
             _ => return Err(self.error("syntax error")),
         }
         Ok(())
-    }
-
-    fn if_stat(&mut self, arms: &[(Expr, Block, u32)], orelse: &Option<Block>) -> R<()> {
-        let mut to_end = Vec::new();
-        for (i, (cond, block, then_line)) in arms.iter().enumerate() {
-            self.line = cond.line;
-            // `if x then break end`: as C Lua, the jump when `x` is true
-            // is the break (at the `then`), and nothing else is needed.
-            let only_break = block.stats.len() == 1
-                && block.ret.is_none()
-                && matches!(block.stats[0], Stat::Break { .. })
-                && self.fr().blocks.iter().any(|b| b.is_loop);
-            if only_break {
-                let jumps = self.jump_if(cond, true, *then_line)?;
-                self.add_breaks(jumps);
-                continue;
-            }
-            let next = self.cond_false(cond, *then_line)?;
-            self.open_block(false);
-            self.block_body(block, false)?;
-            self.line = block.end_line;
-            self.close_block()?;
-            let last = i + 1 == arms.len() && orelse.is_none();
-            if !last {
-                to_end.push(self.jump());
-            }
-            self.patch_here(&next);
-        }
-        if let Some(block) = orelse {
-            self.open_block(false);
-            self.block_body(block, false)?;
-            self.line = block.end_line;
-            self.close_block()?;
-        }
-        self.patch_here(&to_end);
-        Ok(())
-    }
-
-    fn num_for(&mut self, nf: &NumFor) -> R<()> {
-        self.line = nf.line;
-        self.open_block(true);
-        let base = self.fr().free_reg as u8;
-        // Three hidden registers: start, limit (then the count), step,
-        // each loaded where it ends, as C Lua does (no step: 1, where the
-        // limit ends).
-        for e in [Some(&nf.start), Some(&nf.limit), nf.step.as_ref()] {
-            match e {
-                Some(e) => {
-                    let mut exp = self.expr(e)?;
-                    exp.line = None;
-                    self.line = e.end_line;
-                    self.put_next(exp)?;
-                }
-                None => {
-                    self.line = nf.limit.end_line;
-                    let r = self.reserve(1)?;
-                    self.emit(Op::LoadInt { a: r, i: 1 });
-                }
-            }
-        }
-        for _ in 0..3 {
-            self.add_local(Rc::from(&b"(for state)"[..]), Attrib::None)?;
-        }
-        self.line = nf.do_line;
-        let prep = self.emit(Op::ForPrep { a: base, off: 0 });
-        let body_start = self.label_here();
-        // As C Lua's `forbody`: a block for the loop's variable, and in
-        // it one for the statements (a break leaves the latter's
-        // variables only if it comes after them).
-        self.open_block(false);
-        self.reserve(1)?;
-        self.add_local(nf.var.clone(), Attrib::None)?;
-        self.open_block(false);
-        self.block_body(&nf.body, false)?;
-        self.line = nf.body.end_line;
-        self.close_block()?;
-        self.close_block()?;
-        self.line = nf.line;
-        let lp = self.emit(Op::ForLoop { a: base, off: 0 });
-        let after = self.pc();
-        if let Some(Op::ForPrep { off, .. }) = self.f().code.get_mut(prep) {
-            *off = (after - prep - 1) as i32;
-        }
-        if let Some(Op::ForLoop { off, .. }) = self.f().code.get_mut(lp) {
-            *off = (lp + 1 - body_start) as i32;
-        }
-        self.line = nf.end_line;
-        self.close_block()
-    }
-
-    /// `lines`: of the token after `in`, of `do`, of `end`.
-    fn gen_for(
-        &mut self,
-        names: &[Name],
-        exprs: &[Expr],
-        put_lines: &[u32],
-        body: &Block,
-        lines: (u32, u32, u32),
-    ) -> R<()> {
-        let (line, do_line, end_line) = lines;
-        self.line = line;
-        self.open_block(true);
-        let base = self.fr().free_reg as u8;
-        // Four hidden registers: iterator, state, control, closing value.
-        self.explist_to_regs(exprs, put_lines, 4)?;
-        for _ in 0..4 {
-            self.add_local(Rc::from(&b"(for state)"[..]), Attrib::None)?;
-        }
-        self.f().needs_close = true;
-        if let Some(b) = self.f().blocks.last_mut() {
-            b.has_tbc = true;
-        }
-        self.line = do_line;
-        let prep = self.emit(Op::TForPrep { a: base, off: 0 });
-        self.name(
-            prep,
-            0,
-            &Some(VarInfo::Local(Rc::from(&b"(for state)"[..]))),
-        );
-        let body_start = self.label_here();
-        // A block for the loop's variables, one in it for the statements
-        // (see `num_for`).
-        self.open_block(false);
-        self.reserve(names.len() as u32)?;
-        for n in names {
-            self.add_local(n.clone(), Attrib::None)?;
-        }
-        self.open_block(false);
-        self.block_body(body, false)?;
-        self.line = body.end_line;
-        self.close_block()?;
-        self.close_block()?;
-        self.line = line;
-        let call = self.label_here();
-        let pc = self.emit(Op::TForCall {
-            a: base,
-            c: names.len() as u8,
-        });
-        self.name(pc, 0, &Some(VarInfo::ForIterator));
-        let lp = self.emit(Op::TForLoop { a: base, off: 0 });
-        if let Some(Op::TForPrep { off, .. }) = self.f().code.get_mut(prep) {
-            *off = (call - prep - 1) as i32;
-        }
-        if let Some(Op::TForLoop { off, .. }) = self.f().code.get_mut(lp) {
-            *off = (lp + 1 - body_start) as i32;
-        }
-        self.line = end_line;
-        self.close_block()
     }
 
     /// `jumps` leave the innermost loop, as breaks from here.
@@ -1664,7 +1335,10 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn label_stat(&mut self, name: &Name, line: u32, last: bool) -> R<()> {
+    /// Makes the label `name` here, `last` in its block, and lands the
+    /// pending gotos to it: the level its caller closes if one of them
+    /// leaves a captured or to-be-closed variable.
+    fn label_stat(&mut self, name: &Name, line: u32, last: bool) -> R<Option<u8>> {
         if let Some(l) = self.fr().labels.iter().find(|l| l.name == *name) {
             let msg = format!(
                 "label '{}' already defined on line {}",
@@ -1712,116 +1386,30 @@ impl Compiler<'_> {
                 i += 1;
             }
         }
-        if needs_close {
-            let a = self.level(nactive) as u8;
-            self.emit(Op::Close { a });
-        }
-        Ok(())
-    }
-
-    fn return_stat(&mut self, ret: &Return) -> R<()> {
-        self.line = ret.line;
-        let n = ret.exprs.len();
-        let in_tbc = self.fr().blocks.iter().any(|b| b.has_tbc);
-        if n == 1 {
-            let mut exp = self.expr(&ret.exprs[0])?;
-            if let E::Call(pc) = exp.e {
-                if !in_tbc {
-                    if let Some(Op::Call { a, b, .. }) = self.fr().code.get(pc).copied() {
-                        self.f().code[pc] = Op::TailCall { a, b };
-                        // Run only after a library function, which C Lua's
-                        // tail call returns from at once: its line, so a
-                        // line hook sees nothing more.
-                        self.line = self.fr().lines.get(pc).copied().unwrap_or(ret.line);
-                        self.emit(Op::Return {
-                            a,
-                            b: 0,
-                            close: false,
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-            // As C Lua: its value, and the return, once it is read.
-            exp.line = None;
-            self.line = ret.end_line;
-            if is_multi(&exp.e) {
-                self.set_returns(&exp, -1)?;
-                let first = match exp.e {
-                    E::Call(pc) => match self.fr().code.get(pc) {
-                        Some(Op::Call { a, .. }) => *a,
-                        _ => 0,
-                    },
-                    _ => (self.fr().free_reg - 1) as u8,
-                };
-                self.emit(Op::Return {
-                    a: first,
-                    b: 0,
-                    close: false,
-                });
-                return Ok(());
-            }
-            let r = self.put_any(exp)?;
-            self.emit(Op::Return {
-                a: r,
-                b: 2,
-                close: false,
-            });
-            return Ok(());
-        }
-        let first = self.fr().free_reg as u8;
-        for (i, e) in ret.exprs.iter().enumerate() {
-            let mut exp = self.expr(e)?;
-            if i + 1 == n && is_multi(&exp.e) {
-                self.set_returns(&exp, -1)?;
-                if let E::Call(_) = exp.e {
-                    // Its base register is the next one already.
-                } else {
-                    // `...`: set_returns reserved it.
-                }
-                self.line = ret.end_line;
-                self.emit(Op::Return {
-                    a: first,
-                    b: 0,
-                    close: false,
-                });
-                return Ok(());
-            }
-            exp.line = None;
-            self.line = ret.put_lines.get(i).copied().unwrap_or(ret.end_line);
-            self.put_next(exp)?;
-        }
-        self.line = ret.end_line;
-        self.emit(Op::Return {
-            a: first,
-            b: n as u8 + 1,
-            close: false,
-        });
-        Ok(())
+        Ok(needs_close.then(|| self.level(nactive) as u8))
     }
 
     // ---- functions ----
 
-    fn function(&mut self, body: &FuncBody, reg: u8) -> R<()> {
-        self.enter()?;
-        let saved_line = self.line;
-        let mut f = Func::new(body.line, body.vararg);
-        f.nparams = body.params.len() as u8;
-        self.funcs.push(f);
-        self.open_block(false);
-        for p in &body.params {
-            self.add_local(p.clone(), Attrib::None)?;
-        }
-        let n = body.params.len() as u32;
+    /// The function begun has its parameters, the locals declared so far:
+    /// their registers, and with `...` its preparation.
+    fn params_done(&mut self, vararg: bool) -> R<()> {
+        let n = self.fr().actives.len() as u32;
+        let f = self.f();
+        f.nparams = n as u8;
+        f.vararg = vararg;
         self.reserve(n)?;
-        if body.vararg {
-            // At the function's own line, as C Lua's at its `...`.
-            self.line = body.line;
+        if vararg {
             self.emit(Op::VarargPrep { n: n as u8 });
         }
-        self.block_body(&body.body, false)?;
-        self.line = body.end_line;
-        self.f().close_line = body.close_line;
+        Ok(())
+    }
+
+    /// Ends the function begun, its `end` on `end_line` and the token after
+    /// on `close_line`: its index among the enclosing function's.
+    fn close_function(&mut self, end_line: u32, close_line: u32) -> R<u32> {
+        self.line = end_line;
+        self.f().close_line = close_line;
         self.close_block()?;
         self.emit(Op::Return {
             a: 0,
@@ -1829,19 +1417,18 @@ impl Compiler<'_> {
             close: false,
         });
         let Some(func) = self.funcs.pop() else {
-            return Ok(());
+            return Err(self.error("no function to close"));
         };
-        let proto = self.finish(func, body.end_line)?;
+        let proto = self.finish(func, end_line)?;
         let f = self.f();
-        f.protos.push(proto);
-        let idx = (f.protos.len() - 1) as u32;
-        // As C Lua: made once its `end` is read.
-        self.emit(Op::Closure { a: reg, idx });
-        self.line = saved_line;
-        Ok(())
+        let grown = push(&mut f.protos, proto);
+        let index = (f.protos.len() - 1) as u32;
+        self.charge(grown);
+        Ok(index)
     }
 
     fn finish(&mut self, f: Func, last_line: u32) -> R<Rc<Proto>> {
+        self.charge(size_of::<Proto>());
         let mut names = f.names;
         // The libraries' own Lua code (chunk `=[C]`) stands in for C Lua's
         // C functions, whose errors name no variables.
@@ -1904,219 +1491,34 @@ impl Compiler<'_> {
 
     // ---- expressions ----
 
-    fn expr(&mut self, e: &Expr) -> R<Exp> {
-        self.enter()?;
-        let saved = self.line;
-        self.line = e.line;
-        let exp = match &e.kind {
-            ExprKind::Nil => Exp::new(E::Nil),
-            ExprKind::True => Exp::new(E::True),
-            ExprKind::False => Exp::new(E::False),
-            ExprKind::Int(i) => Exp::new(E::Int(*i)),
-            ExprKind::Float(x) => Exp::new(E::Float(*x)),
-            ExprKind::Str(s) => Exp::named(E::Str(s.clone()), VarInfo::Constant(s.clone())),
-            ExprKind::Vararg => {
-                let pc = self.emit(Op::Vararg { a: 0, n: 2 });
-                Exp::new(E::Vararg(pc))
-            }
-            ExprKind::Function(body) => {
-                let r = self.reserve(1)?;
-                self.function(body, r)?;
-                Exp::new(E::Reg(r))
-            }
-            ExprKind::Table(fields) => self.table(fields, e.end_line)?,
-            ExprKind::Name(name) => self.single_var(name)?,
-            ExprKind::Paren(inner) => {
-                let exp = self.expr(inner)?;
-                // Parentheses keep one value only.
-                if is_multi(&exp.e) {
-                    let d = self.discharge(exp)?;
-                    Exp::new(d.e)
-                } else {
-                    exp
-                }
-            }
-            ExprKind::Suffixed(base, suffixes) => self.suffixed(base, suffixes)?,
-            ExprKind::Chain(first, chain) => self.chain(first, chain)?,
-            ExprKind::Unary(op, operand) => self.unary(*op, operand)?,
-        };
-        self.line = saved;
-        Ok(exp)
+    /// `obj:name`, before its arguments: the method and `obj` in two new
+    /// registers, the first returned.
+    fn method(&mut self, exp: Exp, name: &Name) -> R<u8> {
+        let obj_info = exp.info.clone();
+        let obj = self.put_any(exp)?;
+        self.free_exp(&E::Reg(obj));
+        let base = self.reserve(2)?;
+        let key = self.put_rk(Exp::new(E::Str(name.clone())))?;
+        let pc = self.emit(Op::Method { a: base, obj, key });
+        self.name(pc, 0, &obj_info);
+        self.free_rk(key);
+        Ok(base)
     }
 
-    fn suffixed(&mut self, base: &Expr, suffixes: &[Suffix]) -> R<Exp> {
-        let mut exp = self.expr(base)?;
-        // As in C Lua, what a link of the chain leaves to load is loaded
-        // at the line where that link ended: in a chain over several lines,
-        // an error names the line of the link that failed.
-        let mut last = base.line;
-        for s in suffixes {
-            match s {
-                Suffix::Index(key, end) => {
-                    // As C Lua: the table goes to a register before the key
-                    // is read (an upvalue stays one), where the link before
-                    // ended; a key that is a variable is loaded where it
-                    // ends; what else the index needs, once it is read.
-                    self.line = last;
-                    if !matches!(exp.e, E::Upval(_) | E::Local(_) | E::Reg(_)) {
-                        exp = self.put_any_named(exp)?;
-                    }
-                    let mut k = self.expr(key)?;
-                    k.line = None;
-                    self.line = key.end_line;
-                    let k = self.discharge(k)?;
-                    self.line = *end;
-                    exp = self.index(exp, k)?;
-                    exp.line = Some(*end);
-                    last = *end;
-                }
-                Suffix::Call(args, line, put_lines) => {
-                    self.line = last;
-                    let info = exp.info.clone();
-                    let base = self.put_next(exp)?;
-                    self.line = *line;
-                    exp = self.call_args(base, 0, args, put_lines, info, *line)?;
-                    last = *line;
-                }
-                Suffix::Method(name, args, name_line, line, put_lines) => {
-                    self.line = *name_line;
-                    last = *line;
-                    let obj_info = exp.info.clone();
-                    let obj = self.put_any(exp)?;
-                    self.free_exp(&E::Reg(obj));
-                    let base = self.reserve(2)?;
-                    let key = self.put_rk(Exp::new(E::Str(name.clone())))?;
-                    let pc = self.emit(Op::Method { a: base, obj, key });
-                    self.name(pc, 0, &obj_info);
-                    self.free_rk(key);
-                    let info = Some(VarInfo::Method(name.clone()));
-                    exp = self.call_args(base, 1, args, put_lines, info, *line)?;
-                }
-            }
-        }
-        Ok(exp)
-    }
-
-    /// Compiles the arguments after the function in `base` (and `extra`
-    /// arguments already there, such as `self`) and the call.
-    /// The arguments go to their registers at their `put_lines`.
-    fn call_args(
-        &mut self,
-        base: u8,
-        extra: u32,
-        args: &[Expr],
-        put_lines: &[u32],
-        info: Option<VarInfo>,
-        line: u32,
-    ) -> R<Exp> {
-        let mut nargs = extra;
-        let mut open = false;
-        for (i, a) in args.iter().enumerate() {
-            let mut exp = self.expr(a)?;
-            if i + 1 == args.len() && is_multi(&exp.e) {
-                self.set_returns(&exp, -1)?;
-                open = true;
-            } else {
-                exp.line = None;
-                self.line = put_lines.get(i).copied().unwrap_or(line);
-                self.put_next(exp)?;
-                nargs += 1;
-            }
-        }
-        self.line = line;
-        let b = if open { 0 } else { (nargs + 1) as u8 };
+    /// The call of the function in `base` with `b - 1` arguments after it
+    /// (0: up to the top), at `line`, the line of its `(`.
+    fn call(&mut self, base: u8, b: u8, info: Option<VarInfo>, line: u32) -> Exp {
+        let saved = std::mem::replace(&mut self.line, line);
         let pc = self.emit(Op::Call { a: base, b, c: 2 });
+        self.line = saved;
         self.name(pc, 0, &info);
         // The call leaves one register, its base, for its result.
         self.f().free_reg = u32::from(base) + 1;
-        Ok(Exp::new(E::Call(pc)))
+        Exp::new(E::Call(pc))
     }
 
-    /// `end_line`: the `}`'s, where C Lua puts the last values in.
-    fn table(&mut self, fields: &[Field], end_line: u32) -> R<Exp> {
-        let items = fields
-            .iter()
-            .filter(|f| matches!(f, Field::Item(..)))
-            .count();
-        let pairs = fields.len() - items;
-        // The array part is sized for the items, as C Lua sizes it: a
-        // last item that gives any number of values is not counted.
-        let items = match fields.last() {
-            Some(Field::Item(e, _)) if e.is_multi() => items - 1,
-            _ => items,
-        };
-        let t = self.reserve(1)?;
-        let pc = self.emit(Op::NewTable {
-            a: t,
-            arr: items.min(u16::MAX as usize) as u16,
-            hash: pairs.min(u16::MAX as usize) as u16,
-        });
-        let _ = pc;
-        let mut pending = 0u32;
-        let mut stored = 0u32;
-        for (i, field) in fields.iter().enumerate() {
-            match field {
-                Field::Item(e, put_line) => {
-                    let mut exp = self.expr(e)?;
-                    if i + 1 == fields.len() && is_multi(&exp.e) {
-                        self.set_returns(&exp, -1)?;
-                        self.line = end_line;
-                        self.emit(Op::SetList {
-                            a: t,
-                            n: 0,
-                            start: stored,
-                        });
-                        self.f().free_reg = u32::from(t) + 1;
-                        return Ok(Exp::new(E::Reg(t)));
-                    }
-                    exp.line = None;
-                    self.line = *put_line;
-                    self.put_next(exp)?;
-                    pending += 1;
-                    if pending == ITEMS_PER_FLUSH {
-                        self.emit(Op::SetList {
-                            a: t,
-                            n: pending as u8,
-                            start: stored,
-                        });
-                        stored += pending;
-                        pending = 0;
-                        self.f().free_reg = u32::from(t) + 1;
-                    }
-                }
-                Field::Pair(k, v, eq_line) => {
-                    // As C Lua: a variable key loaded where it ends, the
-                    // key in a register at the `=`, the value stored once
-                    // it is read.
-                    let mut key = self.expr(k)?;
-                    key.line = None;
-                    self.line = k.end_line;
-                    let key = self.discharge(key)?;
-                    self.line = *eq_line;
-                    let key = self.put_rk(key)?;
-                    let mut val = self.expr(v)?;
-                    val.line = None;
-                    self.line = v.end_line;
-                    let val = self.put_rk(val)?;
-                    self.emit(Op::SetTable { t, key, v: val });
-                    self.free_rks(key, val);
-                }
-            }
-        }
-        self.line = end_line;
-        if pending > 0 {
-            self.emit(Op::SetList {
-                a: t,
-                n: pending as u8,
-                start: stored,
-            });
-            self.f().free_reg = u32::from(t) + 1;
-        }
-        Ok(Exp::new(E::Reg(t)))
-    }
-
-    fn unary(&mut self, op: UnOp, operand: &Expr) -> R<Exp> {
-        let exp = self.expr(operand)?;
+    /// A unary operator applied to its operand, once it is read.
+    fn unary_op(&mut self, op: UnOp, exp: Exp) -> R<Exp> {
         // Fold what is known now.
         match (op, &exp.e) {
             (UnOp::Neg, E::Int(i)) => return Ok(Exp::new(E::Int(i.wrapping_neg()))),
@@ -2149,41 +1551,24 @@ impl Compiler<'_> {
         Ok(Exp::new(E::Reg(a)))
     }
 
-    fn chain(&mut self, first: &Expr, chain: &[(BinOp, Expr, u32)]) -> R<Exp> {
-        let mut acc = self.expr(first)?;
-        let mut i = 0;
-        while i < chain.len() {
-            let (op, rhs, line) = &chain[i];
-            self.line = *line;
-            // A left operand is loaded once the operator is read, at its
-            // line (C Lua's `luaK_infix`), not where its last link ended.
-            acc.line = None;
-            acc = match op {
-                BinOp::And | BinOp::Or => self.and_or(acc, *op, rhs)?,
-                BinOp::Concat => {
-                    // A run of `..` in one chain goes into one Concat.
-                    let mut j = i;
-                    while j < chain.len() && chain[j].0 == BinOp::Concat {
-                        j += 1;
-                    }
-                    let operands: Vec<(&Expr, u32)> =
-                        chain[i..j].iter().map(|(_, e, l)| (e, *l)).collect();
-                    let r = self.concat(acc, &operands)?;
-                    i = j;
-                    acc = r;
-                    continue;
-                }
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    self.compare_value(acc, *op, rhs)?
-                }
-                _ => self.arith(acc, *op, rhs)?,
-            };
-            i += 1;
+    /// An arithmetic operator's left operand, once the operator is read: a
+    /// numeral waits, as it may fold; any other is evaluated now, before
+    /// the right one.
+    fn arith_left(&mut self, left: Exp) -> R<Exp> {
+        if matches!(left.e, E::Int(_) | E::Float(_)) {
+            return Ok(left);
         }
-        Ok(acc)
+        let info = left.info.clone();
+        let d = self.discharge(left)?;
+        Ok(Exp {
+            info,
+            ..Exp::new(d.e)
+        })
     }
 
-    fn arith(&mut self, left: Exp, op: BinOp, rhs: &Expr) -> R<Exp> {
+    /// The arithmetic, once both operands are read (the left one as
+    /// `arith_left` left it).
+    fn arith_right(&mut self, left: Exp, op: BinOp, right: Exp) -> R<Exp> {
         let aop = match op {
             BinOp::Add => ArithOp::Add,
             BinOp::Sub => ArithOp::Sub,
@@ -2198,21 +1583,6 @@ impl Compiler<'_> {
             BinOp::Shl => ArithOp::Shl,
             _ => ArithOp::Shr,
         };
-        let left_const = matches!(left.e, E::Int(_) | E::Float(_));
-        // The left operand is evaluated before the right one.
-        let left = if left_const {
-            left
-        } else {
-            let info = left.info.clone();
-            let d = self.discharge(left)?;
-            Exp {
-                e: d.e,
-                info,
-                tinfo: None,
-                line: None,
-            }
-        };
-        let right = self.expr(rhs)?;
         if let Some(folded) = fold(aop, &left.e, &right.e) {
             return Ok(Exp::new(folded));
         }
@@ -2261,84 +1631,32 @@ impl Compiler<'_> {
         Ok(Exp::new(E::Reg(a)))
     }
 
-    /// `first .. rest[0] .. rest[1] ..`, each of `rest` with the line of
-    /// the `..` before it. As C Lua: each operand goes to its register when
-    /// the `..` after it is read (the last at its end), and the one
-    /// `Concat` is at the line of the last `..`, which C Lua makes first.
-    fn concat(&mut self, first: Exp, rest: &[(&Expr, u32)]) -> R<Exp> {
-        let first_info = first.info.clone();
-        let base = self.put_next(first)?;
-        let mut infos = vec![first_info];
-        for (k, (e, _)) in rest.iter().enumerate() {
-            let mut exp = self.expr(e)?;
-            infos.push(exp.info.clone());
-            exp.line = None;
-            self.line = rest.get(k + 1).map_or(e.end_line, |(_, l)| *l);
-            self.put_next(exp)?;
+    /// A comparison's left operand, once the operator is read: a small
+    /// integer waits, as it may go in the instruction. Any other is placed
+    /// now, as a constant or in a register, so it is evaluated first and
+    /// its register is below the right's (`nil`, booleans, and constants
+    /// past the constant operands' range need one too).
+    fn compare_left(&mut self, left: Exp) -> R<Exp> {
+        if matches!(left.e, E::Int(i) if i32::try_from(i).is_ok()) {
+            return Ok(left);
         }
-        if let Some((_, l)) = rest.last() {
-            self.line = *l;
-        }
-        let n = (rest.len() + 1) as u8;
-        let pc = self.emit(Op::Concat {
-            a: base,
-            b: base,
-            n,
-        });
-        for (i, info) in infos.iter().enumerate() {
-            self.name(pc, (i + 1).min(255) as u8, info);
-        }
-        self.f().free_reg = u32::from(base) + 1;
-        Ok(Exp::new(E::Reg(base)))
+        let constant =
+            matches!(left.e, E::Int(_) | E::Float(_) | E::Str(_)).then(|| left.e.clone());
+        let l = self.put_rk(left)?;
+        // `put_rk` gives the same operand again, with no code.
+        Ok(match constant {
+            Some(e) if l >= RK_CONST => Exp::new(e),
+            _ => Exp::new(E::Reg(l as u8)),
+        })
     }
 
-    fn and_or(&mut self, left: Exp, op: BinOp, rhs: &Expr) -> R<Exp> {
-        // A constant that lets the right side decide, as in `k and x` with
-        // a true `k`: the value is the right side itself, as C Lua's code
-        // has it (so its name stays for messages).
-        let truthy = match left.e {
-            E::Int(_) | E::Float(_) | E::Str(_) | E::True => Some(true),
-            E::Nil | E::False => Some(false),
-            _ => None,
-        };
-        if truthy == Some(op == BinOp::And) {
-            // Still one value, as any operand: `3 and f()` is `f`'s first
-            // result only.
-            let exp = self.expr(rhs)?;
-            return if is_multi(&exp.e) {
-                self.discharge(exp)
-            } else {
-                Ok(exp)
-            };
-        }
-        let r = match left.e {
-            E::Reg(r) => r,
-            _ => self.put_next(left)?,
-        };
-        // `and` keeps a false left value; `or` keeps a true one.
-        self.emit(Op::Test {
-            a: r,
-            k: op == BinOp::Or,
-        });
-        let skip = self.jump();
-        let right = self.expr(rhs)?;
-        let right = self.discharge(right)?;
-        self.free_exp(&right.e);
-        self.put_in(right, r)?;
-        self.patch_here(&[skip]);
-        Ok(Exp::new(E::Reg(r)))
-    }
-
-    /// The operands of a comparison: a register and an integer that goes
-    /// in the instruction, when one side is such an integer and the other
-    /// is not a constant (as C Lua); else both as RK, in the order the
-    /// instruction takes them.
-    fn compare_operands(&mut self, left: Exp, op: BinOp, rhs: &Expr) -> R<Cmp> {
+    /// A comparison's operands, once both are read (the left one as
+    /// `compare_left` left it).
+    fn compare_right(&mut self, left: Exp, op: BinOp, right: Exp) -> R<Cmp> {
         // A small integer on the left: the comparison turns around (`2 < x`
         // is `x > 2`), unless the right is a constant too.
         if let E::Int(i) = left.e {
             if let Ok(i) = i32::try_from(i) {
-                let right = self.expr(rhs)?;
                 if !matches!(right.e, E::Int(_) | E::Float(_) | E::Str(_)) {
                     let r = self.put_any(right)?;
                     self.free_exp(&E::Reg(r));
@@ -2356,12 +1674,7 @@ impl Compiler<'_> {
                 return Ok(Cmp::rk(l, r, op));
             }
         }
-        // The left operand is placed first, as a constant or in a register,
-        // so it is evaluated first and its register is below the right's
-        // (`nil`, booleans, and constants past the constant operands' range
-        // need one too).
         let l = self.put_rk(left)?;
-        let right = self.expr(rhs)?;
         if let (true, E::Int(i)) = (l < RK_CONST, &right.e) {
             if let Ok(i) = i32::try_from(*i) {
                 self.free_rk(l);
@@ -2388,109 +1701,233 @@ impl Compiler<'_> {
         };
     }
 
-    fn compare_value(&mut self, left: Exp, op: BinOp, rhs: &Expr) -> R<Exp> {
-        let cmp = self.compare_operands(left, op, rhs)?;
-        // As C Lua, the comparison once its right operand is read.
-        self.line = rhs.end_line;
-        let r = self.reserve(1)?;
-        // Jumps when the comparison is true; else loads false.
-        self.emit_compare(cmp, true);
-        let j = self.jump();
-        self.emit(Op::LoadBool { a: r, b: false });
-        let skip = self.jump();
-        self.patch_here(&[j]);
-        self.emit(Op::LoadBool { a: r, b: true });
-        self.patch_here(&[skip]);
-        Ok(Exp::new(E::Reg(r)))
-    }
+    // ---- conditions: jump lists ----
 
-    // ---- conditions ----
-
-    /// Code that jumps when `cond` is false and falls through when true;
-    /// returns the jumps.
-    fn cond_false(&mut self, cond: &Expr, test_line: u32) -> R<Vec<usize>> {
-        self.jump_if(cond, false, test_line)
-    }
-
-    fn cond_true(&mut self, cond: &Expr, test_line: u32) -> R<Vec<usize>> {
-        self.jump_if(cond, true, test_line)
-    }
-
-    /// Code that jumps when `cond` is `when` and falls through otherwise.
-    /// A value is tested at `test_line`, as C Lua tests it when the
-    /// statement asks (the `then` of an `if`, the end of a `while`'s
-    /// condition); a comparison where it is read.
-    fn jump_if(&mut self, cond: &Expr, when: bool, test_line: u32) -> R<Vec<usize>> {
-        self.enter()?;
-        self.line = cond.line;
-        match &cond.kind {
-            ExprKind::Nil | ExprKind::False => {
-                self.line = test_line;
-                return Ok(if when { Vec::new() } else { vec![self.jump()] });
-            }
-            ExprKind::True | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => {
-                self.line = test_line;
-                return Ok(if when { vec![self.jump()] } else { Vec::new() });
-            }
-            ExprKind::Unary(UnOp::Not, inner) => return self.jump_if(inner, !when, test_line),
-            ExprKind::Paren(inner) if !inner.is_multi() => {
-                return self.jump_if(inner, when, test_line);
-            }
-            ExprKind::Chain(first, chain) => {
-                let ops: Vec<BinOp> = chain.iter().map(|(op, _, _)| *op).collect();
-                if ops.len() == 1
-                    && matches!(
-                        ops[0],
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                    )
-                {
-                    let mut left = self.expr(first)?;
-                    self.line = chain[0].2;
-                    left.line = None;
-                    let cmp = self.compare_operands(left, ops[0], &chain[0].1)?;
-                    // As C Lua, the comparison once its right operand is read.
-                    self.line = chain[0].1.end_line;
-                    self.emit_compare(cmp, when);
-                    return Ok(vec![self.jump()]);
-                }
-                let all = |o: BinOp| ops.iter().all(|x| *x == o);
-                if all(BinOp::And) || all(BinOp::Or) {
-                    // `a and b and c`: jumps when false are each part's;
-                    // when true, each part but the last skips to the end
-                    // if false. `or` is the mirror image.
-                    let is_and = all(BinOp::And);
-                    let parts: Vec<&Expr> = std::iter::once(&**first)
-                        .chain(chain.iter().map(|(_, e, _)| e))
-                        .collect();
-                    let mut result = Vec::new();
-                    let mut skip = Vec::new();
-                    let last = parts.len() - 1;
-                    for (i, part) in parts.iter().enumerate() {
-                        // Each part but the last is tested at the operator
-                        // after it, read then.
-                        let line = chain.get(i).map_or(test_line, |c| c.2);
-                        // `and` with when=false, or `or` with when=true:
-                        // every part may decide it.
-                        if is_and != when || i == last {
-                            result.extend(self.jump_if(part, when, line)?);
-                        } else {
-                            skip.extend(self.jump_if(part, !when, line)?);
-                        }
-                    }
-                    self.patch_here(&skip);
-                    return Ok(result);
-                }
-            }
-            _ => {}
+    /// Turns round the comparison or test before `jump`.
+    fn flip(&mut self, jump: u32) {
+        if let Some(
+            Op::Eq { k, .. }
+            | Op::Lt { k, .. }
+            | Op::Le { k, .. }
+            | Op::EqI { k, .. }
+            | Op::LtI { k, .. }
+            | Op::LeI { k, .. }
+            | Op::GtI { k, .. }
+            | Op::GeI { k, .. }
+            | Op::Test { k, .. },
+        ) = self.control(jump)
+        {
+            *k = !*k;
         }
-        let mut exp = self.expr(cond)?;
-        // Loaded, if it is still to be, where it is tested.
-        exp.line = None;
-        self.line = test_line;
-        let r = self.put_any(exp)?;
-        self.free_exp(&E::Reg(r));
-        self.emit(Op::Test { a: r, k: when });
-        Ok(vec![self.jump()])
+    }
+
+    /// Aims `list` here, where no value is wanted.
+    fn patch_list_here(&mut self, list: u32) {
+        let here = self.label_here();
+        self.patch_list(list, here, None, here);
+    }
+
+    /// Makes the jumps of `list` carry no value: each `TestSet` a `Test`.
+    fn remove_values(&mut self, mut list: u32) {
+        while list != NO_JUMP {
+            if let Some(op) = self.control(list) {
+                if let Op::TestSet { b, k, .. } = *op {
+                    *op = Op::Test { a: b, k };
+                }
+            }
+            list = self.next_jump(list);
+        }
+    }
+
+    /// Code that jumps when `exp` is `when` and goes on when it is not: the
+    /// jump joins its list (`t` for true, `f` for false) and the other
+    /// list lands here. A constant jumps or not with no value: only a
+    /// statement's condition is one here (see `and_or_left`).
+    fn jump_if_exp(&mut self, exp: Exp, when: bool) -> R<Exp> {
+        let mut exp = self.discharge(exp)?;
+        let jump = match exp.e {
+            E::Jmp(pc) => {
+                if !when {
+                    self.flip(pc as u32);
+                }
+                pc as u32
+            }
+            E::Nil | E::False if when => NO_JUMP,
+            E::True | E::Int(_) | E::Float(_) | E::Str(_) if !when => NO_JUMP,
+            E::Nil | E::False | E::True | E::Int(_) | E::Float(_) | E::Str(_) => {
+                self.pending_jump()
+            }
+            E::Not(r, _) => {
+                self.free_reg(r);
+                self.emit(Op::Test { a: r, k: !when });
+                self.pending_jump()
+            }
+            E::Local(r) | E::Reg(r) => {
+                self.free_reg(r);
+                self.emit(Op::TestSet {
+                    a: NO_REG,
+                    b: r,
+                    k: when,
+                });
+                self.pending_jump()
+            }
+            // Loaded by `discharge`.
+            E::Upval(_) | E::IndexUp { .. } | E::Index { .. } | E::Call(_) | E::Vararg(_) => {
+                NO_JUMP
+            }
+        };
+        let (mut keep, other) = if when { (exp.t, exp.f) } else { (exp.f, exp.t) };
+        self.join(&mut keep, jump);
+        if other != NO_JUMP {
+            self.patch_list_here(other);
+        }
+        (exp.t, exp.f) = if when {
+            (keep, NO_JUMP)
+        } else {
+            (NO_JUMP, keep)
+        };
+        Ok(exp)
+    }
+
+    /// The left operand of `and` (`is_and`) or `or`, once the operator is
+    /// read. A constant that decides the value (`nil and x`, `1 or x`) is
+    /// the value: a jump goes over the right operand, which never runs (it
+    /// is kept in `t`; see `and_or_right`). One that does not decide gives
+    /// no code. Any other jumps to the end when it decides, its value with
+    /// it (`TestSet`).
+    fn and_or_left(&mut self, mut left: Exp, is_and: bool) -> R<Exp> {
+        let truthy = match left.e {
+            E::Nil | E::False => false,
+            E::True | E::Int(_) | E::Float(_) | E::Str(_) => true,
+            _ => return self.jump_if_exp(left, !is_and),
+        };
+        if left.has_jumps() {
+            let r = self.put_any(left)?;
+            return self.jump_if_exp(Exp::new(E::Reg(r)), !is_and);
+        }
+        if truthy != is_and {
+            left.t = self.pending_jump();
+        }
+        Ok(left)
+    }
+
+    /// `left and right` (`or`), `left` as `and_or_left` left it.
+    fn and_or_right(&mut self, left: Exp, right: Exp, is_and: bool) -> R<Exp> {
+        if matches!(
+            left.e,
+            E::Nil | E::False | E::True | E::Int(_) | E::Float(_) | E::Str(_)
+        ) {
+            if left.t == NO_JUMP {
+                // `1 and x` is x, one value as any operand.
+                return if is_multi(&right.e) {
+                    self.discharge(right)
+                } else {
+                    Ok(right)
+                };
+            }
+            self.drop_value(right)?;
+            self.had_jumps = true;
+            let over = left.t as usize;
+            // It made no code, so nothing to jump over; and no jump lands
+            // after the jump, so taking it back leaves every target in the
+            // code.
+            if self.pc() == over + 1 && self.fr().last_target <= over {
+                let f = self.f();
+                f.code.pop();
+                f.lines.pop();
+            } else {
+                self.patch_list_here(left.t);
+            }
+            return Ok(Exp { t: NO_JUMP, ..left });
+        }
+        // A `not` stays one: a condition tests its operand. The value,
+        // `left`'s or `right`'s, has no name.
+        let mut right = match right.e {
+            E::Not(..) => right,
+            _ => self.discharge(right)?,
+        };
+        right.info = None;
+        if is_and {
+            self.join(&mut right.f, left.f);
+        } else {
+            self.join(&mut right.t, left.t);
+        }
+        Ok(right)
+    }
+
+    /// `not exp`, the operand read (at `line`, the `not`'s): a constant
+    /// folds, a comparison turns round, a value waits as `E::Not`. The
+    /// lists swap, and their jumps no longer carry the value they tested.
+    /// No name: `not` raises no error to name its operand in.
+    fn negate(&mut self, exp: Exp, line: u32) -> R<Exp> {
+        let Exp { e, t, f, .. } = self.discharge(exp)?;
+        let e = match e {
+            E::Nil | E::False => E::True,
+            E::True | E::Int(_) | E::Float(_) | E::Str(_) => E::False,
+            E::Jmp(pc) => {
+                self.flip(pc as u32);
+                E::Jmp(pc)
+            }
+            E::Local(r) | E::Reg(r) => E::Not(r, line),
+            // `not not x`: the inner one is a value.
+            other => E::Not(self.put_any(Exp::new(other))?, line),
+        };
+        self.remove_values(t);
+        self.remove_values(f);
+        Ok(Exp {
+            t: f,
+            f: t,
+            ..Exp::new(e)
+        })
+    }
+
+    /// `left .. right`, `left` in its register (see `put_next`), at `line`,
+    /// the `..`'s. One `Concat` for each `..`, where C Lua gives one for a
+    /// run of them.
+    fn concat_right(&mut self, left: Exp, right: Exp, line: u32) -> R<Exp> {
+        let linfo = left.info.clone();
+        let base = match left.e {
+            E::Reg(r) => r,
+            _ => self.put_next(left)?,
+        };
+        let rinfo = right.info.clone();
+        self.put_next(right)?;
+        let saved = std::mem::replace(&mut self.line, line);
+        let pc = self.emit(Op::Concat {
+            a: base,
+            b: base,
+            n: 2,
+        });
+        self.line = saved;
+        self.name(pc, 1, &linfo);
+        self.name(pc, 2, &rinfo);
+        self.f().free_reg = u32::from(base) + 1;
+        Ok(Exp::new(E::Reg(base)))
+    }
+
+    /// `exp` as a value in a register if jumps or a `not` are still to
+    /// make it: an operand of anything but `and`, `or` and `not`.
+    fn settle(&mut self, exp: Exp) -> R<Exp> {
+        if !exp.has_jumps() && !matches!(exp.e, E::Not(..)) {
+            return Ok(exp);
+        }
+        Ok(Exp::new(E::Reg(self.put_any(exp)?)))
+    }
+
+    /// Evaluates `exp` for its effects only: its jumps land where it
+    /// ends, with no value to carry.
+    fn drop_value(&mut self, exp: Exp) -> R<()> {
+        let exp = self.discharge(exp)?;
+        self.free_exp(&exp.e);
+        let mut jumps = exp.t;
+        if let E::Jmp(pc) = exp.e {
+            self.join(&mut jumps, pc as u32);
+        }
+        self.join(&mut jumps, exp.f);
+        if jumps != NO_JUMP {
+            self.patch_list_here(jumps);
+        }
+        Ok(())
     }
 }
 
@@ -2566,6 +2003,15 @@ fn fold(op: ArithOp, a: &E, b: &E) -> Option<E> {
     }
 }
 
+/// A value known when compiling, which a `<const>` local may hold in
+/// place of a register.
+fn is_constant(e: &E) -> bool {
+    matches!(
+        e,
+        E::Nil | E::True | E::False | E::Int(_) | E::Float(_) | E::Str(_)
+    )
+}
+
 /// A compile-time constant where it is used: named as C Lua names a
 /// loaded constant in messages, a string by its value, others not at all.
 fn ctc_exp(k: E) -> Exp {
@@ -2592,9 +2038,9 @@ mod tests {
         ] {
             let mut heap = crate::heap::Heap::new();
             let guard = crate::stack::StackGuard::new();
-            let (block, eof) =
-                crate::parser::parse_chunk(src.as_bytes(), guard, usize::MAX).unwrap();
-            assert!(super::compile(&block, eof, "t".into(), "t".into(), &mut heap, guard).is_ok());
+            assert!(
+                super::compile(src.as_bytes(), "t".into(), "t".into(), &mut heap, guard).is_ok()
+            );
         }
     }
 }

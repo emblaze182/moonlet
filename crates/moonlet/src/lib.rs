@@ -24,7 +24,6 @@
 #![warn(missing_docs)]
 
 mod api;
-mod ast;
 mod compiler;
 mod coro;
 mod cov;
@@ -33,7 +32,6 @@ mod heap;
 mod hook;
 mod lexer;
 pub mod number;
-mod parser;
 mod proto;
 mod stack;
 mod stdlib;

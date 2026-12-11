@@ -4,6 +4,9 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** scripts compile in one pass, from the tokens straight to code, as C Lua does; the syntax tree is gone. Compiling a 200 KB script peaks at 2.2 MB, where it took 7.6 MB, and syntax errors are found in C Lua's order, with C Lua's messages. The memory a compile uses is counted against the memory limit as it grows; before, only the finished code was counted.
+- **Fixed:** a closure made in a `repeat` loop's condition that captured a local of the loop's body shared it across the iterations: each such closure saw the last iteration's value, where C Lua gives each its own.
+- **Fixed:** `table.concat` on an empty range from one end of the integers to the other overflowed.
 - **Added:** what a library outside the engine needs to be held to the same limits as the engine's own:
   - `Lua::charge_steps`, which charges a host function's work against the step limit; past it the script stops, and `pcall` cannot catch it;
   - `Buffer` (`Lua::create_buffer`), bytes counted against the memory limit while the host builds them, a step charged for each KB;

@@ -1,0 +1,860 @@
+== "local a, b, c = 1, f()"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    3 [1] Call { a: 1, b: 1, c: 3 }
+    4 [1] Return0
+  constants: "f"
+  locals: a 4-5, b 4-5, c 4-5
+  upvalues: _ENV register 0
+  names: 2/0 (upvalue '_ENV'), 3/0 (global 'f')
+== "local a, b = ..."
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 3 }
+    2 [1] Return0
+  constants:
+  locals: a 2-3, b 2-3
+  upvalues: _ENV register 0
+  names:
+== "local i, t = 1, g; t[i], i = i + 1, 20"
+function 0-0, 0 params, vararg, 5 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    3 [1] Move { a: 2, b: 0 }
+    4 [1] AddI { a: 3, b: 0, i: 1 }
+    5 [1] LoadInt { a: 4, i: 20 }
+    6 [1] Move { a: 0, b: 4 }
+    7 [1] SetTable { t: 1, key: 2, v: 3 }
+    8 [1] Return0
+  constants: "g"
+  locals: i 3-9, t 3-9
+  upvalues: _ENV register 0
+  names: 2/0 (upvalue '_ENV'), 4/1 (local 'i'), 7/0 (local 't')
+== "x, _ENV.x = 1, 2"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] LoadInt { a: 1, i: 2 }
+    3 [1] SetTabUp { up: 0, k: 0, v: 1 }
+    4 [1] SetTabUp { up: 0, k: 0, v: 0 }
+    5 [1] Return0
+  constants: "x"
+  locals:
+  upvalues: _ENV register 0
+  names: 3/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV')
+== "a.b[c.d] = e.f"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTable { a: 0, t: 0, key: 257 }
+    3 [1] GetTabUp { a: 1, up: 0, k: 2 }
+    4 [1] GetTable { a: 1, t: 1, key: 259 }
+    5 [1] GetTabUp { a: 2, up: 0, k: 4 }
+    6 [1] GetTable { a: 2, t: 2, key: 261 }
+    7 [1] SetTable { t: 0, key: 1, v: 2 }
+    8 [1] Return0
+  constants: "a", "b", "c", "d", "e", "f"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (global 'a'), 3/0 (upvalue '_ENV'), 4/0 (global 'c'), 5/0 (upvalue '_ENV'), 6/0 (global 'e'), 7/0 (field 'b')
+== "a.b:c(1, 2)"
+function 0-0, 0 params, vararg, 4 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTable { a: 0, t: 0, key: 257 }
+    3 [1] Method { a: 0, obj: 0, key: 258 }
+    4 [1] LoadInt { a: 2, i: 1 }
+    5 [1] LoadInt { a: 3, i: 2 }
+    6 [1] Call { a: 0, b: 4, c: 1 }
+    7 [1] Return0
+  constants: "a", "b", "c"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (global 'a'), 3/0 (field 'b'), 6/0 (method 'c')
+== "f(x, y.z, 1 + 2)"
+function 0-0, 0 params, vararg, 4 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 1 }
+    3 [1] GetTabUp { a: 2, up: 0, k: 2 }
+    4 [1] GetTable { a: 2, t: 2, key: 259 }
+    5 [1] LoadInt { a: 3, i: 3 }
+    6 [1] Call { a: 0, b: 4, c: 1 }
+    7 [1] Return0
+  constants: "f", "x", "y", "z"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (upvalue '_ENV'), 3/0 (upvalue '_ENV'), 4/0 (global 'y'), 6/0 (global 'f')
+== "f(nil, true, false, 1.5, -2, 'x')"
+function 0-0, 0 params, vararg, 7 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] LoadNil { a: 1, n: 0 }
+    3 [1] LoadBool { a: 2, b: true }
+    4 [1] LoadBool { a: 3, b: false }
+    5 [1] LoadK { a: 4, k: 1 }
+    6 [1] LoadInt { a: 5, i: -2 }
+    7 [1] LoadK { a: 6, k: 2 }
+    8 [1] Call { a: 0, b: 7, c: 1 }
+    9 [1] Return0
+  constants: "f", Float(1.5), "x"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 8/0 (global 'f')
+== "return 1, f()"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    3 [1] Call { a: 1, b: 1, c: 0 }
+    4 [1] Return { a: 0, b: 0, close: false }
+    5 [1] Return0
+  constants: "f"
+  locals:
+  upvalues: _ENV register 0
+  names: 2/0 (upvalue '_ENV'), 3/0 (global 'f')
+== "local a = 1 do local b = 2 return a + b end"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] LoadInt { a: 1, i: 2 }
+    3 [1] Add { a: 2, b: 0, c: 1 }
+    4 [1] Return1 { a: 2 }
+    5 [1] Return0
+  constants:
+  locals: a 2-6, b 3-5
+  upvalues: _ENV register 0
+  names: 3/1 (local 'a'), 3/2 (local 'b')
+== "if x then f() elseif y then g() else h() end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [1] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [1] Call { a: 0, b: 1, c: 1 }
+    6 [1] Jmp { off: 8 }
+    7 [1] GetTabUp { a: 0, up: 0, k: 2 }
+    8 [1] Test { a: 0, k: false }
+    9 [1] Jmp { off: 3 }
+   10 [1] GetTabUp { a: 0, up: 0, k: 3 }
+   11 [1] Call { a: 0, b: 1, c: 1 }
+   12 [1] Jmp { off: 2 }
+   13 [1] GetTabUp { a: 0, up: 0, k: 4 }
+   14 [1] Call { a: 0, b: 1, c: 1 }
+   15 [1] Return0
+  constants: "x", "f", "y", "g", "h"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV'), 5/0 (global 'f'), 7/0 (upvalue '_ENV'), 10/0 (upvalue '_ENV'), 11/0 (global 'g'), 13/0 (upvalue '_ENV'), 14/0 (global 'h')
+== "if x <= 2.5 then end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Le { a: 0, b: 257, k: false }
+    3 [1] Jmp { off: 0 }
+    4 [1] Return0
+  constants: "x", Float(2.5)
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV')
+== "if not (x and y) then end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [1] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [1] Test { a: 0, k: true }
+    6 [1] Jmp { off: 0 }
+    7 [1] Return0
+  constants: "x", "y"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV')
+== "if (a or b) and (c or d) then end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: true }
+    3 [1] Jmp { off: 3 }
+    4 [1] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [1] Test { a: 0, k: false }
+    6 [1] Jmp { off: 6 }
+    7 [1] GetTabUp { a: 0, up: 0, k: 2 }
+    8 [1] Test { a: 0, k: true }
+    9 [1] Jmp { off: 3 }
+   10 [1] GetTabUp { a: 0, up: 0, k: 3 }
+   11 [1] Test { a: 0, k: false }
+   12 [1] Jmp { off: 0 }
+   13 [1] Return0
+  constants: "a", "b", "c", "d"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV'), 10/0 (upvalue '_ENV')
+== "if x or true then end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: true }
+    3 [1] Jmp { off: 0 }
+    4 [1] Return0
+  constants: "x"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV')
+== "local a, b if a and b then return a end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadNil { a: 0, n: 1 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [1] Test { a: 1, k: false }
+    5 [1] Jmp { off: 1 }
+    6 [1] Return1 { a: 0 }
+    7 [1] Return0
+  constants:
+  locals: a 2-8, b 2-8
+  upvalues: _ENV register 0
+  names:
+== "local a = x + y * z - w / v"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 1 }
+    3 [1] GetTabUp { a: 2, up: 0, k: 2 }
+    4 [1] Mul { a: 1, b: 1, c: 2 }
+    5 [1] Add { a: 0, b: 0, c: 1 }
+    6 [1] GetTabUp { a: 1, up: 0, k: 3 }
+    7 [1] GetTabUp { a: 2, up: 0, k: 4 }
+    8 [1] Div { a: 1, b: 1, c: 2 }
+    9 [1] Sub { a: 0, b: 0, c: 1 }
+   10 [1] Return0
+  constants: "x", "y", "z", "w", "v"
+  locals: a 10-11
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (upvalue '_ENV'), 3/0 (upvalue '_ENV'), 4/1 (global 'y'), 4/2 (global 'z'), 5/1 (global 'x'), 6/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV'), 8/1 (global 'w'), 8/2 (global 'v')
+== "local a = x & 1 | y ~ 2 << 3 >> 4"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] BAndK { a: 0, b: 0, k: 1 }
+    3 [1] GetTabUp { a: 1, up: 0, k: 2 }
+    4 [1] BXorK { a: 1, b: 1, k: 1 }
+    5 [1] BOr { a: 0, b: 0, c: 1 }
+    6 [1] Return0
+  constants: "x", Int(1), "y"
+  locals: a 6-7
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/1 (global 'x'), 3/0 (upvalue '_ENV'), 4/1 (global 'y')
+== "local a = 1 local b = a.x + a[1] - #a"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] GetTable { a: 1, t: 0, key: 256 }
+    3 [1] GetTable { a: 2, t: 0, key: 257 }
+    4 [1] Add { a: 1, b: 1, c: 2 }
+    5 [1] Unary { op: Len, a: 2, b: 0 }
+    6 [1] Sub { a: 1, b: 1, c: 2 }
+    7 [1] Return0
+  constants: "x", Int(1)
+  locals: a 2-8, b 7-8
+  upvalues: _ENV register 0
+  names: 2/0 (local 'a'), 3/0 (local 'a'), 4/1 (field 'x'), 4/2 (field 'integer index'), 5/1 (local 'a')
+== "local a = x .. 1 + 2 .. y"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] LoadInt { a: 1, i: 3 }
+    3 [1] GetTabUp { a: 2, up: 0, k: 1 }
+    4 [1] Concat { a: 1, b: 1, n: 2 }
+    5 [1] Concat { a: 0, b: 0, n: 2 }
+    6 [1] Return0
+  constants: "x", "y"
+  locals: a 6-7
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 3/0 (upvalue '_ENV'), 4/2 (global 'y'), 5/1 (global 'x')
+== "local a = 0.1 + 0.2 local b = 1 // 0 local c = - -x"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadK { a: 0, k: 0 }
+    2 [1] LoadInt { a: 1, i: 1 }
+    3 [1] IDivK { a: 1, b: 1, k: 1 }
+    4 [1] GetTabUp { a: 2, up: 0, k: 2 }
+    5 [1] Unary { op: Neg, a: 2, b: 2 }
+    6 [1] Unary { op: Neg, a: 2, b: 2 }
+    7 [1] Return0
+  constants: Float(0.30000000000000004), Int(0), "x"
+  locals: a 2-8, b 4-8, c 7-8
+  upvalues: _ENV register 0
+  names: 4/0 (upvalue '_ENV'), 5/1 (global 'x')
+== "local a = x.y:z(1).w"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTable { a: 0, t: 0, key: 257 }
+    3 [1] Method { a: 0, obj: 0, key: 258 }
+    4 [1] LoadInt { a: 2, i: 1 }
+    5 [1] Call { a: 0, b: 3, c: 2 }
+    6 [1] GetTable { a: 0, t: 0, key: 259 }
+    7 [1] Return0
+  constants: "x", "y", "z", "w"
+  locals: a 7-8
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (global 'x'), 3/0 (field 'y'), 5/0 (method 'z')
+== "f(\n1,\n2\n)"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [2] LoadInt { a: 1, i: 1 }
+    3 [4] LoadInt { a: 2, i: 2 }
+    4 [1] Call { a: 0, b: 3, c: 1 }
+    5 [4] Return0
+  constants: "f"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (global 'f')
+== "x, y =\n1,\n2"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [2] LoadInt { a: 0, i: 1 }
+    2 [3] LoadInt { a: 1, i: 2 }
+    3 [3] SetTabUp { up: 0, k: 1, v: 1 }
+    4 [3] SetTabUp { up: 0, k: 0, v: 0 }
+    5 [3] Return0
+  constants: "x", "y"
+  locals:
+  upvalues: _ENV register 0
+  names: 3/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV')
+== "if x and\ny then end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [2] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [2] Test { a: 0, k: false }
+    6 [2] Jmp { off: 0 }
+    7 [2] Return0
+  constants: "x", "y"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV')
+== "local a = x\n+\n1"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [2] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [2] AddI { a: 0, b: 0, i: 1 }
+    3 [3] Return0
+  constants: "x"
+  locals: a 3-4
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/1 (global 'x')
+== "local f = function(a, ...) local b, c = ... return a, b, c end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Closure { a: 0, idx: 0 }
+    2 [1] Return0
+  constants:
+  locals: f 2-3
+  upvalues: _ENV register 0
+  names:
+function 1-1, 1 params, vararg, 6 registers
+    0 [1] VarargPrep { n: 1 }
+    1 [1] Vararg { a: 1, n: 3 }
+    2 [1] Move { a: 3, b: 0 }
+    3 [1] Move { a: 4, b: 1 }
+    4 [1] Move { a: 5, b: 2 }
+    5 [1] Return { a: 3, b: 4, close: false }
+    6 [1] Return0
+  constants:
+  locals: a 0-7, b 2-7, c 2-7
+  upvalues:
+  names:
+== "local function f(n) if n > 0 then return f(n - 1) end return 0 end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Closure { a: 0, idx: 0 }
+    2 [1] Return { a: 0, b: 1, close: true }
+  constants:
+  locals: f 2-3
+  upvalues: _ENV register 0
+  names:
+function 1-1, 1 params, 3 registers
+    0 [1] GtI { a: 0, i: 0, k: false }
+    1 [1] Jmp { off: 4 }
+    2 [1] GetUpval { a: 1, up: 0 }
+    3 [1] SubI { a: 2, b: 0, i: 1 }
+    4 [1] TailCall { a: 1, b: 2 }
+    5 [1] Return { a: 1, b: 0, close: false }
+    6 [1] LoadInt { a: 1, i: 0 }
+    7 [1] Return1 { a: 1 }
+    8 [1] Return0
+  constants:
+  locals: n 0-9
+  upvalues: f register 0
+  names: 3/1 (local 'n'), 4/0 (upvalue 'f')
+== "function a.b:m() return self.c end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTable { a: 0, t: 0, key: 257 }
+    3 [1] Closure { a: 1, idx: 0 }
+    4 [1] SetTable { t: 0, key: 258, v: 1 }
+    5 [1] Return0
+  constants: "a", "b", "m"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (global 'a'), 4/0 (field 'b')
+function 1-1, 1 params, 2 registers
+    0 [1] GetTable { a: 1, t: 0, key: 256 }
+    1 [1] Return1 { a: 1 }
+    2 [1] Return0
+  constants: "c"
+  locals: self 0-3
+  upvalues:
+  names: 0/0 (local 'self')
+== "local x, y = 1, 2 local f = function() return function() return x + y end end"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] LoadInt { a: 1, i: 2 }
+    3 [1] Closure { a: 2, idx: 0 }
+    4 [1] Return { a: 0, b: 1, close: true }
+  constants:
+  locals: x 3-5, y 3-5, f 4-5
+  upvalues: _ENV register 0
+  names:
+function 1-1, 0 params, 2 registers
+    0 [1] Closure { a: 0, idx: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants:
+  locals:
+  upvalues: x register 0, y register 1
+  names:
+function 1-1, 0 params, 2 registers
+    0 [1] GetUpval { a: 0, up: 0 }
+    1 [1] GetUpval { a: 1, up: 1 }
+    2 [1] Add { a: 0, b: 0, c: 1 }
+    3 [1] Return1 { a: 0 }
+    4 [1] Return0
+  constants:
+  locals:
+  upvalues: x upvalue 0, y upvalue 1
+  names: 2/1 (upvalue 'x'), 2/2 (upvalue 'y')
+== "local _ENV = {} function f() return x end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] NewTable { a: 0, arr: 0, hash: 0 }
+    2 [1] Closure { a: 1, idx: 0 }
+    3 [1] SetTable { t: 0, key: 256, v: 1 }
+    4 [1] Return { a: 0, b: 1, close: true }
+  constants: "f"
+  locals: _ENV 2-5
+  upvalues: _ENV register 0
+  names: 3/0 (local '_ENV')
+function 1-1, 0 params, 2 registers
+    0 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants: "x"
+  locals:
+  upvalues: _ENV register 0
+  names: 0/0 (upvalue '_ENV')
+== "local t = {1, x = 2, 3, [4] = 5; 6}"
+function 0-0, 0 params, vararg, 4 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] NewTable { a: 0, arr: 3, hash: 2 }
+    2 [1] LoadInt { a: 1, i: 1 }
+    3 [1] SetTable { t: 0, key: 256, v: 257 }
+    4 [1] LoadInt { a: 2, i: 3 }
+    5 [1] SetTable { t: 0, key: 258, v: 259 }
+    6 [1] LoadInt { a: 3, i: 6 }
+    7 [1] SetList { a: 0, n: 3, start: 0 }
+    8 [1] Return0
+  constants: "x", Int(2), Int(4), Int(5)
+  locals: t 8-9
+  upvalues: _ENV register 0
+  names:
+== "local t = {1, ...}"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] NewTable { a: 0, arr: 1, hash: 0 }
+    2 [1] LoadInt { a: 1, i: 1 }
+    3 [1] Vararg { a: 2, n: 0 }
+    4 [1] SetList { a: 0, n: 0, start: 0 }
+    5 [1] Return0
+  constants:
+  locals: t 5-6
+  upvalues: _ENV register 0
+  names:
+== "local t = {\n1,\n2,\nx = 3\n}"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] NewTable { a: 0, arr: 2, hash: 1 }
+    2 [2] LoadInt { a: 1, i: 1 }
+    3 [3] LoadInt { a: 2, i: 2 }
+    4 [4] SetTable { t: 0, key: 256, v: 257 }
+    5 [5] SetList { a: 0, n: 2, start: 0 }
+    6 [5] Return0
+  constants: "x", Int(3)
+  locals: t 6-7
+  upvalues: _ENV register 0
+  names:
+== "while x and y do f() end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 6 }
+    4 [1] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [1] Test { a: 0, k: false }
+    6 [1] Jmp { off: 3 }
+    7 [1] GetTabUp { a: 0, up: 0, k: 2 }
+    8 [1] Call { a: 0, b: 1, c: 1 }
+    9 [1] Jmp { off: -9 }
+   10 [1] Return0
+  constants: "x", "y", "f"
+  locals:
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV'), 8/0 (global 'f')
+== "repeat local a = 1 g = function() return a end until a"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] Closure { a: 1, idx: 0 }
+    3 [1] SetTabUp { up: 0, k: 0, v: 1 }
+    4 [1] Test { a: 0, k: true }
+    5 [1] Jmp { off: 2 }
+    6 [1] Close { a: 0 }
+    7 [1] Jmp { off: -7 }
+    8 [1] Close { a: 0 }
+    9 [1] Return { a: 0, b: 1, close: true }
+  constants: "g"
+  locals: a 2-8
+  upvalues: _ENV register 0
+  names: 3/0 (upvalue '_ENV')
+function 1-1, 0 params, 2 registers
+    0 [1] GetUpval { a: 0, up: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants:
+  locals:
+  upvalues: a register 0
+  names:
+== "for i = 10, 1, -1 do f(i) end"
+function 0-0, 0 params, vararg, 6 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 10 }
+    2 [1] LoadInt { a: 1, i: 1 }
+    3 [1] LoadInt { a: 2, i: -1 }
+    4 [1] ForPrep { a: 0, off: 4 }
+    5 [1] GetTabUp { a: 4, up: 0, k: 0 }
+    6 [1] Move { a: 5, b: 3 }
+    7 [1] Call { a: 4, b: 2, c: 1 }
+    8 [1] ForLoop { a: 0, off: 4 }
+    9 [1] Return0
+  constants: "f"
+  locals: (for state) 4-9, (for state) 4-9, (for state) 4-9, i 5-8
+  upvalues: _ENV register 0
+  names: 5/0 (upvalue '_ENV'), 7/0 (global 'f')
+== "for _, v in ipairs(t) do g = function() return v end end"
+function 0-0, 0 params, vararg, 7 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 1 }
+    3 [1] Call { a: 0, b: 2, c: 5 }
+    4 [1] TForPrep { a: 0, off: 3 }
+    5 [1] Closure { a: 6, idx: 0 }
+    6 [1] SetTabUp { up: 0, k: 2, v: 6 }
+    7 [1] Close { a: 4 }
+    8 [1] TForCall { a: 0, c: 2 }
+    9 [1] TForLoop { a: 0, off: 5 }
+   10 [1] Close { a: 0 }
+   11 [1] Return { a: 0, b: 1, close: true }
+  constants: "ipairs", "t", "g"
+  locals: (for state) 4-10, (for state) 4-10, (for state) 4-10, (for state) 4-10, _ 5-7, v 5-7
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (upvalue '_ENV'), 3/0 (global 'ipairs'), 4/0 (local '(for state)'), 6/0 (upvalue '_ENV'), 8/0 (for iterator 'for iterator')
+function 1-1, 0 params, 2 registers
+    0 [1] GetUpval { a: 0, up: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants:
+  locals:
+  upvalues: v register 5
+  names:
+== "while x do local a = 1 g = function() return a end if y then break end end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 9 }
+    4 [1] LoadInt { a: 0, i: 1 }
+    5 [1] Closure { a: 1, idx: 0 }
+    6 [1] SetTabUp { up: 0, k: 1, v: 1 }
+    7 [1] GetTabUp { a: 1, up: 0, k: 2 }
+    8 [1] Test { a: 1, k: true }
+    9 [1] Jmp { off: 2 }
+   10 [1] Close { a: 0 }
+   11 [1] Jmp { off: -11 }
+   12 [1] Close { a: 0 }
+   13 [1] Return { a: 0, b: 1, close: true }
+  constants: "x", "g", "y"
+  locals: a 5-10
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 6/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV')
+function 1-1, 0 params, 2 registers
+    0 [1] GetUpval { a: 0, up: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants:
+  locals:
+  upvalues: a register 0
+  names:
+== "for k, v in\npairs(t)\ndo\nend"
+function 0-0, 0 params, vararg, 6 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [2] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [2] GetTabUp { a: 1, up: 0, k: 1 }
+    3 [2] Call { a: 0, b: 2, c: 5 }
+    4 [3] TForPrep { a: 0, off: 0 }
+    5 [2] TForCall { a: 0, c: 2 }
+    6 [2] TForLoop { a: 0, off: 2 }
+    7 [4] Close { a: 0 }
+    8 [4] Return { a: 0, b: 1, close: true }
+  constants: "pairs", "t"
+  locals: (for state) 4-7, (for state) 4-7, (for state) 4-7, (for state) 4-7, k 5-5, v 5-5
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 2/0 (upvalue '_ENV'), 3/0 (global 'pairs'), 4/0 (local '(for state)'), 5/0 (for iterator 'for iterator')
+== "for i = 1, 3 do if i == 2 then goto continue end f(i) ::continue:: end"
+function 0-0, 0 params, vararg, 6 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] LoadInt { a: 1, i: 3 }
+    3 [1] LoadInt { a: 2, i: 1 }
+    4 [1] ForPrep { a: 0, off: 7 }
+    5 [1] EqI { a: 3, i: 2, k: false }
+    6 [1] Jmp { off: 1 }
+    7 [1] Jmp { off: 3 }
+    8 [1] GetTabUp { a: 4, up: 0, k: 0 }
+    9 [1] Move { a: 5, b: 3 }
+   10 [1] Call { a: 4, b: 2, c: 1 }
+   11 [1] ForLoop { a: 0, off: 7 }
+   12 [1] Return0
+  constants: "f"
+  locals: (for state) 4-12, (for state) 4-12, (for state) 4-12, i 5-11
+  upvalues: _ENV register 0
+  names: 8/0 (upvalue '_ENV'), 10/0 (global 'f')
+== "::a:: do local x = 1 g = function() return x end goto a end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] Closure { a: 1, idx: 0 }
+    3 [1] SetTabUp { up: 0, k: 0, v: 1 }
+    4 [1] Close { a: 0 }
+    5 [1] Jmp { off: -5 }
+    6 [1] Close { a: 0 }
+    7 [1] Return { a: 0, b: 1, close: true }
+  constants: "g"
+  locals: x 2-6
+  upvalues: _ENV register 0
+  names: 3/0 (upvalue '_ENV')
+function 1-1, 0 params, 2 registers
+    0 [1] GetUpval { a: 0, up: 0 }
+    1 [1] Return1 { a: 0 }
+    2 [1] Return0
+  constants:
+  locals:
+  upvalues: x register 0
+  names:
+== "do goto a local x ::a:: ; ; end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Jmp { off: 1 }
+    2 [1] LoadNil { a: 0, n: 0 }
+    3 [1] Return0
+  constants:
+  locals: x 3-3
+  upvalues: _ENV register 0
+  names:
+== "local a <const>, b <close>, c = 1, f(), 3"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] LoadInt { a: 0, i: 1 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    3 [1] Call { a: 1, b: 1, c: 2 }
+    4 [1] LoadInt { a: 2, i: 3 }
+    5 [1] Tbc { a: 1 }
+    6 [1] Return { a: 0, b: 1, close: true }
+  constants: "f"
+  locals: a 5-7, b 5-7, c 5-7
+  upvalues: _ENV register 0
+  names: 2/0 (upvalue '_ENV'), 3/0 (global 'f'), 5/0 (local 'b')
+== "local x <const> = 'k' local t = {[x] = x} return t"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] NewTable { a: 0, arr: 0, hash: 1 }
+    2 [1] SetTable { t: 0, key: 256, v: 256 }
+    3 [1] Return1 { a: 0 }
+    4 [1] Return0
+  constants: "k"
+  locals: t 3-5
+  upvalues: _ENV register 0
+  names:
+== "while x do local y <close> = f() if y then break end end"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] GetTabUp { a: 0, up: 0, k: 0 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 8 }
+    4 [1] GetTabUp { a: 0, up: 0, k: 1 }
+    5 [1] Call { a: 0, b: 1, c: 2 }
+    6 [1] Tbc { a: 0 }
+    7 [1] Test { a: 0, k: true }
+    8 [1] Jmp { off: 2 }
+    9 [1] Close { a: 0 }
+   10 [1] Jmp { off: -10 }
+   11 [1] Close { a: 0 }
+   12 [1] Return { a: 0, b: 1, close: true }
+  constants: "x", "f"
+  locals: y 6-9
+  upvalues: _ENV register 0
+  names: 1/0 (upvalue '_ENV'), 4/0 (upvalue '_ENV'), 5/0 (global 'f'), 6/0 (local 'y')
+== "local l = ... local a = l or g return a"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] TestSet { a: 1, b: 0, k: true }
+    3 [1] Jmp { off: 1 }
+    4 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    5 [1] Return1 { a: 1 }
+    6 [1] Return0
+  constants: "g"
+  locals: l 2-7, a 5-7
+  upvalues: _ENV register 0
+  names: 4/0 (upvalue '_ENV')
+== "local l = ... return l == g, l ~= g, l == 1, 1 == l"
+function 0-0, 0 params, vararg, 5 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    3 [1] Eq { a: 0, b: 1, k: true }
+    4 [1] Jmp { off: 2 }
+    5 [1] LoadBool { a: 1, b: false }
+    6 [1] Jmp { off: 1 }
+    7 [1] LoadBool { a: 1, b: true }
+    8 [1] GetTabUp { a: 2, up: 0, k: 0 }
+    9 [1] Eq { a: 0, b: 2, k: false }
+   10 [1] Jmp { off: 2 }
+   11 [1] LoadBool { a: 2, b: false }
+   12 [1] Jmp { off: 1 }
+   13 [1] LoadBool { a: 2, b: true }
+   14 [1] EqI { a: 0, i: 1, k: true }
+   15 [1] Jmp { off: 2 }
+   16 [1] LoadBool { a: 3, b: false }
+   17 [1] Jmp { off: 1 }
+   18 [1] LoadBool { a: 3, b: true }
+   19 [1] EqI { a: 0, i: 1, k: true }
+   20 [1] Jmp { off: 2 }
+   21 [1] LoadBool { a: 4, b: false }
+   22 [1] Jmp { off: 1 }
+   23 [1] LoadBool { a: 4, b: true }
+   24 [1] Return { a: 1, b: 5, close: false }
+   25 [1] Return0
+  constants: "g"
+  locals: l 2-26
+  upvalues: _ENV register 0
+  names: 2/0 (upvalue '_ENV'), 8/0 (upvalue '_ENV')
+== "local l = ... x = l and g or f() return x"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [1] GetTabUp { a: 1, up: 0, k: 1 }
+    5 [1] Test { a: 1, k: true }
+    6 [1] Jmp { off: 2 }
+    7 [1] GetTabUp { a: 1, up: 0, k: 2 }
+    8 [1] Call { a: 1, b: 1, c: 2 }
+    9 [1] SetTabUp { up: 0, k: 0, v: 1 }
+   10 [1] GetTabUp { a: 1, up: 0, k: 0 }
+   11 [1] Return1 { a: 1 }
+   12 [1] Return0
+  constants: "x", "g", "f"
+  locals: l 2-13
+  upvalues: _ENV register 0
+  names: 4/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV'), 8/0 (global 'f'), 9/0 (upvalue '_ENV'), 10/0 (upvalue '_ENV')
+== "local l = ... return nil and f(), 1 or f(), false or f(), f() or 1"
+function 0-0, 0 params, vararg, 5 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] Jmp { off: 2 }
+    3 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    4 [1] Call { a: 1, b: 1, c: 2 }
+    5 [1] LoadNil { a: 1, n: 0 }
+    6 [1] Jmp { off: 2 }
+    7 [1] GetTabUp { a: 2, up: 0, k: 0 }
+    8 [1] Call { a: 2, b: 1, c: 2 }
+    9 [1] LoadInt { a: 2, i: 1 }
+   10 [1] GetTabUp { a: 3, up: 0, k: 0 }
+   11 [1] Call { a: 3, b: 1, c: 2 }
+   12 [1] GetTabUp { a: 4, up: 0, k: 0 }
+   13 [1] Call { a: 4, b: 1, c: 2 }
+   14 [1] Test { a: 4, k: true }
+   15 [1] Jmp { off: 1 }
+   16 [1] LoadInt { a: 4, i: 1 }
+   17 [1] Return { a: 1, b: 5, close: false }
+   18 [1] Return0
+  constants: "f"
+  locals: l 2-19
+  upvalues: _ENV register 0
+  names: 3/0 (upvalue '_ENV'), 4/0 (global 'f'), 7/0 (upvalue '_ENV'), 8/0 (global 'f'), 10/0 (upvalue '_ENV'), 11/0 (global 'f'), 12/0 (upvalue '_ENV'), 13/0 (global 'f')
+== "local l = ... return not (l and g), not (l or g)"
+function 0-0, 0 params, vararg, 3 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] Test { a: 0, k: false }
+    3 [1] Jmp { off: 3 }
+    4 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    5 [1] Unary { op: Not, a: 1, b: 1 }
+    6 [1] Jmp { off: 1 }
+    7 [1] LoadBool { a: 1, b: true }
+    8 [1] Test { a: 0, k: true }
+    9 [1] Jmp { off: 3 }
+   10 [1] GetTabUp { a: 2, up: 0, k: 0 }
+   11 [1] Unary { op: Not, a: 2, b: 2 }
+   12 [1] Jmp { off: 1 }
+   13 [1] LoadBool { a: 2, b: false }
+   14 [1] Return { a: 1, b: 3, close: false }
+   15 [1] Return0
+  constants: "g"
+  locals: l 2-16
+  upvalues: _ENV register 0
+  names: 4/0 (upvalue '_ENV'), 10/0 (upvalue '_ENV')
+== "local l = ... if l ~= 2 or g <= 1 or f() then return 1 end return 2"
+function 0-0, 0 params, vararg, 2 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 2 }
+    2 [1] EqI { a: 0, i: 2, k: false }
+    3 [1] Jmp { off: 7 }
+    4 [1] GetTabUp { a: 1, up: 0, k: 0 }
+    5 [1] LeI { a: 1, i: 1, k: true }
+    6 [1] Jmp { off: 4 }
+    7 [1] GetTabUp { a: 1, up: 0, k: 1 }
+    8 [1] Call { a: 1, b: 1, c: 2 }
+    9 [1] Test { a: 1, k: false }
+   10 [1] Jmp { off: 2 }
+   11 [1] LoadInt { a: 1, i: 1 }
+   12 [1] Return1 { a: 1 }
+   13 [1] LoadInt { a: 1, i: 2 }
+   14 [1] Return1 { a: 1 }
+   15 [1] Return0
+  constants: "g", "f"
+  locals: l 2-16
+  upvalues: _ENV register 0
+  names: 4/0 (upvalue '_ENV'), 7/0 (upvalue '_ENV'), 8/0 (global 'f')

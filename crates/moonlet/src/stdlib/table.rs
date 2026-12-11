@@ -515,7 +515,9 @@ fn join(vm: &mut Vm, a: &Args, t: TableRef, sep: &[u8], i: i64, j: i64) -> Resul
         k += 1;
     }
     vm.charge_bytes(out.len())?;
-    vm.charge_steps((j - i).max(0) as usize / 64)?;
+    // Saturated: an empty range from one end of the integers to the other
+    // (`maxinteger` to `mininteger`) has a difference no integer holds.
+    vm.charge_steps(j.saturating_sub(i).max(0) as usize / 64)?;
     let s = Value::Str(vm.heap.new_str_vec(out)?);
     vm.ret(a, &[s])
 }

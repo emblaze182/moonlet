@@ -17,7 +17,6 @@ use crate::api::StdLib;
 use crate::compiler::{CompileError, compile};
 use crate::heap::Upval;
 use crate::number::{Number, float_to_int, str_to_number};
-use crate::parser::parse_chunk;
 use crate::stack::StackGuard;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Flow, RtError, Vm};
@@ -236,17 +235,8 @@ pub(crate) fn load_chunk(
         };
         LoadError::Syntax(message, incomplete)
     };
-    let memory = vm.heap.mem.limit.saturating_sub(vm.heap.mem.total());
-    let (block, ends) = parse_chunk(source, guard, memory).map_err(|e| {
-        if e.is_out_of_memory() {
-            LoadError::Memory
-        } else {
-            syntax(e)
-        }
-    })?;
     let proto = compile(
-        &block,
-        ends,
+        source,
         Rc::from(chunkid.as_str()),
         Rc::from(name),
         &mut vm.heap,
@@ -256,7 +246,6 @@ pub(crate) fn load_chunk(
         CompileError::Syntax(e) => syntax(e),
         CompileError::Memory => LoadError::Memory,
     })?;
-    drop(block);
     let env = env.unwrap_or(Value::Table(vm.globals));
     let up = vm
         .heap

@@ -385,6 +385,14 @@ pub(crate) enum Op {
         a: u8,
         k: bool,
     },
+    /// If truthy(R[b]) == k, R[a] = R[b] and the next instruction (a jump)
+    /// runs; else it is skipped. The value of `x or y` and `x and y` when
+    /// `x` decides it.
+    TestSet {
+        a: u8,
+        b: u8,
+        k: bool,
+    },
     /// R[a..a+c-2] = R[a](R[a+1..a+b-1]); b = 0: arguments up to the top;
     /// c = 0: all results, up to a new top.
     Call {

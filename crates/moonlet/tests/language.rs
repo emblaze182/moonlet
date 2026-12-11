@@ -89,6 +89,10 @@ fn tables() {
         local q = {}
         table.insert(q, "a") table.insert(q, 1, "b") table.insert(q, 2, "c")
         assert(table.concat(q, ",") == "b,c,a" and table.remove(q, 1) == "b" and table.concat(q) == "ca")
+        -- Ranges at the integers' ends, as C Lua's: empty, or the first index missing.
+        assert(table.concat({}, "x", math.maxinteger, math.mininteger) == "")
+        local ok, e = pcall(table.concat, {}, "x", math.mininteger, math.maxinteger)
+        assert(not ok and e == "invalid value (nil) at index " .. math.mininteger .. " in table for 'concat'")
         -- Clearing fields while traversing.
         local c = {a = 1, b = 2, c = 3}
         for k in pairs(c) do c[k] = nil end

@@ -3472,6 +3472,14 @@ impl Vm {
                         Op::Test { a, k } => {
                             cond!(reg!(a).truthy() == k);
                         }
+                        Op::TestSet { a, b, k } => {
+                            let v = reg!(b);
+                            let jump = v.truthy() == k;
+                            if jump {
+                                reg!(a) = v;
+                            }
+                            cond!(jump);
+                        }
                         Op::ForLoop { a, off } => {
                             let a = a as usize;
                             match (regs[a + 1], regs[a], regs[a + 2]) {
@@ -4362,6 +4370,15 @@ impl Vm {
             }
             Op::Test { a, k } => {
                 if self.stack[base + a as usize].truthy() != k {
+                    self.frames[fi].pc += 1;
+                }
+                Next::Stay
+            }
+            Op::TestSet { a, b, k } => {
+                let v = self.stack[base + b as usize];
+                if v.truthy() == k {
+                    self.stack[base + a as usize] = v;
+                } else {
                     self.frames[fi].pc += 1;
                 }
                 Next::Stay

@@ -150,22 +150,7 @@ impl SyntaxError {
             near: None,
         }
     }
-
-    /// Compiling would pass the memory limit (see `parse_chunk`).
-    pub(crate) fn out_of_memory() -> SyntaxError {
-        SyntaxError {
-            line: 0,
-            message: OUT_OF_MEMORY.into(),
-            near: None,
-        }
-    }
-
-    pub(crate) fn is_out_of_memory(&self) -> bool {
-        self.line == 0 && self.message == OUT_OF_MEMORY
-    }
 }
-
-const OUT_OF_MEMORY: &str = "not enough memory";
 
 pub(crate) struct Lexer<'a> {
     src: &'a [u8],
