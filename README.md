@@ -59,6 +59,7 @@ The [manual](crates/moonlet/manual/README.md) shows how to run scripts, give the
 - An incremental garbage collector (steps of under a millisecond with millions of live objects), weak tables with ephemerons, finalizers (`__gc`, and `Lua::close()` to run them all at the end), exact memory counting.
 - The embedding API, shaped like mlua's (states, globals, host functions with typed arguments, byte strings, tables walked and built from the host, chunks with their own environment, calls, coroutines driven by the host with `create_thread`/`resume`/`status`), with pausable calls. A host function's bad argument reads as a library function's does: `f.lua:3: bad argument #1 to 'send' (string expected, got table)`.
 - What a library outside the engine needs to be held to the same limits as the engine's own: `Lua::charge_steps` charges its work against the step limit, a `Buffer` counts what it builds against the memory limit, `Lua::error_with_position` raises errors with the caller's position, and `moonlet::number::format_g` writes numbers as `string.format` does. Tables' metatables can be read and set raw, and handles compare by identity.
+- JSON for scripts, in a crate of its own beside the engine: [moonlet-json](crates/moonlet-json/README.md), with lua-cjson's interface, so a script written for lua-cjson runs by loading `json` for `cjson`. Held to the same limits as the engine's libraries, and compared with lua-cjson byte for byte on generated values and texts.
 
 ## Where it differs from C Lua
 

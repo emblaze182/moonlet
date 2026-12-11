@@ -24,7 +24,7 @@ in_docker() {
 case "${1:-help}" in
   test)  in_docker cargo test --workspace --all-features --locked ;;
   # The API docs too, as docs.rs builds them: a broken link or tag fails.
-  lint)  in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo deny --log-level error --offline check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p moonlet --locked -q' ;;
+  lint)  in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo deny --log-level error --offline check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p moonlet -p moonlet-json --locked -q' ;;
   fmt)   docker compose run --rm edit cargo fmt --all ;;
   fetch) fetch ;;
   # The official test suite, /opt/lua-tests in the image: which files pass,

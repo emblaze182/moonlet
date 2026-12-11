@@ -17,6 +17,22 @@
 mod decode;
 mod encode;
 
+/// The README and the manual's chapters, whose Rust examples run as
+/// doctests.
+#[cfg(doctest)]
+mod manual {
+    #[doc = include_str!("../README.md")]
+    struct Readme;
+    #[doc = include_str!("../manual/01-getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../manual/02-scripts.md")]
+    struct Scripts;
+    #[doc = include_str!("../manual/03-limits.md")]
+    struct Limits;
+    #[doc = include_str!("../manual/04-settings.md")]
+    struct Settings;
+}
+
 use moonlet::{Buffer, Error, FromLua, Function, Lua, MultiValue, Table, Value};
 use std::cell::Cell;
 use std::rc::Rc;
