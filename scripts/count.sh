@@ -29,12 +29,12 @@ count() {
   LD_PRELOAD="$pin/pin.so" valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null "$@" 2>&1 >/dev/null \
     | awk '/I *refs/ { gsub(",", "", $4); print $4 }'
 }
-printf "%-12s %10s %10s %8s %10s %8s\n" bench "C Lua" head now change "now/C"
+printf "%-18s %10s %10s %8s %10s %8s\n" bench "C Lua" head now change "now/C"
 for b in "$@"; do
   f=tests/bench/$b.lua
   # The JSON benchmarks compare with lua-cjson, loaded under moonlet-json's names.
   ref=(lua5.4); case $b in json_*) ref=(lua5.4 -e "dofile'scripts/cjson-as-json.lua'") ;; esac
   c=$(count "${ref[@]}" "$f"); h=$(count /target/head/release/moonlet "$f"); n=$(count /target/release/moonlet "$f")
   awk -v b="$b" -v c="$c" -v h="$h" -v n="$n" 'BEGIN {
-    printf "%-12s %9.1fM %9.1fM %7.1fM %+9.1f%% %7.2fx\n", b, c/1e6, h/1e6, n/1e6, (n-h)*100/h, n/c }'
+    printf "%-18s %9.1fM %9.1fM %7.1fM %+9.1f%% %7.2fx\n", b, c/1e6, h/1e6, n/1e6, (n-h)*100/h, n/c }'
 done
