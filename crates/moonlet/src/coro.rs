@@ -585,7 +585,7 @@ impl Vm {
         };
         Some(format!(
             "{}:{}: ",
-            proto.source,
+            proto.chunk.source,
             proto.line_at(frame.pc.saturating_sub(1))
         ))
     }

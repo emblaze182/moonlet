@@ -135,7 +135,7 @@ fn setmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 mod inspect {
     use super::super::set_field;
     use crate::hook::{Hook, MASK_CALL, MASK_COUNT, MASK_LINE, MASK_RET};
-    use crate::proto::{Op, Proto, VarInfo};
+    use crate::proto::{Op, Proto};
     use crate::value::*;
     use crate::vm::{Args, Cont, Flow, Frame, Kind, Ret, RtError, Vm, meta_event};
     use std::rc::Rc;
@@ -169,7 +169,9 @@ mod inspect {
 
     fn upvalues(vm: &Vm, f: Value) -> Upvalues {
         match f {
-            Value::Closure(c) if &*vm.heap.closure(c).proto.chunkname != "=[C]" => Upvalues::Lua(c),
+            Value::Closure(c) if &*vm.heap.closure(c).proto.chunk.chunkname != "=[C]" => {
+                Upvalues::Lua(c)
+            }
             Value::Native(n) => Upvalues::Native(n, vm.heap.native(n).shown as usize),
             _ => Upvalues::None,
         }
@@ -193,11 +195,9 @@ mod inspect {
             Upvalues::Lua(c) => {
                 let cl = vm.heap.closure(c);
                 let u = *cl.upvals.get(i)?;
-                let name = cl
-                    .proto
-                    .upvals
-                    .get(i)
-                    .map_or(b"(no name)".to_vec(), |d| d.name.to_vec());
+                let name = cl.proto.upvals.get(i).map_or(b"(no name)".to_vec(), |d| {
+                    cl.proto.chunk.name(d.name).to_vec()
+                });
                 Some((name, vm.upval_value(u)))
             }
             Upvalues::Native(n, _) => Some((Vec::new(), *vm.heap.native(n).upvals.get(i)?)),
@@ -380,7 +380,7 @@ mod inspect {
             _ => None,
         }
         // The libraries' own Lua code stands in for C functions.
-        .filter(|p| &*p.chunkname != "=[C]");
+        .filter(|p| &*p.chunk.chunkname != "=[C]");
         let Some(proto) = proto else {
             return Ok(in_frame(n).then(|| (b"(C temporary)".to_vec(), slot(n as usize))));
         };
@@ -418,7 +418,7 @@ mod inspect {
                     let p = &vm.heap.closure(c).proto;
                     usize::try_from(n)
                         .ok()
-                        .filter(|_| &*p.chunkname != "=[C]")
+                        .filter(|_| &*p.chunk.chunkname != "=[C]")
                         .and_then(|n| p.local_name(n, 0))
                         .map(|s| s.to_vec())
                 }
@@ -605,8 +605,8 @@ mod inspect {
         if what.contains(&b'S') {
             let (source, short, defined, last, kind) = match &info.proto {
                 Some(p) => (
-                    p.chunkname.to_string(),
-                    p.source.to_string(),
+                    p.chunk.chunkname.to_string(),
+                    p.chunk.source.to_string(),
                     i64::from(p.line_defined),
                     i64::from(p.last_line),
                     if p.line_defined == 0 { "main" } else { "Lua" },
@@ -652,11 +652,11 @@ mod inspect {
         }
         if what.contains(&b'L') && !c_like {
             if let Some(p) = &info.proto {
-                let lines = vm.heap.new_table(0, p.lines.len())?;
+                let lines = vm.heap.new_table(0, p.code.len())?;
                 // Not a vararg function's `VarargPrep`, as C Lua's
                 // `collectvalidlines` leaves out its VARARGPREP.
                 let skip = usize::from(matches!(p.code.first(), Some(Op::VarargPrep { .. })));
-                for &line in p.lines.iter().skip(skip) {
+                for line in p.all_lines().skip(skip) {
                     vm.raw_set(lines, Value::Int(i64::from(line)), Value::Bool(true))?;
                 }
                 set_field(vm, t, "activelines", Value::Table(lines))?;
@@ -683,7 +683,7 @@ mod inspect {
             Value::Closure(c) => {
                 let p = vm.heap.closure(c).proto.clone();
                 let n = p.upvals.len();
-                (Some(p).filter(|p| &*p.chunkname != "=[C]"), n)
+                (Some(p).filter(|p| &*p.chunk.chunkname != "=[C]"), n)
             }
             Value::Native(n) => (None, vm.heap.native(n).upvals.len()),
             _ => (None, 0),
@@ -798,18 +798,8 @@ mod inspect {
                 if let Some(event) = meta_event(op) {
                     return Some((event.as_bytes().to_vec(), "metamethod"));
                 }
-                let (name, kind) = match p.name_of(pc, 0)? {
-                    VarInfo::ForIterator => {
-                        return Some((b"for iterator".to_vec(), "for iterator"));
-                    }
-                    VarInfo::Local(n) => (n, "local"),
-                    VarInfo::Upvalue(n) => (n, "upvalue"),
-                    VarInfo::Global(n) => (n, "global"),
-                    VarInfo::Field(n) => (n, "field"),
-                    VarInfo::Method(n) => (n, "method"),
-                    VarInfo::Constant(n) => (n, "constant"),
-                };
-                Some((name.to_vec(), kind))
+                let (kind, name) = p.name_of(pc, 0)?;
+                Some((name.to_vec(), kind.text()))
             }
             Kind::Cont { .. } => {
                 // Its continuation: one per waiting frame, in order.

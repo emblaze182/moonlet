@@ -1,7 +1,7 @@
 //! The heap: typed arenas of objects, exact memory counting, interned
 //! strings, and the mark-and-sweep collector.
 
-use crate::proto::Proto;
+use crate::proto::{Chunk, Proto};
 use crate::table::Table;
 use crate::value::{ClosureRef, NativeRef, StrRef, TableRef, ThreadRef, UpvalRef, Value};
 use std::collections::HashMap;
@@ -368,6 +368,16 @@ pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+/// Compiled code the heap counts, with the bytes counted for it: a
+/// function, or what the functions of a chunk share. The size is a `u32`
+/// so that an entry stays two words: one more in `Heap` moves the fields
+/// of `Vm` after it, which the loop reads.
+pub(crate) enum Compiled {
+    Function(Weak<Proto>, u32),
+    Chunk(Weak<Chunk>, u32),
+}
+const _: () = assert!(size_of::<Compiled>() <= 16);
+
 /// Whether weak tables may lose this value: objects with an explicit
 /// construction. Strings and numbers are values and are never removed.
 fn is_collectable(v: Value) -> bool {
@@ -628,9 +638,10 @@ pub(crate) struct Heap {
     /// Short strings by their hash: each is hashed once, when it is made,
     /// and growing the table hashes nothing again.
     intern: HashMap<u64, Bucket, KeyIsHash>,
-    /// Compiled functions, with the bytes counted for each; freed when no
-    /// closure holds them any more.
-    protos: Vec<(Weak<Proto>, usize)>,
+    /// Compiled code, each function by itself (a chunk's main function
+    /// often goes before the functions made in it) and each chunk's
+    /// shared part; freed when nothing holds it any more.
+    compiled: Vec<Compiled>,
     /// Bumped at each collection, so a prototype is traced once.
     pub epoch: u32,
     /// How much the heap grows before a new cycle, in percent of what was
@@ -678,7 +689,7 @@ impl Heap {
             tobefnz: std::collections::VecDeque::new(),
             weak: Vec::new(),
             intern: HashMap::with_hasher(KeyIsHash),
-            protos: Vec::new(),
+            compiled: Vec::new(),
             epoch: 0,
             pause: 200,
             stepmul: 100,
@@ -969,12 +980,25 @@ impl Heap {
         self.natives.get(r.idx, r.generation)
     }
 
-    /// Counts a newly compiled function tree.
+    /// Counts a newly compiled chunk: each function by itself, and what
+    /// they share, each with its entry here.
     pub(crate) fn add_proto(&mut self, proto: &Rc<Proto>) -> Result<(), MemoryError> {
-        let size = proto.heap_size();
-        self.mem.charge(size)?;
-        self.protos.push((Rc::downgrade(proto), size));
-        Ok(())
+        // Past a `u32`, a part is past any limit worth keeping.
+        fn charge(mem: &mut Mem, size: usize) -> Result<u32, MemoryError> {
+            let size = u32::try_from(size + size_of::<Compiled>()).map_err(|_| MemoryError)?;
+            mem.charge(size as usize)?;
+            Ok(size)
+        }
+        fn each(heap: &mut Heap, p: &Rc<Proto>) -> Result<(), MemoryError> {
+            let size = charge(&mut heap.mem, p.heap_size())?;
+            heap.compiled
+                .push(Compiled::Function(Rc::downgrade(p), size));
+            p.protos.iter().try_for_each(|inner| each(heap, inner))
+        }
+        let size = charge(&mut self.mem, proto.chunk.heap_size())?;
+        self.compiled
+            .push(Compiled::Chunk(Rc::downgrade(&proto.chunk), size));
+        each(self, proto)
     }
 
     /// Raw equality: what `rawequal` and table keys use.
@@ -1398,10 +1422,13 @@ impl Heap {
     fn finish_cycle(&mut self) {
         crate::cov::hit_str("gc: finish");
         let mem = &mut self.mem;
-        self.protos.retain(|(weak, size)| {
-            let alive = weak.strong_count() > 0;
+        self.compiled.retain(|c| {
+            let (alive, size) = match c {
+                Compiled::Function(f, size) => (f.strong_count() > 0, size),
+                Compiled::Chunk(c, size) => (c.strong_count() > 0, size),
+            };
             if !alive {
-                mem.release(*size);
+                mem.release(*size as usize);
             }
             alive
         });

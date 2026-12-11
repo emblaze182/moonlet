@@ -4,7 +4,7 @@
 //! a `u16`: below 256 a register, from 256 on the constant `k - 256`.
 
 use crate::value::Value;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 /// RK operands at or above this are constants.
@@ -486,89 +486,199 @@ pub(crate) struct UpvalDesc {
     /// A register of the enclosing function, or else one of its upvalues.
     pub in_stack: bool,
     pub idx: u8,
-    pub name: Rc<[u8]>,
+    /// Where its name is among the chunk's.
+    pub name: u32,
 }
 
-/// What a value an instruction works on is called in the source, for
-/// error messages such as "attempt to call a nil value (global 'f')".
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum VarInfo {
-    Local(Rc<[u8]>),
-    Upvalue(Rc<[u8]>),
-    Global(Rc<[u8]>),
-    Field(Rc<[u8]>),
-    Method(Rc<[u8]>),
-    Constant(Rc<[u8]>),
-    /// The function a generic `for` calls each round.
+/// What kind of name a value an instruction works on has in the source,
+/// for error messages such as "attempt to call a nil value (global 'f')".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NameKind {
+    Local,
+    Upvalue,
+    Global,
+    Field,
+    Method,
+    Constant,
+    /// The function a generic `for` calls each round, named "for iterator".
     ForIterator,
 }
 
-impl VarInfo {
-    pub(crate) fn describe(&self) -> String {
-        let (kind, name) = match self {
-            VarInfo::ForIterator => return " (for iterator 'for iterator')".to_string(),
-            VarInfo::Local(n) => ("local", n),
-            VarInfo::Upvalue(n) => ("upvalue", n),
-            VarInfo::Global(n) => ("global", n),
-            VarInfo::Field(n) => ("field", n),
-            VarInfo::Method(n) => ("method", n),
-            VarInfo::Constant(n) => ("constant", n),
+impl NameKind {
+    /// As messages and `debug.getinfo`'s `namewhat` give it.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            NameKind::Local => "local",
+            NameKind::Upvalue => "upvalue",
+            NameKind::Global => "global",
+            NameKind::Field => "field",
+            NameKind::Method => "method",
+            NameKind::Constant => "constant",
+            NameKind::ForIterator => "for iterator",
+        }
+    }
+}
+
+/// Operand `slot` of the instruction at `pc` is called the chunk's name
+/// at `name`, a `kind` of name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OperandName {
+    pub pc: u32,
+    pub name: u32,
+    pub slot: u8,
+    pub kind: NameKind,
+}
+
+/// Names laid end to end, each after its length (4 bytes): a name is
+/// known by where its length is.
+#[derive(Default)]
+pub(crate) struct Names {
+    pub bytes: Vec<u8>,
+}
+
+impl Names {
+    /// The name at `at`; empty if there is none.
+    pub(crate) fn get(&self, at: u32) -> &[u8] {
+        let at = at as usize;
+        let start = at.saturating_add(4);
+        let Some(&len) = self.bytes.get(at..start).and_then(|b| b.first_chunk()) else {
+            return &[];
         };
-        format!(" ({kind} '{}')", crate::text::name(name))
+        let end = start.saturating_add(u32::from_le_bytes(len) as usize);
+        self.bytes.get(start..end).unwrap_or_default()
+    }
+}
+
+/// What the functions compiled from one chunk share: the names the chunk
+/// goes by, and the names in its source that its functions refer to by
+/// where they are (`Proto::names`, `locvars` and `upvals`).
+pub(crate) struct Chunk {
+    /// The chunk's name as error messages show it.
+    pub source: String,
+    /// The chunk's name as `load` was given it (`debug.getinfo`'s
+    /// `source`).
+    pub chunkname: String,
+    /// Set once the whole chunk is compiled, after the functions in it.
+    pub names: OnceCell<Names>,
+}
+
+impl Chunk {
+    /// The chunk's name at `at`.
+    pub(crate) fn name(&self, at: u32) -> &[u8] {
+        self.names.get().map_or(b"?", |n| n.get(at))
+    }
+
+    /// The bytes it keeps, its `Rc` with it.
+    pub(crate) fn heap_size(&self) -> usize {
+        RC_HEADER
+            + size_of::<Chunk>()
+            + self.source.capacity()
+            + self.chunkname.capacity()
+            + self.names.get().map_or(0, |n| n.bytes.capacity())
+    }
+}
+
+/// The two counts an `Rc` keeps before its value.
+const RC_HEADER: usize = 2 * size_of::<usize>();
+/// In `Lines::deltas`: the line is one of `Lines::absolute`.
+pub(crate) const ABSOLUTE: i8 = i8::MIN;
+/// The most instructions in a row without a line in `Lines::absolute`:
+/// how far a lookup walks.
+const LINE_STEP: u32 = 128;
+
+/// The source line of each instruction: in a byte, the change from the
+/// line before (the first from the line the function is defined on);
+/// whole where the change does not fit, and every `LINE_STEP`
+/// instructions, so that a lookup adds up few bytes.
+pub(crate) struct Lines {
+    pub deltas: Box<[i8]>,
+    /// (pc, line) for each `ABSOLUTE` in `deltas`, in order.
+    pub absolute: Box<[(u32, u32)]>,
+}
+
+impl Lines {
+    /// For a function defined on line `defined`, whose instructions are
+    /// on `lines`.
+    pub(crate) fn new(lines: &[u32], defined: u32) -> Lines {
+        let mut absolute = Vec::new();
+        let (mut before, mut since) = (defined, 0);
+        // Changes in wrapping arithmetic, read back the same way.
+        let deltas = lines.iter().enumerate().map(|(pc, &line)| {
+            let change = line.wrapping_sub(before) as i32;
+            before = line;
+            since += 1;
+            match i8::try_from(change) {
+                Ok(d) if d != ABSOLUTE && since < LINE_STEP => d,
+                _ => {
+                    absolute.push((pc as u32, line));
+                    since = 0;
+                    ABSOLUTE
+                }
+            }
+        });
+        let deltas = deltas.collect();
+        Lines {
+            deltas,
+            absolute: absolute.into_boxed_slice(),
+        }
+    }
+
+    pub(crate) fn heap_size(&self) -> usize {
+        self.deltas.len() + self.absolute.len() * size_of::<(u32, u32)>()
     }
 }
 
 pub(crate) struct Proto {
     pub code: Vec<Op>,
-    /// The source line of each instruction.
-    pub lines: Vec<u32>,
+    pub lines: Lines,
     pub consts: Vec<Value>,
-    pub protos: Vec<Rc<Proto>>,
+    pub protos: Box<[Rc<Proto>]>,
+    /// A `Vec`, not boxed: making a closure sizes its upvalues by this
+    /// length, and a `Vec`'s spares that allocation its overflow check.
     pub upvals: Vec<UpvalDesc>,
     pub nparams: u8,
     pub vararg: bool,
     pub max_stack: u8,
-    /// The chunk's name as error messages show it.
-    pub source: Rc<str>,
-    /// The chunk's name as `load` was given it (`debug.getinfo`'s
-    /// `source`).
-    pub chunkname: Rc<str>,
+    pub chunk: Rc<Chunk>,
     pub line_defined: u32,
-    /// For `debug.traceback` and error messages (stage 2).
-    #[allow(dead_code)]
+    /// The line of its `end` (`debug.getinfo`'s `lastlinedefined`).
     pub last_line: u32,
-    /// (pc, operand, name): sorted by pc. Operand 0 is the called function
-    /// or indexed object, 1 and 2 the operands of arithmetic, and for a
-    /// concatenation its operands from 1 up.
-    pub names: Vec<(u32, u8, VarInfo)>,
+    /// Sorted by pc. Operand 0 is the called function or indexed object,
+    /// 1 and 2 the operands of arithmetic, and for a concatenation its
+    /// operands from 1 up.
+    pub names: Box<[OperandName]>,
     /// The last collection that traced this prototype's constants.
     pub traced: Cell<u32>,
     /// Its local variables in the order they are declared, each with the
     /// instructions where it is active, as C Lua's `locvars`: the n-th
     /// active at an instruction is in register n - 1. Compile-time
     /// constants have none (no register).
-    pub locvars: Vec<LocVar>,
+    pub locvars: Box<[LocVar]>,
 }
 
 /// A local variable's name and where it is active: from `start_pc` to
 /// before `end_pc`.
 #[derive(Clone, Debug)]
 pub(crate) struct LocVar {
-    pub name: Rc<[u8]>,
+    /// Where its name is among the chunk's.
+    pub name: u32,
     pub start_pc: u32,
     pub end_pc: u32,
 }
 
 impl Proto {
+    /// The bytes it keeps by itself, its `Rc` with it: the functions in
+    /// it and its chunk are counted apart (`Heap::add_proto`).
     pub(crate) fn heap_size(&self) -> usize {
-        size_of::<Proto>()
+        RC_HEADER
+            + size_of::<Proto>()
             + self.code.capacity() * size_of::<Op>()
-            + self.lines.capacity() * 4
+            + self.lines.heap_size()
             + self.consts.capacity() * size_of::<Value>()
+            + self.protos.len() * size_of::<Rc<Proto>>()
             + self.upvals.capacity() * size_of::<UpvalDesc>()
-            + self.names.capacity() * size_of::<(u32, u8, VarInfo)>()
-            + self.locvars.capacity() * size_of::<LocVar>()
-            + self.protos.iter().map(|p| p.heap_size()).sum::<usize>()
+            + self.names.len() * size_of::<OperandName>()
+            + self.locvars.len() * size_of::<LocVar>()
     }
 
     /// Adds this prototype's constants, and those of the functions inside
@@ -589,35 +699,63 @@ impl Proto {
         }
     }
 
-    /// The name the source gives operand `slot` of the instruction at `pc`.
-    pub(crate) fn name_of(&self, pc: usize, slot: u8) -> Option<&VarInfo> {
+    /// The name the source gives operand `slot` of the instruction at
+    /// `pc`, and its kind.
+    pub(crate) fn name_of(&self, pc: usize, slot: u8) -> Option<(NameKind, &[u8])> {
         let pc = pc as u32;
-        let start = self.names.partition_point(|(p, _, _)| *p < pc);
-        self.names[start..]
+        let start = self.names.partition_point(|n| n.pc < pc);
+        let n = self.names[start..]
             .iter()
-            .take_while(|(p, _, _)| *p == pc)
-            .find(|(_, s, _)| *s == slot)
-            .map(|(_, _, info)| info)
+            .take_while(|n| n.pc == pc)
+            .find(|n| n.slot == slot)?;
+        Some((n.kind, self.chunk.name(n.name)))
     }
 
     /// The name of the `n`-th local active at `pc` (C Lua's
     /// `luaF_getlocalname`): in register `n - 1`.
-    pub(crate) fn local_name(&self, n: usize, pc: usize) -> Option<&Rc<[u8]>> {
+    pub(crate) fn local_name(&self, n: usize, pc: usize) -> Option<&[u8]> {
         let pc = pc as u32;
         let mut n = n;
         for v in self.locvars.iter().take_while(|v| v.start_pc <= pc) {
             if pc < v.end_pc {
                 n = n.checked_sub(1)?;
                 if n == 0 {
-                    return Some(&v.name);
+                    return Some(self.chunk.name(v.name));
                 }
             }
         }
         None
     }
 
+    /// The line of the instruction at `pc`: the last whole line at or
+    /// before it, and the changes after that.
     pub(crate) fn line_at(&self, pc: usize) -> u32 {
-        self.lines.get(pc).copied().unwrap_or(self.line_defined)
+        let Lines { deltas, absolute } = &self.lines;
+        if pc >= deltas.len() {
+            return self.line_defined;
+        }
+        let k = absolute.partition_point(|&(at, _)| at as usize <= pc);
+        let (from, mut line) = match k.checked_sub(1).and_then(|k| absolute.get(k)) {
+            Some(&(at, line)) => (at as usize + 1, line),
+            None => (0, self.line_defined),
+        };
+        for &d in deltas.get(from..=pc).unwrap_or_default() {
+            line = line.wrapping_add_signed(i32::from(d));
+        }
+        line
+    }
+
+    /// The line of each instruction in turn.
+    pub(crate) fn all_lines(&self) -> impl Iterator<Item = u32> + '_ {
+        let mut whole = self.lines.absolute.iter();
+        let mut line = self.line_defined;
+        self.lines.deltas.iter().map(move |&d| {
+            line = match d {
+                ABSOLUTE => whole.next().map_or(line, |&(_, l)| l),
+                d => line.wrapping_add_signed(i32::from(d)),
+            };
+            line
+        })
     }
 }
 
@@ -628,5 +766,166 @@ mod tests {
     #[test]
     fn an_instruction_is_at_most_8_bytes() {
         assert!(size_of::<Op>() <= 8, "{}", size_of::<Op>());
+    }
+
+    /// Every instruction's line read back, in turn and one at a time:
+    /// changes that do not fit in a byte, either way, and runs longer than
+    /// `LINE_STEP` with no whole line.
+    #[test]
+    fn lines_read_back() {
+        const CHANGES: [i64; 11] = [0, 1, -1, 5, 126, 127, -127, 128, -128, 300, -300];
+        let mut seed = 7u32;
+        for defined in [0, 1, 200, 1000] {
+            let mut lines = Vec::new();
+            let mut line = i64::from(defined) + 400;
+            for i in 0..2000 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                // Runs of 300 on one line, now and then.
+                let change = if (i / 300) % 2 == 1 {
+                    0
+                } else {
+                    CHANGES[(seed >> 16) as usize % 11]
+                };
+                line = (line + change).max(1);
+                lines.push(line as u32);
+            }
+            for n in [0, 1, 127, 128, 129, 2000] {
+                let p = Proto {
+                    code: Vec::new(),
+                    lines: Lines::new(&lines[..n], defined),
+                    consts: Vec::new(),
+                    protos: Box::default(),
+                    upvals: Vec::new(),
+                    nparams: 0,
+                    vararg: false,
+                    max_stack: 2,
+                    chunk: Rc::new(Chunk {
+                        source: String::new(),
+                        chunkname: String::new(),
+                        names: OnceCell::new(),
+                    }),
+                    line_defined: defined,
+                    last_line: 0,
+                    names: Box::default(),
+                    traced: Cell::new(0),
+                    locvars: Box::default(),
+                };
+                assert_eq!(p.all_lines().collect::<Vec<_>>(), &lines[..n]);
+                for (pc, &line) in lines[..n].iter().enumerate() {
+                    assert_eq!(p.line_at(pc), line, "{defined} {n} {pc}");
+                }
+                assert_eq!(p.line_at(n), defined);
+            }
+        }
+    }
+
+    /// A chunk's functions are counted each by itself: one that outlives
+    /// the chunk's main function, as a module's do, stays counted while
+    /// it lives, and so does what the chunk's functions share.
+    #[test]
+    fn a_function_is_counted_while_it_lives() {
+        let lua = crate::Lua::new();
+        // What 100 closures give back, less what the same closures give
+        // back while their function lives on (`main` holds it).
+        let script = r#"
+            local function kb() collectgarbage() collectgarbage() return collectgarbage("count") end
+            local function freed(make)
+              local fs = {}
+              for i = 1, 100 do fs[i] = make() end
+              local with = kb()
+              fs = nil
+              return (with - kb()) * 1024 / 100
+            end
+            local src = "return function() return 1 end"
+            local main = load(src)
+            return freed(function() return load(src)() end) - freed(main)
+        "#;
+        let freed = lua.load(script).eval::<f64>().unwrap();
+        // At least the function and its chunk, each in its `Rc`.
+        let least = (2 * RC_HEADER + size_of::<Proto>() + size_of::<Chunk>()) as f64;
+        assert!(
+            freed >= least,
+            "{freed} bytes per function and chunk, {least} at least"
+        );
+    }
+
+    /// The bytes compiled code keeps per instruction, for the
+    /// repository's tests/diff scripts joined as `./run mem` joins the
+    /// suite's, each in a function of its own; by part with
+    /// `--nocapture`. C Lua 5.4 keeps 516.7 KB for them: 23.7 bytes for
+    /// each of its 22,302 instructions.
+    #[test]
+    fn bytes_kept_per_instruction() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/diff");
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.retain(|p| p.extension().is_some_and(|x| x == "lua"));
+        files.sort();
+        let mut src = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            src.extend(format!("local function f{}(...)\n", i + 1).bytes());
+            src.extend(std::fs::read(file).unwrap());
+            src.extend(b"\nend\n");
+        }
+        let lua = crate::Lua::new();
+        let mut vm = lua.inner.vm.borrow_mut();
+        let before = vm.heap.mem.total();
+        let guard = crate::stack::StackGuard::new();
+        let Ok(proto) = crate::compiler::compile(&src, "t".into(), "t".into(), &mut vm.heap, guard)
+        else {
+            panic!("tests/diff does not compile");
+        };
+        let kept = vm.heap.mem.total() - before;
+        const PARTS: [&str; 7] = [
+            "functions",
+            "code",
+            "lines",
+            "constants",
+            "names",
+            "locals",
+            "upvalues",
+        ];
+        // Each part's bytes over the whole tree, then its instructions.
+        fn add(p: &Proto, sum: &mut [usize; 8]) {
+            // A function: itself in its `Rc`, its pointer in the function
+            // around it and its entry in the heap's list.
+            let sizes = [
+                RC_HEADER
+                    + size_of::<Proto>()
+                    + size_of::<Rc<Proto>>()
+                    + size_of::<crate::heap::Compiled>(),
+                p.code.capacity() * size_of::<Op>(),
+                p.lines.heap_size(),
+                p.consts.capacity() * size_of::<Value>(),
+                p.names.len() * size_of::<OperandName>(),
+                p.locvars.len() * size_of::<LocVar>(),
+                p.upvals.capacity() * size_of::<UpvalDesc>(),
+                p.code.len(),
+            ];
+            for (s, x) in sum.iter_mut().zip(sizes) {
+                *s += x;
+            }
+            for q in &p.protos {
+                add(q, sum);
+            }
+        }
+        let mut sum = [0; 8];
+        add(&proto, &mut sum);
+        sum[4] += proto.chunk.heap_size() + size_of::<crate::heap::Compiled>();
+        let instructions = sum[7];
+        let per = |bytes: usize| bytes as f64 / instructions as f64;
+        let rest = kept.saturating_sub(sum[..7].iter().sum());
+        let rows = PARTS
+            .iter()
+            .zip(sum)
+            .chain([(&"strings and the rest", rest)]);
+        for (part, bytes) in rows.chain([(&"kept", kept)]) {
+            let kb = bytes as f64 / 1024.0;
+            eprintln!("{part:>20} {kb:8.1} KB {:6.2} per instruction", per(bytes));
+        }
+        eprintln!("{instructions} instructions");
+        assert!(per(kept) <= 33.2, "{:.2} bytes per instruction", per(kept));
     }
 }

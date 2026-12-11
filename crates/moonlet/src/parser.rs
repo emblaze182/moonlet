@@ -44,8 +44,8 @@ impl From<SyntaxError> for CompileError {
 /// fails with the memory error.
 pub(crate) fn compile(
     src: &[u8],
-    source: Rc<str>,
-    chunkname: Rc<str>,
+    source: String,
+    chunkname: String,
     heap: &mut Heap,
     guard: StackGuard,
 ) -> R<Rc<Proto>> {
@@ -54,9 +54,15 @@ pub(crate) fn compile(
     let mut p = Parser {
         c: Compiler {
             funcs: Vec::new(),
+            spare: Vec::new(),
             heap,
-            source,
-            chunkname,
+            chunk: Rc::new(Chunk {
+                source,
+                chunkname,
+                names: OnceCell::new(),
+            }),
+            names: Names::default(),
+            name_index: HashMap::default(),
             long_strings: HashMap::new(),
             guard,
             line: 1,
@@ -71,6 +77,9 @@ pub(crate) fn compile(
         level: 0,
     };
     let result = p.chunk();
+    let mut names = std::mem::take(&mut p.c.names);
+    names.bytes.shrink_to_fit();
+    p.c.chunk.names.get_or_init(|| names);
     // What the functions being compiled were charged, given back: the
     // finished tree is charged whole.
     p.c.heap.mem.release(p.c.charged);
@@ -131,14 +140,16 @@ fn unop(tok: &Tok) -> Option<UnOp> {
 impl Parser<'_, '_> {
     /// The chunk: its main function, which has one upvalue, `_ENV`.
     fn chunk(&mut self) -> R<Rc<Proto>> {
-        let mut main = Func::new(0, true);
         let env = UpvalDesc {
             in_stack: true,
             idx: 0,
-            name: Rc::from(&b"_ENV"[..]),
+            name: self.c.intern(b"_ENV"),
         };
-        let grown = push(&mut main.upvals, env);
-        self.c.charge(grown);
+        let main = Func {
+            upvals: vec![env],
+            ..Func::new(0, true)
+        };
+        self.c.charge(size_of::<UpvalDesc>());
         self.c.funcs.push(main);
         self.c.open_block(false);
         // A chunk takes varargs (line 1, as C Lua's).
@@ -619,7 +630,7 @@ impl Parser<'_, '_> {
         }
         self.check(&Tok::Do)?;
         let prep = self.c.emit(Op::TForPrep { a: base, off: 0 });
-        let state = Some(VarInfo::Local(Rc::from(&b"(for state)"[..])));
+        let state = Some((NameKind::Local, Rc::from(&b"(for state)"[..])));
         self.c.name(prep, 0, &state);
         let body_start = self.c.label_here();
         // As in `num_for`.
@@ -636,7 +647,11 @@ impl Parser<'_, '_> {
         let (call, lp) = self.at_line(in_line, |c| {
             let call = c.label_here();
             let pc = c.emit(Op::TForCall { a: base, c: nvars });
-            c.name(pc, 0, &Some(VarInfo::ForIterator));
+            c.name(
+                pc,
+                0,
+                &Some((NameKind::ForIterator, Rc::from(&b"for iterator"[..]))),
+            );
             Ok((call, c.emit(Op::TForLoop { a: base, off: 0 })))
         })?;
         let f = self.c.f();
@@ -703,7 +718,25 @@ impl Parser<'_, '_> {
     /// enclosing function's, its closure still to make.
     #[inline(never)]
     fn body(&mut self, method: bool, line: u32) -> R<u32> {
-        self.c.funcs.push(Func::new(line, false));
+        let func = match self.c.spare.pop() {
+            Some(f) => Func {
+                code: f.code,
+                lines: f.lines,
+                consts: f.consts,
+                const_map: f.const_map,
+                protos: f.protos,
+                upvals: f.upvals,
+                names: f.names,
+                actives: f.actives,
+                locvars: f.locvars,
+                blocks: f.blocks,
+                labels: f.labels,
+                gotos: f.gotos,
+                ..Func::new(line, false)
+            },
+            None => Func::new(line, false),
+        };
+        self.c.funcs.push(func);
         self.c.open_block(false);
         if method {
             self.c.add_local(Rc::from(&b"self"[..]), Attrib::None);
@@ -1106,7 +1139,7 @@ impl Parser<'_, '_> {
             Tok::Float(x) => Exp::new(E::Float(*x)),
             Tok::Str(s) => {
                 let s: Rc<[u8]> = Rc::from(s.as_slice());
-                Exp::named(E::Str(s.clone()), VarInfo::Constant(s))
+                Exp::named(E::Str(s.clone()), (NameKind::Constant, s))
             }
             Tok::Nil => Exp::new(E::Nil),
             Tok::True => Exp::new(E::True),
@@ -1175,7 +1208,7 @@ impl Parser<'_, '_> {
                     self.next()?;
                     let name = self.name()?;
                     let base = self.c.method(exp, &name)?;
-                    exp = self.call_args(base, 1, Some(VarInfo::Method(name)))?;
+                    exp = self.call_args(base, 1, Some((NameKind::Method, name)))?;
                     kind = Target::No;
                 }
                 Tok::Char(b'(' | b'{') | Tok::Str(_) => {
@@ -1203,7 +1236,7 @@ impl Parser<'_, '_> {
                 let s: Rc<[u8]> = Rc::from(s.as_slice());
                 self.next()?;
                 self.c
-                    .put_next(Exp::named(E::Str(s.clone()), VarInfo::Constant(s)))?;
+                    .put_next(Exp::named(E::Str(s.clone()), (NameKind::Constant, s)))?;
                 nargs += 1;
             }
             Tok::Char(b'(') => {
@@ -1650,7 +1683,7 @@ mod tests {
             "function {}-{}, {params} params{vararg}, {stack} registers\n",
             p.line_defined, p.last_line
         );
-        for (pc, (op, line)) in p.code.iter().zip(&p.lines).enumerate() {
+        for (pc, (op, line)) in p.code.iter().zip(p.all_lines()).enumerate() {
             *out += &format!("  {pc:>3} [{line}] {op:?}\n");
         }
         let text = crate::text::name;
@@ -1669,7 +1702,7 @@ mod tests {
                 "locals",
                 p.locvars
                     .iter()
-                    .map(|v| format!("{} {}-{}", text(&v.name), v.start_pc, v.end_pc))
+                    .map(|v| format!("{} {}-{}", text(p.chunk.name(v.name)), v.start_pc, v.end_pc))
                     .collect(),
             ),
             (
@@ -1678,7 +1711,7 @@ mod tests {
                     .iter()
                     .map(|u| {
                         let place = if u.in_stack { "register" } else { "upvalue" };
-                        format!("{} {place} {}", text(&u.name), u.idx)
+                        format!("{} {place} {}", text(p.chunk.name(u.name)), u.idx)
                     })
                     .collect(),
             ),
@@ -1686,7 +1719,10 @@ mod tests {
                 "names",
                 p.names
                     .iter()
-                    .map(|(pc, slot, info)| format!("{pc}/{slot}{}", info.describe()))
+                    .map(|n| {
+                        let name = text(p.chunk.name(n.name));
+                        format!("{}/{} ({} '{name}')", n.pc, n.slot, n.kind.text())
+                    })
                     .collect(),
             ),
         ];
@@ -1916,7 +1952,7 @@ mod tests {
         ] {
             let new = compiled(&lua, src);
             assert_eq!(new.code, code, "{src}");
-            assert_eq!(new.lines.len(), new.code.len(), "{src}");
+            assert_eq!(new.all_lines().count(), new.code.len(), "{src}");
         }
     }
 
@@ -2127,7 +2163,7 @@ mod tests {
             ("for k, v in\nf,\nt\ndo end", &[1, 2, 3, 3, 4, 2, 2, 4, 4]),
         ] {
             let new = compiled(&lua, src);
-            assert_eq!(new.lines, lines, "{src:?}");
+            assert_eq!(new.all_lines().collect::<Vec<_>>(), lines, "{src:?}");
         }
     }
 

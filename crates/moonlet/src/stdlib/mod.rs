@@ -224,9 +224,9 @@ pub(crate) fn load_chunk(
     name: &str,
     env: Option<Value>,
 ) -> Result<Value, LoadError> {
-    let chunkid = crate::api::chunk_id(name);
     let guard = vm.guard.unwrap_or_else(StackGuard::new);
     let syntax = |e: crate::lexer::SyntaxError| {
+        let chunkid = crate::api::chunk_id(name);
         let incomplete = e.near.as_deref() == Some("<eof>");
         let message = match e.near {
             _ if e.line == 0 => e.message,
@@ -237,8 +237,8 @@ pub(crate) fn load_chunk(
     };
     let proto = compile(
         source,
-        Rc::from(chunkid.as_str()),
-        Rc::from(name),
+        crate::api::chunk_id(name),
+        name.to_string(),
         &mut vm.heap,
         guard,
     )
@@ -272,7 +272,10 @@ impl Vm {
 
     /// "bad argument #i to 'f' (msg)", naming the function as C Lua does:
     /// by the name the calling Lua code used, else by its library name.
-    /// For a method call, `self` is not counted.
+    /// For a method call, `self` is not counted. Out of line and cold:
+    /// the error path's size must not decide whether a check is inlined.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn arg_error(&self, a: &Args, i: usize, msg: impl std::fmt::Display) -> RtError {
         let text = self.arg_message(
             self.call_site_name(),
@@ -288,34 +291,31 @@ impl Vm {
     /// the function's own name when the caller gave none.
     pub(crate) fn arg_message(
         &self,
-        called_as: Option<crate::proto::VarInfo>,
+        called_as: Option<(crate::proto::NameKind, &[u8])>,
         own_name: &str,
         i: usize,
         msg: impl std::fmt::Display,
     ) -> String {
         let mut pos = i + 1;
         let name = match called_as {
-            Some(crate::proto::VarInfo::Method(m)) => {
+            Some((crate::proto::NameKind::Method, m)) => {
                 pos -= 1;
-                let m = crate::text::name(&m);
+                let m = crate::text::name(m);
                 if pos == 0 {
                     return format!("calling '{m}' on bad self ({msg})");
                 }
                 m
             }
-            Some(
-                crate::proto::VarInfo::Global(n)
-                | crate::proto::VarInfo::Field(n)
-                | crate::proto::VarInfo::Local(n)
-                | crate::proto::VarInfo::Upvalue(n),
-            ) => crate::text::name(&n),
-            Some(crate::proto::VarInfo::ForIterator) => "for iterator".to_string(),
-            _ => own_name.to_string(),
+            Some((crate::proto::NameKind::Constant, _)) | None => own_name.to_string(),
+            Some((_, n)) => crate::text::name(n),
         };
         format!("bad argument #{pos} to '{name}' ({msg})")
     }
 
-    /// "bad argument #i to 'f' (T expected, got U)".
+    /// "bad argument #i to 'f' (T expected, got U)"; out of line and
+    /// cold, as `arg_error`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_error(&self, a: &Args, i: usize, expected: &str) -> RtError {
         let got = if i >= a.n {
             "no value".to_string()
@@ -325,6 +325,7 @@ impl Vm {
         self.arg_error(a, i, format!("{expected} expected, got {got}"))
     }
 
+    #[inline]
     pub(crate) fn check_any(&self, a: &Args, i: usize) -> Result<Value, RtError> {
         if i >= a.n {
             return Err(self.arg_error(a, i, "value expected"));
@@ -332,6 +333,7 @@ impl Vm {
         Ok(self.arg(a, i))
     }
 
+    #[inline]
     pub(crate) fn check_table(&self, a: &Args, i: usize) -> Result<TableRef, RtError> {
         match self.arg(a, i) {
             Value::Table(t) => Ok(t),
@@ -352,6 +354,7 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn opt_int(&self, a: &Args, i: usize, default: i64) -> Result<i64, RtError> {
         if self.arg(a, i).is_nil() {
             Ok(default)
@@ -361,6 +364,7 @@ impl Vm {
     }
 
     /// A number argument, strings converted.
+    #[inline]
     pub(crate) fn check_number(&self, a: &Args, i: usize) -> Result<Value, RtError> {
         match self.to_number(self.arg(a, i)) {
             Some(v) => Ok(v),
@@ -387,6 +391,7 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn opt_str(&self, a: &Args, i: usize) -> Result<Option<Rc<[u8]>>, RtError> {
         if self.arg(a, i).is_nil() {
             Ok(None)

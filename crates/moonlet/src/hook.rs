@@ -15,6 +15,7 @@
 //! and nothing yields, as in C Lua; a library function the hook is about
 //! has a stand-in frame (`Cont::HookCall`, `Cont::HookRet`) meanwhile.
 
+use crate::proto::{ABSOLUTE, Proto};
 use crate::value::Value;
 use crate::vm::{Called, Cont, Frame, Kind, MIN_NATIVE_STACK, Ret, RtError, Vm};
 
@@ -96,7 +97,7 @@ impl Hook {
     /// every instruction, the line is followed, whether or not a hook may
     /// run (`allow`).
     #[inline]
-    pub(crate) fn trace(&mut self, lines: &[u32], at: usize, stage: u8, allow: bool) -> u8 {
+    pub(crate) fn trace(&mut self, proto: &Proto, at: usize, stage: u8, allow: bool) -> u8 {
         if self.mask & (MASK_LINE | MASK_COUNT) == 0 {
             return EV_NONE;
         }
@@ -113,17 +114,25 @@ impl Hook {
             return EV_NONE;
         }
         // An `oldpc` from another function may be past this one's end.
-        let old = if (self.oldpc as usize) < lines.len() {
+        let old = if (self.oldpc as usize) < proto.code.len() {
             self.oldpc as usize
         } else {
             0
         };
         self.oldpc = at as u32;
-        let line = |pc: usize| lines.get(pc).copied().unwrap_or(0);
-        if allow && (at <= old || line(old) != line(at)) {
-            return EV_LINE;
+        if !allow {
+            return EV_NONE;
         }
-        EV_NONE
+        // Forward: the changes on the way, unless a whole line is among
+        // them (one comes every `LINE_STEP` instructions at most).
+        let changed = at <= old
+            || match proto.lines.deltas.get(old + 1..=at) {
+                Some(changes) if !changes.contains(&ABSOLUTE) => {
+                    changes.iter().map(|&d| i32::from(d)).sum::<i32>() != 0
+                }
+                _ => proto.line_at(old) != proto.line_at(at),
+            };
+        if changed { EV_LINE } else { EV_NONE }
     }
 }
 

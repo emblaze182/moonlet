@@ -3,12 +3,12 @@
 //! registers 0..n in the order they are declared; temporaries sit above
 //! them and are freed in stack order.
 
-use crate::heap::{Heap, MemoryError};
+use crate::heap::{Heap, KeyIsHash, MemoryError, hash_bytes};
 use crate::lexer::SyntaxError;
 use crate::proto::*;
 use crate::stack::StackGuard;
 use crate::value::Value;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -21,6 +21,8 @@ const ITEMS_PER_FLUSH: u32 = 50;
 /// pair, and the hash table's control byte. Counted until the compile
 /// ends, as C Lua keeps its table of constants.
 const CONST_ENTRY: usize = size_of::<(ConstKey, u32)>() + 1;
+/// The same for an entry of `Compiler::name_index`.
+const NAME_ENTRY: usize = size_of::<(u64, u32)>() + 1;
 /// An empty jump list.
 const NO_JUMP: u32 = u32::MAX;
 /// A `TestSet`'s target before it is known (no function has 255 registers).
@@ -31,6 +33,8 @@ mod parser;
 pub(crate) use parser::compile;
 
 pub(crate) type Name = Rc<[u8]>;
+/// What a value is called in the source, and what kind of name that is.
+type VarInfo = (NameKind, Name);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Attrib {
@@ -145,7 +149,7 @@ struct Func {
     const_map: HashMap<ConstKey, u32>,
     protos: Vec<Rc<Proto>>,
     upvals: Vec<UpvalDesc>,
-    names: Vec<(u32, u8, VarInfo)>,
+    names: Vec<OperandName>,
     nparams: u8,
     vararg: bool,
     line_defined: u32,
@@ -296,9 +300,16 @@ enum Var {
 
 struct Compiler<'h> {
     funcs: Vec<Func>,
+    /// Functions done with, their buffers emptied (`finish`): the next
+    /// to begin takes them with the room they grew to (`Parser::body`).
+    spare: Vec<Func>,
     heap: &'h mut Heap,
-    source: Rc<str>,
-    chunkname: Rc<str>,
+    /// What the functions share, their names set at the end (`compile`).
+    chunk: Rc<Chunk>,
+    /// The names the functions refer to so far, and where each is, by
+    /// its hash under the heap's seed (see `intern`).
+    names: Names,
+    name_index: HashMap<u64, u32, KeyIsHash>,
     guard: StackGuard,
     line: u32,
     /// Long strings already made constants in this chunk: one object for
@@ -389,10 +400,36 @@ impl Compiler<'_> {
     }
 
     fn name(&mut self, pc: usize, slot: u8, info: &Option<VarInfo>) {
-        if let Some(info) = info {
-            let grown = push(&mut self.f().names, (pc as u32, slot, info.clone()));
+        if let Some((kind, name)) = info {
+            let named = OperandName {
+                pc: pc as u32,
+                name: self.intern(name),
+                slot,
+                kind: *kind,
+            };
+            let grown = push(&mut self.f().names, named);
             self.charge(grown);
         }
+    }
+
+    /// Where `name` is among the chunk's names, put there when first met.
+    /// A name whose hash another one has takes the next hash free.
+    fn intern(&mut self, name: &[u8]) -> u32 {
+        let mut h = hash_bytes(self.heap.seed, name);
+        while let Some(&at) = self.name_index.get(&h) {
+            if self.names.get(at) == name {
+                return at;
+            }
+            h = h.wrapping_add(1);
+        }
+        let bytes = &mut self.names.bytes;
+        let (at, before) = (bytes.len() as u32, bytes.capacity());
+        bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(name);
+        let grown = bytes.capacity() - before;
+        self.name_index.insert(h, at);
+        self.charge(grown + NAME_ENTRY);
+        at
     }
 
     fn jump(&mut self) -> usize {
@@ -597,6 +634,7 @@ impl Compiler<'_> {
 
     fn find_var(&mut self, level: usize, name: &[u8]) -> R<Option<Var>> {
         let current = level == self.funcs.len() - 1;
+        let names = &self.names;
         let f = &mut self.funcs[level];
         if let Some(i) = f.actives.iter().rposition(|l| &*l.name == name) {
             if let Some(k) = &f.actives[i].ctc {
@@ -611,7 +649,7 @@ impl Compiler<'_> {
             }
             return Ok(Some(Var::Local((f.actives[i].level - 1) as u8)));
         }
-        if let Some(i) = f.upvals.iter().position(|u| &*u.name == name) {
+        if let Some(i) = f.upvals.iter().position(|u| names.get(u.name) == name) {
             return Ok(Some(Var::Upval(i as u8)));
         }
         if level == 0 {
@@ -624,6 +662,7 @@ impl Compiler<'_> {
             Some(Var::Local(r)) => (true, r),
             Some(Var::Upval(u)) => (false, u),
         };
+        let name = self.intern(name);
         let f = &mut self.funcs[level];
         if f.upvals.len() >= MAX_UPVALS {
             let where_ = if f.line_defined == 0 {
@@ -638,7 +677,7 @@ impl Compiler<'_> {
         let desc = UpvalDesc {
             in_stack,
             idx,
-            name: Rc::from(name),
+            name,
         };
         let grown = push(&mut f.upvals, desc);
         let u = (f.upvals.len() - 1) as u8;
@@ -649,21 +688,21 @@ impl Compiler<'_> {
     fn single_var(&mut self, name: &Name) -> R<Exp> {
         let level = self.funcs.len() - 1;
         match self.find_var(level, name)? {
-            Some(Var::Local(r)) => Ok(Exp::named(E::Local(r), VarInfo::Local(name.clone()))),
-            Some(Var::Upval(u)) => Ok(Exp::named(E::Upval(u), VarInfo::Upvalue(name.clone()))),
+            Some(Var::Local(r)) => Ok(Exp::named(E::Local(r), (NameKind::Local, name.clone()))),
+            Some(Var::Upval(u)) => Ok(Exp::named(E::Upval(u), (NameKind::Upvalue, name.clone()))),
             Some(Var::Const(k)) => Ok(ctc_exp(k)),
             None => {
                 // A global: _ENV.name.
                 let env_name: Name = Rc::from(&b"_ENV"[..]);
                 let env = match self.find_var(level, b"_ENV")? {
-                    Some(Var::Local(r)) => Exp::named(E::Local(r), VarInfo::Local(env_name)),
-                    Some(Var::Upval(u)) => Exp::named(E::Upval(u), VarInfo::Upvalue(env_name)),
+                    Some(Var::Local(r)) => Exp::named(E::Local(r), (NameKind::Local, env_name)),
+                    Some(Var::Upval(u)) => Exp::named(E::Upval(u), (NameKind::Upvalue, env_name)),
                     Some(Var::Const(k)) => ctc_exp(k),
                     None => return Err(self.error("no _ENV")),
                 };
                 let key = Exp::new(E::Str(name.clone()));
                 let mut e = self.index(env, key)?;
-                e.info = Some(VarInfo::Global(name.clone()));
+                e.info = Some((NameKind::Global, name.clone()));
                 Ok(e)
             }
         }
@@ -695,16 +734,16 @@ impl Compiler<'_> {
         // Indexing a variable named `_ENV` reads a global, by C Lua's name.
         let env = matches!(
             &t.info,
-            Some(VarInfo::Local(n) | VarInfo::Upvalue(n)) if &**n == b"_ENV"
+            Some((NameKind::Local | NameKind::Upvalue, n)) if &**n == b"_ENV"
         );
         let info = Some(match (&field, &key.e) {
-            (Some(s), _) if env => VarInfo::Global(s.clone()),
-            (Some(s), _) => VarInfo::Field(s.clone()),
+            (Some(s), _) if env => (NameKind::Global, s.clone()),
+            (Some(s), _) => (NameKind::Field, s.clone()),
             (None, E::Int(i)) if (0..=255).contains(i) => {
-                VarInfo::Field(Rc::from(&b"integer index"[..]))
+                (NameKind::Field, Rc::from(&b"integer index"[..]))
             }
-            (None, _) if env => VarInfo::Global(Rc::from(&b"?"[..])),
-            (None, _) => VarInfo::Field(Rc::from(&b"?"[..])),
+            (None, _) if env => (NameKind::Global, Rc::from(&b"?"[..])),
+            (None, _) => (NameKind::Field, Rc::from(&b"?"[..])),
         });
         if let (E::Upval(up), Some(s)) = (&t.e, &field) {
             let k = self.str_const(s)?;
@@ -1097,13 +1136,13 @@ impl Compiler<'_> {
 
     fn add_local(&mut self, name: Name, attrib: Attrib) {
         let level = self.nactive() + 1;
-        let f = self.f();
-        let locvar = f.locvars.len();
         let var = LocVar {
-            name: name.clone(),
-            start_pc: f.code.len() as u32,
+            name: self.intern(&name),
+            start_pc: self.pc() as u32,
             end_pc: u32::MAX,
         };
+        let f = self.f();
+        let locvar = f.locvars.len();
         let grown = push(&mut f.locvars, var);
         f.actives.push(Local {
             name,
@@ -1138,7 +1177,7 @@ impl Compiler<'_> {
         }
         let pc = self.emit(Op::Tbc { a: r });
         // For "variable 'x' got a non-closable value".
-        self.name(pc, 0, &Some(VarInfo::Local(name)));
+        self.name(pc, 0, &Some((NameKind::Local, name)));
     }
 
     fn const_error(&self, name: &[u8]) -> CompileError {
@@ -1161,9 +1200,9 @@ impl Compiler<'_> {
         }
         if let E::Upval(u) = t.e {
             // An upvalue that is a const local of an enclosing function.
-            let name = self.fr().upvals[u as usize].name.clone();
-            if self.is_const_upval(&name) {
-                return Err(self.const_error(&name));
+            let name = self.names.get(self.fr().upvals[u as usize].name);
+            if self.is_const_upval(name) {
+                return Err(self.const_error(name));
             }
         }
         Ok(())
@@ -1174,7 +1213,7 @@ impl Compiler<'_> {
             if let Some(l) = f.actives.iter().rev().find(|l| &*l.name == name) {
                 return l.attrib != Attrib::None;
             }
-            if f.upvals.iter().any(|u| &*u.name == name) {
+            if f.upvals.iter().any(|u| self.names.get(u.name) == name) {
                 continue;
             }
         }
@@ -1427,20 +1466,19 @@ impl Compiler<'_> {
         Ok(index)
     }
 
-    fn finish(&mut self, f: Func, last_line: u32) -> R<Rc<Proto>> {
+    fn finish(&mut self, mut f: Func, last_line: u32) -> R<Rc<Proto>> {
         self.charge(size_of::<Proto>());
-        let mut names = f.names;
         // The libraries' own Lua code (chunk `=[C]`) stands in for C Lua's
         // C functions, whose errors name no variables.
-        if &*self.chunkname == "=[C]" {
-            names.clear();
+        if &*self.chunk.chunkname == "=[C]" {
+            f.names.clear();
         }
-        names.sort_by_key(|(pc, slot, _)| (*pc, *slot));
+        f.names.sort_by_key(|n| (n.pc, n.slot));
         // As C Lua's `luaK_finish`: a jump to a jump goes where that one
         // goes (`finaltarget`, at most 100 of them).
         // And returns: with variables to close, each closes them; without,
         // one result or none has its own instruction (RETURN1, RETURN0).
-        let mut code = f.code;
+        let code = &mut f.code;
         for op in code.iter_mut() {
             if let Op::Return { a, b, .. } = *op {
                 *op = match (f.needs_close, b) {
@@ -1465,28 +1503,58 @@ impl Compiler<'_> {
                 }
             }
         }
-        let mut locvars = f.locvars;
         let end = code.len() as u32;
-        for v in &mut locvars {
+        for v in &mut f.locvars {
             v.end_pc = v.end_pc.min(end);
         }
-        Ok(Rc::new(Proto {
-            locvars,
-            code,
-            lines: f.lines,
-            consts: f.consts,
-            protos: f.protos,
-            upvals: f.upvals,
+        // A small function's buffers stay, emptied, for the next to begin
+        // (`spare`): copying its items out is cheaper than growing them
+        // again. The chunk's and a big function's shrink in place: nothing
+        // follows the chunk, and the copy of a big one would double it for
+        // a moment, for room few functions use.
+        let keep = !self.funcs.is_empty() && f.code.len() <= 256;
+        let lines = Lines::new(&f.lines, f.line_defined);
+        self.charge(lines.heap_size());
+        let p = Proto {
+            locvars: self.exact(&mut f.locvars, keep).into_boxed_slice(),
+            code: self.exact(&mut f.code, keep),
+            lines,
+            consts: self.exact(&mut f.consts, keep),
+            protos: self.exact(&mut f.protos, keep).into_boxed_slice(),
+            upvals: self.exact(&mut f.upvals, keep),
             nparams: f.nparams,
             vararg: f.vararg,
             max_stack: f.max_stack.min(255) as u8,
-            source: self.source.clone(),
-            chunkname: self.chunkname.clone(),
+            chunk: self.chunk.clone(),
             line_defined: f.line_defined,
             last_line,
-            names,
+            names: self.exact(&mut f.names, keep).into_boxed_slice(),
             traced: Cell::new(u32::MAX),
-        }))
+        };
+        if keep {
+            f.lines.clear();
+            f.const_map.clear();
+            f.actives.clear();
+            f.blocks.clear();
+            f.labels.clear();
+            f.gotos.clear();
+            self.spare.push(f);
+        }
+        Ok(Rc::new(p))
+    }
+
+    /// `v`'s items with no room to spare. With `keep`, a copy, charged:
+    /// `v` keeps its room, emptied, for the next function.
+    fn exact<T>(&mut self, v: &mut Vec<T>, keep: bool) -> Vec<T> {
+        if keep {
+            let mut copy = Vec::with_capacity(v.len());
+            copy.append(v);
+            self.charge(copy.capacity() * size_of::<T>());
+            return copy;
+        }
+        let mut items = std::mem::take(v);
+        items.shrink_to_fit();
+        items
     }
 
     // ---- expressions ----
@@ -1899,13 +1967,8 @@ impl Compiler<'_> {
             Some(Op::Concat { a, b, n }) if run && *b == base + 1 => {
                 (*a, *b, *n) = (base, base, *n + 1);
                 // Its operands' names, the last pushed, move up a place.
-                for (_, slot, _) in f
-                    .names
-                    .iter_mut()
-                    .rev()
-                    .take_while(|(p, ..)| *p == pc as u32)
-                {
-                    *slot += 1;
+                for n in f.names.iter_mut().rev().take_while(|n| n.pc == pc as u32) {
+                    n.slot += 1;
                 }
                 self.name(pc, 1, &linfo);
             }
@@ -2038,7 +2101,7 @@ fn ctc_exp(k: E) -> Exp {
     match &k {
         E::Str(s) => {
             let s = s.clone();
-            Exp::named(k, VarInfo::Constant(s))
+            Exp::named(k, (NameKind::Constant, s))
         }
         _ => Exp::new(k),
     }

@@ -821,11 +821,11 @@ impl Vm {
         let frame = self.frames.iter().rev().nth(level.checked_sub(1)?)?;
         let proto = self.proto_of(frame)?;
         // Library code written in Lua has no position, as C functions.
-        if &*proto.source == "[C]" {
+        if &*proto.chunk.source == "[C]" {
             return None;
         }
         let line = proto.line_at(frame.pc.saturating_sub(1));
-        Some(format!("{}:{}:", proto.source, line))
+        Some(format!("{}:{}:", proto.chunk.source, line))
     }
 
     /// The position of the Lua code that called the running host function,
@@ -917,14 +917,13 @@ impl Vm {
                 if let Some(event) = meta_event(p.code.get(pc)?) {
                     return Some(format!("metamethod '{event}'"));
                 }
-                Some(match p.name_of(pc, 0)? {
-                    VarInfo::Global(n) => format!("function '{}'", crate::text::name(n)),
-                    VarInfo::Local(n) => format!("local '{}'", crate::text::name(n)),
-                    VarInfo::Method(n) => format!("method '{}'", crate::text::name(n)),
-                    VarInfo::Field(n) => format!("field '{}'", crate::text::name(n)),
-                    VarInfo::Upvalue(n) => format!("upvalue '{}'", crate::text::name(n)),
-                    _ => return None,
-                })
+                let (kind, name) = p.name_of(pc, 0)?;
+                let kind = match kind {
+                    NameKind::Global => "function",
+                    NameKind::Constant | NameKind::ForIterator => return None,
+                    kind => kind.text(),
+                };
+                Some(format!("{kind} '{}'", crate::text::name(name)))
             };
             match frame.kind {
                 Kind::Lua { tail, .. } => {
@@ -939,10 +938,10 @@ impl Vm {
                     } else {
                         // Reached by a tail call: its caller is gone.
                         (!tail).then(by_caller).flatten().unwrap_or_else(|| {
-                            format!("function <{}:{}>", proto.source, proto.line_defined)
+                            format!("function <{}:{}>", proto.chunk.source, proto.line_defined)
                         })
                     };
-                    out.push_str(&format!("\n\t{}:{}: in {}", proto.source, line, what));
+                    out.push_str(&format!("\n\t{}:{}: in {}", proto.chunk.source, line, what));
                     if tail {
                         out.push_str("\n\t(...tail calls...)");
                     }
@@ -1013,20 +1012,18 @@ impl Vm {
 
     /// The name the calling Lua code gave the function it is calling now,
     /// if the innermost frame is Lua code at a call.
-    pub(crate) fn call_site_name(&self) -> Option<VarInfo> {
+    pub(crate) fn call_site_name(&self) -> Option<(NameKind, &[u8])> {
         self.call_site_name_at(self.frames.len().checked_sub(1)?)
     }
 
     /// The name the Lua code of frame `fi` gave the function it is
     /// calling, if that frame is Lua code at a call.
-    pub(crate) fn call_site_name_at(&self, fi: usize) -> Option<VarInfo> {
+    pub(crate) fn call_site_name_at(&self, fi: usize) -> Option<(NameKind, &[u8])> {
         let frame = self.frames.get(fi)?;
         let proto = self.proto_of(frame)?;
         let pc = frame.pc.checked_sub(1)?;
         match proto.code.get(pc)? {
-            Op::Call { .. } | Op::TailCall { .. } | Op::TForCall { .. } => {
-                proto.name_of(pc, 0).cloned()
-            }
+            Op::Call { .. } | Op::TailCall { .. } | Op::TForCall { .. } => proto.name_of(pc, 0),
             _ => None,
         }
     }
@@ -1044,7 +1041,7 @@ impl Vm {
                 Kind::Lua { .. }
                     if self
                         .proto_of(frame)
-                        .is_some_and(|p| &*p.chunkname == "=[C]") => {}
+                        .is_some_and(|p| &*p.chunk.chunkname == "=[C]") => {}
                 Kind::Cont { .. } => return Some((i, i.checked_sub(1)?)),
                 _ => return None,
             }
@@ -1056,9 +1053,9 @@ impl Vm {
     pub(crate) fn position_of_frame(&self, fi: usize) -> String {
         match self.frames.get(fi) {
             Some(frame) => match self.proto_of(frame) {
-                Some(proto) if &*proto.chunkname != "=[C]" => {
+                Some(proto) if &*proto.chunk.chunkname != "=[C]" => {
                     let line = proto.line_at(frame.pc.saturating_sub(1));
-                    format!("{}:{}: ", proto.source, line)
+                    format!("{}:{}: ", proto.chunk.source, line)
                 }
                 _ => String::new(),
             },
@@ -1069,11 +1066,11 @@ impl Vm {
     /// The name the source gives operand `slot` of the running instruction.
     fn varinfo(&self, slot: u8) -> String {
         if let Some(frame) = self.frames.last() {
-            if let Some(info) = self
+            if let Some((kind, name)) = self
                 .proto_of(frame)
                 .and_then(|p| p.name_of(frame.pc.saturating_sub(1), slot))
             {
-                return info.describe();
+                return format!(" ({} '{}')", kind.text(), crate::text::name(name));
             }
         }
         String::new()
@@ -2803,8 +2800,9 @@ impl Vm {
             let mut code = &cl.proto.code[..];
             let mut consts = &cl.proto.consts[..];
             let mut upvals: &[UpvalRef] = &cl.upvals;
-            // Traced: the lines, and whether a hook may run in this frame.
-            let lines = &cl.proto.lines[..];
+            // Traced: the function, for its lines, and whether a hook may
+            // run in this frame.
+            let proto = &*cl.proto;
             let allow = TRACE && {
                 let g = self.frames.last().map(|f| f.guards).unwrap_or_default();
                 g.hooks == 0 && g.finalizers == 0
@@ -3119,7 +3117,7 @@ impl Vm {
                         // to the line and count hooks, as in C Lua: they
                         // start after it.
                         if stage < 2 && !matches!(code[at], Op::VarargPrep { .. }) {
-                            hook_event = self.hook.trace(lines, at, stage, allow);
+                            hook_event = self.hook.trace(proto, at, stage, allow);
                             if hook_event != crate::hook::EV_NONE {
                                 break code[at];
                             }
@@ -4670,7 +4668,7 @@ impl Vm {
                 .and_then(|f| {
                     let proto = self.proto_of(f)?;
                     match proto.name_of(f.pc.checked_sub(1)?, 0)? {
-                        VarInfo::Local(n) => Some(crate::text::name(n)),
+                        (NameKind::Local, n) => Some(crate::text::name(n)),
                         _ => None,
                     }
                 })

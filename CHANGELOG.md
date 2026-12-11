@@ -4,6 +4,8 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** compiled code keeps half the memory it did. Each function's vectors are exact, the names of its locals, upvalues and operands are kept once per chunk in one table, and its lines take a byte per instruction, the change from the line before. A 200 KB script's compiled code takes 733 KB where it took 1.4 MB, and compiling it peaks at 1.2 MB where it took 2.2 MB. Compiling runs 4% faster.
+- **Fixed:** the functions a chunk defines were counted against the memory limit only while the chunk's main function lived: a module's functions, kept after its main function was collected, were not. Each function and each chunk is now counted on its own, so a fresh state counts about 9 KB it used all along.
 - **Changed:** a coroutine that waits keeps only the stack it uses: each collection takes back the rest, as C Lua's does, and it grows again when the coroutine runs. 1,000 waiting coroutines take 641 KB, where they took 5.5 MB. A new coroutine starts small and grows once, and its results reach its resumer without a copy in between.
 - **Fixed:** the state each coroutine keeps (about 250 bytes) was not counted against the memory limit.
 - **Changed:** a run of `..` is one concatenation, as in C Lua: no string is made for each step, and an error in it is reported at the line of its last `..`, as C Lua reports it.
