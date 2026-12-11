@@ -270,13 +270,62 @@ function 0-0, 0 params, vararg, 3 registers
     1 [1] GetTabUp { a: 0, up: 0, k: 0 }
     2 [1] LoadInt { a: 1, i: 3 }
     3 [1] GetTabUp { a: 2, up: 0, k: 1 }
-    4 [1] Concat { a: 1, b: 1, n: 2 }
-    5 [1] Concat { a: 0, b: 0, n: 2 }
-    6 [1] Return0
+    4 [1] Concat { a: 0, b: 0, n: 3 }
+    5 [1] Return0
   constants: "x", "y"
-  locals: a 6-7
+  locals: a 5-6
   upvalues: _ENV register 0
-  names: 1/0 (upvalue '_ENV'), 3/0 (upvalue '_ENV'), 4/2 (global 'y'), 5/1 (global 'x')
+  names: 1/0 (upvalue '_ENV'), 3/0 (upvalue '_ENV'), 4/1 (global 'x'), 4/3 (global 'y')
+== "local a, b = ... return a .. b .. 'k' .. 1.5 .. (a .. b), (a .. b) .. a"
+function 0-0, 0 params, vararg, 8 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 3 }
+    2 [1] Move { a: 2, b: 0 }
+    3 [1] Move { a: 3, b: 1 }
+    4 [1] LoadK { a: 4, k: 0 }
+    5 [1] LoadK { a: 5, k: 1 }
+    6 [1] Move { a: 6, b: 0 }
+    7 [1] Move { a: 7, b: 1 }
+    8 [1] Concat { a: 2, b: 2, n: 6 }
+    9 [1] Move { a: 3, b: 0 }
+   10 [1] Move { a: 4, b: 1 }
+   11 [1] Concat { a: 3, b: 3, n: 2 }
+   12 [1] Move { a: 4, b: 0 }
+   13 [1] Concat { a: 3, b: 3, n: 2 }
+   14 [1] Return { a: 2, b: 3, close: false }
+   15 [1] Return0
+  constants: "k", Float(1.5)
+  locals: a 2-16, b 2-16
+  upvalues: _ENV register 0
+  names: 8/1 (local 'a'), 8/2 (local 'b'), 8/3 (constant 'k'), 8/5 (local 'a'), 8/6 (local 'b'), 11/1 (local 'a'), 11/2 (local 'b'), 13/2 (local 'a')
+== "local a, b = ... return a .. (b and a .. b) .. (b or a) .. a, a .. (b .. a):upper()"
+function 0-0, 0 params, vararg, 6 registers
+    0 [1] VarargPrep { n: 0 }
+    1 [1] Vararg { a: 0, n: 3 }
+    2 [1] Move { a: 2, b: 0 }
+    3 [1] TestSet { a: 3, b: 1, k: false }
+    4 [1] Jmp { off: 3 }
+    5 [1] Move { a: 3, b: 0 }
+    6 [1] Move { a: 4, b: 1 }
+    7 [1] Concat { a: 3, b: 3, n: 2 }
+    8 [1] TestSet { a: 4, b: 1, k: true }
+    9 [1] Jmp { off: 1 }
+   10 [1] Move { a: 4, b: 0 }
+   11 [1] Move { a: 5, b: 0 }
+   12 [1] Concat { a: 2, b: 2, n: 4 }
+   13 [1] Move { a: 3, b: 0 }
+   14 [1] Move { a: 4, b: 1 }
+   15 [1] Move { a: 5, b: 0 }
+   16 [1] Concat { a: 4, b: 4, n: 2 }
+   17 [1] Method { a: 4, obj: 4, key: 256 }
+   18 [1] Call { a: 4, b: 2, c: 2 }
+   19 [1] Concat { a: 3, b: 3, n: 2 }
+   20 [1] Return { a: 2, b: 3, close: false }
+   21 [1] Return0
+  constants: "upper"
+  locals: a 2-22, b 2-22
+  upvalues: _ENV register 0
+  names: 7/1 (local 'a'), 7/2 (local 'b'), 12/1 (local 'a'), 12/4 (local 'a'), 16/1 (local 'b'), 16/2 (local 'a'), 18/0 (method 'upper'), 19/1 (local 'a')
 == "local a = 0.1 + 0.2 local b = 1 // 0 local c = - -x"
 function 0-0, 0 params, vararg, 3 registers
     0 [1] VarargPrep { n: 0 }

@@ -365,6 +365,9 @@ enum Next {
     Switch,
     /// A host function is to be called.
     Host,
+    /// A `__concat` returned in the middle of a concatenation, which
+    /// `run_frames` goes on with (`concat_pending`).
+    Concat,
 }
 
 impl Next {
@@ -3094,7 +3097,7 @@ impl Vm {
                         steps = self.steps;
                         match next {
                             Ok(Next::Stay) => continue 'frame,
-                            Ok(Next::Switch) => return Ok(None),
+                            Ok(Next::Switch | Next::Concat) => return Ok(None),
                             Ok(Next::Host) => return Ok(Some(Exit::HostCall)),
                             Err(e) => return Err(e),
                         }
@@ -3888,6 +3891,7 @@ impl Vm {
                         continue 'frame;
                     }
                     Next::Host => return Ok(Some(Exit::HostCall)),
+                    Next::Concat => return Ok(None),
                 }
             }
         }
@@ -4452,7 +4456,11 @@ impl Vm {
                 }
                 self.charge_steps(pc)?;
                 self.return_from_lua(src, n);
-                Next::Switch
+                if self.concat_pending.is_some() {
+                    Next::Concat
+                } else {
+                    Next::Switch
+                }
             }
             Op::ForPrep { a, off } => {
                 if self.for_prep(base + a as usize)? {

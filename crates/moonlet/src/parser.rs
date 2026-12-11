@@ -1723,6 +1723,8 @@ mod tests {
         "local a = x & 1 | y ~ 2 << 3 >> 4",
         "local a = 1 local b = a.x + a[1] - #a",
         "local a = x .. 1 + 2 .. y",
+        "local a, b = ... return a .. b .. 'k' .. 1.5 .. (a .. b), (a .. b) .. a",
+        "local a, b = ... return a .. (b and a .. b) .. (b or a) .. a, a .. (b .. a):upper()",
         "local a = 0.1 + 0.2 local b = 1 // 0 local c = - -x",
         "local a = x.y:z(1).w",
         "f(\n1,\n2\n)",
@@ -1918,6 +1920,197 @@ mod tests {
         }
     }
 
+    /// A run of `..`, as lua5.4 gives it: joined right to left, `__concat`
+    /// called for the two rightmost values when one is neither a string
+    /// nor a number, an error naming what was loaded where the bad value
+    /// is, at the line of the last `..`. `M`'s `__concat` logs what it
+    /// joins (`T` for a table); `B`'s gives a table.
+    #[test]
+    fn concat_is_c_luas() {
+        let libs = crate::StdLib::ALL_SAFE | crate::StdLib::DEBUG;
+        let lua = crate::Lua::new_with(libs, crate::LuaOptions::new()).unwrap();
+        let run: crate::Function = lua
+            .load(
+                r#"local function s(x) return type(x) == "table" and "T" or tostring(x) end
+                local M = setmetatable({}, {__concat = function(x, y)
+                  log = log .. "[" .. s(x) .. ".." .. s(y) .. "]"
+                  return s(x) .. s(y)
+                end})
+                local B = setmetatable({}, {__concat = function() return {} end})
+                return function(src)
+                  log = ""
+                  local ok, r = pcall(load(src, "=t"), M, B)
+                  return log .. (type(r) == "table" and "table" or tostring(r))
+                end"#,
+            )
+            .eval()
+            .unwrap();
+        let mut cases: Vec<(String, String)> = Vec::new();
+        for (value, kind) in [("nil", "nil"), ("{}", "table"), ("true", "boolean")] {
+            for var in ["a", "b", "c", "d"] {
+                cases.push((
+                    format!("local a, b, c, d = 'a', 2, 'c', 4.5 {var} = {value} return a .. b .. c .. d"),
+                    format!("t:1: attempt to concatenate a {kind} value (local '{var}')"),
+                ));
+            }
+        }
+        let long = format!("local a, b = 'a', {{}} return {}b", "a .. ".repeat(149));
+        cases.push((
+            long,
+            "t:1: attempt to concatenate a table value (local 'b')".into(),
+        ));
+        let long = format!("local a = 'a' return {}a", "a .. ".repeat(149));
+        cases.push((long, "a".repeat(150)));
+        for (src, expected) in [
+            (
+                "local M = ... local a, b, c, d = M, 2, 'c', 4.5 return a .. b .. c .. d",
+                "[T..2c4.5]T2c4.5",
+            ),
+            (
+                "local M = ... local a, b, c, d = 'a', M, 'c', 4.5 return a .. b .. c .. d",
+                "[T..c4.5]aTc4.5",
+            ),
+            (
+                "local M = ... local a, b, c, d = 'a', 2, M, 4.5 return a .. b .. c .. d",
+                "[T..4.5]a2T4.5",
+            ),
+            (
+                "local M = ... local a, b, c, d = 'a', 2, 'c', M return a .. b .. c .. d",
+                "[c..T]a2cT",
+            ),
+            (
+                "local M = ... return M .. 'a' .. 'b' .. M",
+                "[b..T][T..abT]TabT",
+            ),
+            (
+                "local M = ... return 1 .. M .. 2 .. M .. 3",
+                "[T..3][T..2T3]1T2T3",
+            ),
+            ("local M = ... return M .. M .. M", "[T..T][T..TT]TTT"),
+            (
+                "local M = ... return 'a' .. (M .. 'b') .. 'c'",
+                "[T..b]aTbc",
+            ),
+            (
+                "local M = ... return ('a' .. M) .. 'b' .. M",
+                "[a..T][b..T]aTbT",
+            ),
+            (
+                "local _, B = ... return 'a' .. B .. 'c'",
+                "t:1: attempt to concatenate a table value (local 'B')",
+            ),
+            (
+                "local _, B = ... return 'a' .. 'b' .. B .. 'c'",
+                "t:1: attempt to concatenate a table value (local 'B')",
+            ),
+            ("local _, B = ... return B .. 'c' .. 'd'", "table"),
+            (
+                "local M, B = ... return 'a' .. B .. M .. 'c'",
+                "[T..c]t:1: attempt to concatenate a table value (local 'B')",
+            ),
+            (
+                "local M, B = ... return nil .. B .. M .. 'c'",
+                "[T..c]t:1: attempt to concatenate a nil value",
+            ),
+            (
+                "local M, B = ... local n return n .. B .. M .. 'c'",
+                "[T..c]t:1: attempt to concatenate a nil value (local 'n')",
+            ),
+            (
+                "return 'a' .. 1 .. 2 .. 'b' .. 1.5 .. -0.0 .. 2^63 .. math.mininteger",
+                "a12b1.5-0.09.2233720368548e+18-9223372036854775808",
+            ),
+            (
+                "return x .. 'b' .. 'c'",
+                "t:1: attempt to concatenate a nil value (global 'x')",
+            ),
+            (
+                "local t = {} return 'a' .. t.k .. 'c'",
+                "t:1: attempt to concatenate a nil value (field 'k')",
+            ),
+            (
+                "local t = {} return 'a' .. t[1] .. 'c'",
+                "t:1: attempt to concatenate a nil value (field 'integer index')",
+            ),
+            (
+                "local u return (function() return 'a' .. u .. 'c' end)()",
+                "t:1: attempt to concatenate a nil value (upvalue 'u')",
+            ),
+            // With a hook set; in a coroutine that yields; library functions.
+            (
+                "local M = ... debug.sethook(function() end, '', 1) local r = 'a' .. M .. 'b' .. 'c' debug.sethook() return r",
+                "[T..bc]aTbc",
+            ),
+            (
+                "local M, B = ... debug.sethook(function() end, '', 1) return 'a' .. B .. M .. 'c'",
+                "[T..c]t:1: attempt to concatenate a table value (local 'B')",
+            ),
+            (
+                "local Y = setmetatable({}, {__concat = function() coroutine.yield('y') return 'Y' end}) local co = coroutine.wrap(function() return 'a' .. Y .. 'b' .. 'c' end) local y = co() return y .. co()",
+                "yaY",
+            ),
+            (
+                "local Q = setmetatable({}, {__concat = function(x) return type(x) end}) return 'a' .. 'b' .. Q .. 'c'",
+                "abtable",
+            ),
+            (
+                "local Q = setmetatable({}, {__concat = function(x) return type(x) end}) debug.sethook(function() end, 'crl', 1) local r = 'a' .. 'b' .. Q .. 'c' debug.sethook() return r",
+                "abtable",
+            ),
+            (
+                "local Q = setmetatable({}, {__concat = function(x, y) return select(2, pcall(string.upper, y)) end}) return 'a' .. Q .. 'c' .. 'd'",
+                "aCD",
+            ),
+            (
+                "local T = setmetatable({}, {__concat = type}) return 'a' .. 'b' .. T .. 3 .. 'c'",
+                "abtable",
+            ),
+            (
+                "local R = setmetatable({}, {__concat = rawequal}) return 'a' .. R .. 3",
+                "t:1: attempt to concatenate a boolean value (local 'R')",
+            ),
+            (
+                "local a, b = 'a' return a .. (b and 'x' .. a)",
+                "t:1: attempt to concatenate a nil value",
+            ),
+            (
+                "local a, b = 'a', 'b' return a .. (b and 'x' .. a) .. b",
+                "axab",
+            ),
+            (
+                "local a, b = 'a' return a .. (b or b .. a)",
+                "t:1: attempt to concatenate a nil value (local 'b')",
+            ),
+            (
+                "local a, b, c = 'a', 'b'\nreturn a ..\n b ..\n c",
+                "t:3: attempt to concatenate a nil value (local 'c')",
+            ),
+            (
+                "local a, b, c = nil, 'b', 'c'\nreturn a ..\n b ..\n c",
+                "t:3: attempt to concatenate a nil value (local 'a')",
+            ),
+            (
+                "local a, b, c = 'a', nil, 'c'\nreturn a\n .. b\n .. c",
+                "t:4: attempt to concatenate a nil value (local 'b')",
+            ),
+            (
+                "local a, b, c = 'a', 'b', 'c'\nreturn a\n .. b\n .. c\n .. {}",
+                "t:5: attempt to concatenate a table value",
+            ),
+        ] {
+            cases.push((src.into(), expected.into()));
+        }
+        let differ: Vec<_> = cases
+            .iter()
+            .filter_map(|(src, expected)| {
+                let got: String = run.call(src.as_str()).unwrap();
+                (got != *expected)
+                    .then(|| format!("{src:?}\n  gives {got:?}\n  C Lua {expected:?}"))
+            })
+            .collect();
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
     /// Lines as C Lua gives them: a link of a chain, or an operand, is
     /// loaded at the last token read when it is wanted (as `lua5.4`
     /// reports errors in these).
@@ -1976,6 +2169,210 @@ mod tests {
         ] {
             let f = lua.load(src).into_function().unwrap();
             assert_eq!(driver.call::<String>(f).unwrap(), events, "{src:?}");
+        }
+    }
+
+    const OPERANDS: [&str; 7] = ["nil", "false", "true", "1", "l", "g", "f()"];
+    const BINARY: [&str; 4] = ["and", "or", "==", "<"];
+
+    /// An expression of the matrix: an operand, `not`, or an operator
+    /// (indices in `OPERANDS` and `BINARY`).
+    enum Expr {
+        Operand(usize),
+        Not(Rc<Expr>),
+        Binary(usize, Rc<Expr>, Rc<Expr>),
+    }
+
+    /// A value of the matrix.
+    #[derive(Clone, Copy, PartialEq)]
+    enum V {
+        Nil,
+        Bool(bool),
+        Int(i64),
+    }
+
+    impl V {
+        fn truthy(self) -> bool {
+            !matches!(self, V::Nil | V::Bool(false))
+        }
+
+        fn kind(self) -> &'static str {
+            match self {
+                V::Nil => "nil",
+                V::Bool(_) => "boolean",
+                V::Int(_) => "number",
+            }
+        }
+
+        fn text(self) -> String {
+            match self {
+                V::Nil => "nil".into(),
+                V::Bool(b) => b.to_string(),
+                V::Int(i) => i.to_string(),
+            }
+        }
+    }
+
+    impl Expr {
+        fn source(&self) -> String {
+            match self {
+                Expr::Operand(i) => OPERANDS[*i].into(),
+                Expr::Not(e) => format!("not {}", e.source()),
+                Expr::Binary(op, l, r) => {
+                    format!("({} {} {})", l.source(), BINARY[*op], r.source())
+                }
+            }
+        }
+
+        /// What it gives with `l`, `g` and what `f()` returns: operands
+        /// from left to right (as C Lua), `and` and `or` short, `<` between
+        /// numbers only. `calls` counts the calls of `f`.
+        fn eval(&self, [l, g, fv]: [V; 3], calls: &mut u32) -> Result<V, String> {
+            Ok(match self {
+                Expr::Operand(i) => match OPERANDS[*i] {
+                    "nil" => V::Nil,
+                    "false" => V::Bool(false),
+                    "true" => V::Bool(true),
+                    "1" => V::Int(1),
+                    "l" => l,
+                    "g" => g,
+                    _ => {
+                        *calls += 1;
+                        fv
+                    }
+                },
+                Expr::Not(e) => V::Bool(!e.eval([l, g, fv], calls)?.truthy()),
+                Expr::Binary(op, x, y) => {
+                    let a = x.eval([l, g, fv], calls)?;
+                    match (BINARY[*op], a.truthy()) {
+                        ("and", false) | ("or", true) => a,
+                        ("and" | "or", _) => y.eval([l, g, fv], calls)?,
+                        (op, _) => match (op, a, y.eval([l, g, fv], calls)?) {
+                            ("==", a, b) => V::Bool(a == b),
+                            (_, V::Int(p), V::Int(q)) => V::Bool(p < q),
+                            (_, a, b) if a.kind() == b.kind() => {
+                                return Err(format!("attempt to compare two {} values", a.kind()));
+                            }
+                            (_, a, b) => {
+                                return Err(format!(
+                                    "attempt to compare {} with {}",
+                                    a.kind(),
+                                    b.kind()
+                                ));
+                            }
+                        },
+                    }
+                }
+            })
+        }
+    }
+
+    /// Every expression with `ops` operators.
+    fn expressions(ops: usize) -> Vec<Rc<Expr>> {
+        if ops == 0 {
+            return (0..OPERANDS.len())
+                .map(|i| Rc::new(Expr::Operand(i)))
+                .collect();
+        }
+        let mut out: Vec<_> = expressions(ops - 1)
+            .into_iter()
+            .map(|e| Rc::new(Expr::Not(e)))
+            .collect();
+        for left_ops in 0..ops {
+            let (lefts, rights) = (expressions(left_ops), expressions(ops - 1 - left_ops));
+            for op in 0..BINARY.len() {
+                for l in &lefts {
+                    for r in &rights {
+                        out.push(Rc::new(Expr::Binary(op, l.clone(), r.clone())));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// One expression with `ops` operators, drawn with `seed`.
+    fn drawn(ops: usize, seed: &mut u64) -> Rc<Expr> {
+        let mut next = |n: usize| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            (*seed % n as u64) as usize
+        };
+        if ops == 0 {
+            return Rc::new(Expr::Operand(next(OPERANDS.len())));
+        }
+        if next(5) == 0 {
+            return Rc::new(Expr::Not(drawn(ops - 1, seed)));
+        }
+        let left_ops = next(ops);
+        let op = next(BINARY.len());
+        let left = drawn(left_ops, seed);
+        Rc::new(Expr::Binary(op, left, drawn(ops - 1 - left_ops, seed)))
+    }
+
+    /// Every expression of `OPERANDS` and `BINARY` with up to two
+    /// operators, and 5,000 with three, as a value and as a condition, run
+    /// with seven sets of inputs: each gives what `Expr::eval` does, the
+    /// jump lists' oracle.
+    #[test]
+    fn matrix() {
+        let lua = crate::Lua::new();
+        let run: crate::Function = lua
+            .load(
+                r#"calls = 0
+                function f() calls = calls + 1 return fv end
+                return function(src)
+                  local chunk, out = assert(load(src, "=t")), {}
+                  local function run(l, gv, fv_)
+                    g, fv, calls = gv, fv_, 0
+                    local ok, r = pcall(chunk, l)
+                    out[#out + 1] = tostring(ok) .. " " .. tostring(r) .. " " .. calls .. ";"
+                  end
+                  run(nil, false, 1) run(false, 1, nil) run(1, nil, false) run(1, 1, 1)
+                  run(nil, nil, nil) run(false, false, false) run(2, 1, 2)
+                  return table.concat(out, " ")
+                end"#,
+            )
+            .eval()
+            .unwrap();
+        let (n, f, t) = (V::Nil, V::Bool(false), V::Int(1));
+        let inputs = [
+            [n, f, t],
+            [f, t, n],
+            [t, n, f],
+            [t, t, t],
+            [n, n, n],
+            [f, f, f],
+            [V::Int(2), t, V::Int(2)],
+        ];
+        let mut all: Vec<Rc<Expr>> = (0..=2).flat_map(expressions).collect();
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        all.extend((0..5000).map(|_| drawn(3, &mut seed)));
+        assert_eq!(all.len(), 16_781);
+        for e in &all {
+            let e_src = e.source();
+            for as_value in [true, false] {
+                let src = if as_value {
+                    format!("local l = ... local x = {e_src} return x")
+                } else {
+                    format!("local l = ... if {e_src} then return 'T' end return 'F'")
+                };
+                let expected: Vec<String> = inputs
+                    .iter()
+                    .map(|&inputs| {
+                        let mut calls = 0;
+                        let r = match e.eval(inputs, &mut calls) {
+                            Ok(v) if as_value => format!("true {}", v.text()),
+                            Ok(v) => format!("true {}", if v.truthy() { "T" } else { "F" }),
+                            Err(m) => format!("false t:1: {m}"),
+                        };
+                        format!("{r} {calls};")
+                    })
+                    .collect();
+                let got: String = run.call(src.as_str()).unwrap();
+                assert_eq!(got, expected.join(" "), "{src}");
+            }
         }
     }
 

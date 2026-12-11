@@ -1882,8 +1882,8 @@ impl Compiler<'_> {
     }
 
     /// `left .. right`, `left` in its register (see `put_next`), at `line`,
-    /// the `..`'s. One `Concat` for each `..`, where C Lua gives one for a
-    /// run of them.
+    /// the `..`'s. A run of them is one `Concat`: when `right` is the one
+    /// just made above `left`, it takes `left` in, and keeps its line.
     fn concat_right(&mut self, left: Exp, right: Exp, line: u32) -> R<Exp> {
         let linfo = left.info.clone();
         let base = match left.e {
@@ -1891,16 +1891,36 @@ impl Compiler<'_> {
             _ => self.put_next(left)?,
         };
         let rinfo = right.info.clone();
+        let run = !right.has_jumps() && matches!(right.e, E::Reg(r) if r == base + 1);
         self.put_next(right)?;
-        let saved = std::mem::replace(&mut self.line, line);
-        let pc = self.emit(Op::Concat {
-            a: base,
-            b: base,
-            n: 2,
-        });
-        self.line = saved;
-        self.name(pc, 1, &linfo);
-        self.name(pc, 2, &rinfo);
+        let f = self.f();
+        let pc = f.code.len().saturating_sub(1);
+        match f.code.get_mut(pc) {
+            Some(Op::Concat { a, b, n }) if run && *b == base + 1 => {
+                (*a, *b, *n) = (base, base, *n + 1);
+                // Its operands' names, the last pushed, move up a place.
+                for (_, slot, _) in f
+                    .names
+                    .iter_mut()
+                    .rev()
+                    .take_while(|(p, ..)| *p == pc as u32)
+                {
+                    *slot += 1;
+                }
+                self.name(pc, 1, &linfo);
+            }
+            _ => {
+                let saved = std::mem::replace(&mut self.line, line);
+                let pc = self.emit(Op::Concat {
+                    a: base,
+                    b: base,
+                    n: 2,
+                });
+                self.line = saved;
+                self.name(pc, 1, &linfo);
+                self.name(pc, 2, &rinfo);
+            }
+        }
         self.f().free_reg = u32::from(base) + 1;
         Ok(Exp::new(E::Reg(base)))
     }
