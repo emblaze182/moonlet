@@ -4,6 +4,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Fixed:** an error message named a string constant that decided an `and` or `or` expression: `("x" or 1) >> 1` reported "(constant 'x')", where C Lua names no operand. A constant that passes the expression on, as in `(nil or "x")`, keeps the name of what it passes on, as before.
 - **Changed:** moonlet needs Rust 1.95 or later; it needed 1.85.
 - **Changed:** `#t` on a table with holes answers C Lua's border more often. Its two constant cases, a sequence grown by one and one removal at its end, are answered without a call. Past them it searches over the array part's allocated size, as C Lua searches over its own. On random sequences of changes, a fifth fewer answers differ from C Lua's. Any border is right by the manual. Where the answers still differ, C Lua's depends on how it sized its array part and on the table's earlier reads.
 - **Changed:** compiled code keeps half the memory it did. Each function's vectors are exact, the names of its locals, upvalues and operands are kept once per chunk in one table, and its lines take a byte per instruction, the change from the line before. A 200 KB script's compiled code takes 733 KB where it took 1.4 MB, and compiling it peaks at 1.2 MB where it took 2.2 MB. Compiling runs 4% faster.

@@ -1907,7 +1907,13 @@ impl Compiler<'_> {
             } else {
                 self.patch_list_here(left.t);
             }
-            return Ok(Exp { t: NO_JUMP, ..left });
+            // The constant that decides is the value, but as C Lua gives
+            // it: without its name (`("x" or 1) >> 1` names no operand).
+            return Ok(Exp {
+                t: NO_JUMP,
+                info: None,
+                ..left
+            });
         }
         // A `not` stays one: a condition tests its operand. The value,
         // `left`'s or `right`'s, has no name.
