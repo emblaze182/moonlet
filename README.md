@@ -41,7 +41,7 @@ moonlet is not on crates.io yet. Depend on it through git, at a release tag:
 moonlet = { git = "https://github.com/emblaze182/moonlet", tag = "v0.1.0" }
 ```
 
-It needs Rust 1.85 or later and nothing else: no C compiler, no build script, no dependencies. `cargo doc --open` in a project that uses it shows the API documentation, every public item documented.
+It needs Rust 1.95 or later and nothing else: no C compiler, no build script, no dependencies. `cargo doc --open` in a project that uses it shows the API documentation, every public item documented.
 
 The [manual](crates/moonlet/manual/README.md) shows how to run scripts, give them functions, keep them within limits, pause them and write libraries for them, with examples that run as tests.
 

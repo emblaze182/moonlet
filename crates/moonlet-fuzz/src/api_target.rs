@@ -224,7 +224,7 @@ pub fn run(input: &[u8]) {
                     .into_function()
                     .map(|f| pool.push(Value::Function(f)));
             }
-            17 => lua.set_warnings(b.byte() % 2 == 0),
+            17 => lua.set_warnings(b.byte().is_multiple_of(2)),
             // Later calls must fail cleanly; op 15 brings a fresh state.
             19 => {
                 let _ = lua.close();
@@ -235,7 +235,7 @@ pub fn run(input: &[u8]) {
                     let n = b.byte() as usize % 50;
                     // An error ends the iterator, so `flatten` ends too.
                     for (k, v) in t.pairs::<Value, Value>().take(n).flatten() {
-                        if b.byte() % 4 == 0 {
+                        if b.byte().is_multiple_of(4) {
                             let _ = t.raw_set(k, Value::Nil);
                         }
                         pool.push(v);
@@ -267,10 +267,10 @@ pub fn run(input: &[u8]) {
             }
             // Coroutines driven by the host.
             20 => {
-                if let Value::Function(f) = pick(&mut b, &pool) {
-                    if let Ok(t) = lua.create_thread(f) {
-                        pool.push(Value::Thread(t));
-                    }
+                if let Value::Function(f) = pick(&mut b, &pool)
+                    && let Ok(t) = lua.create_thread(f)
+                {
+                    pool.push(Value::Thread(t));
                 }
             }
             21 => {
@@ -298,7 +298,7 @@ pub fn run(input: &[u8]) {
             26 => {
                 if let Value::Table(t) = pick(&mut b, &pool) {
                     let _ = match pick(&mut b, &pool) {
-                        Value::Table(m) if b.byte() % 4 != 0 => t.set_metatable(Some(m)),
+                        Value::Table(m) if !b.byte().is_multiple_of(4) => t.set_metatable(Some(m)),
                         Value::Nil => t.set_metatable(None),
                         _ => t.metatable().map(|m| pool.extend(m.map(Value::Table))),
                     };

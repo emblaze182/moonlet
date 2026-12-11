@@ -222,10 +222,11 @@ impl<'a> Lexer<'a> {
     fn newline(&mut self) {
         let first = self.src[self.pos];
         self.pos += 1;
-        if let Some(next) = self.peek() {
-            if is_newline(next) && next != first {
-                self.pos += 1;
-            }
+        if let Some(next) = self.peek()
+            && is_newline(next)
+            && next != first
+        {
+            self.pos += 1;
         }
         self.line += 1;
     }
@@ -246,12 +247,12 @@ impl<'a> Lexer<'a> {
                 b' ' | b'\t' | 0x0b | 0x0c => self.pos += 1,
                 b'-' if self.peek_at(1) == Some(b'-') => {
                     self.pos += 2;
-                    if self.peek() == Some(b'[') {
-                        if let Some(level) = self.long_bracket_level() {
-                            let start = self.pos;
-                            self.long_string(level, start, true)?;
-                            continue;
-                        }
+                    if self.peek() == Some(b'[')
+                        && let Some(level) = self.long_bracket_level()
+                    {
+                        let start = self.pos;
+                        self.long_string(level, start, true)?;
+                        continue;
                     }
                     while let Some(c) = self.peek() {
                         if is_newline(c) {

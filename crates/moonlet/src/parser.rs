@@ -940,22 +940,22 @@ impl Parser<'_, '_> {
         let in_tbc = self.c.fr().blocks.iter().any(|b| b.has_tbc);
         if let (1, E::Call(pc), false) = (n, &last.e, in_tbc) {
             let pc = *pc;
-            if let Some(op) = self.c.f().code.get_mut(pc) {
-                if let Op::Call { a, b, .. } = *op {
-                    *op = Op::TailCall { a, b };
-                    // Run only after a library function, which C Lua's tail
-                    // call returns from at once: its line, so a line hook
-                    // sees nothing more.
-                    let line = self.c.fr().lines.get(pc).copied().unwrap_or(self.last_line);
-                    return self.at_line(line, |c| {
-                        c.emit(Op::Return {
-                            a,
-                            b: 0,
-                            close: false,
-                        });
-                        Ok(())
+            if let Some(op) = self.c.f().code.get_mut(pc)
+                && let Op::Call { a, b, .. } = *op
+            {
+                *op = Op::TailCall { a, b };
+                // Run only after a library function, which C Lua's tail
+                // call returns from at once: its line, so a line hook
+                // sees nothing more.
+                let line = self.c.fr().lines.get(pc).copied().unwrap_or(self.last_line);
+                return self.at_line(line, |c| {
+                    c.emit(Op::Return {
+                        a,
+                        b: 0,
+                        close: false,
                     });
-                }
+                    Ok(())
+                });
             }
         }
         let (a, b) = match (n, open) {

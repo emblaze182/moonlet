@@ -162,10 +162,10 @@ pub(crate) fn plain_tostring(vm: &Vm, v: Value) -> Option<Vec<u8>> {
 
 fn tostring(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let v = vm.check_any(&a, 0)?;
-    if let Value::Str(_) = v {
-        if vm.metamethod(v, vm.event(Event::Tostring)).is_nil() {
-            return Ok(Flow::Return(1));
-        }
+    if let Value::Str(_) = v
+        && vm.metamethod(v, vm.event(Event::Tostring)).is_nil()
+    {
+        return Ok(Flow::Return(1));
     }
     match plain_tostring(vm, v) {
         Some(text) => {
@@ -398,10 +398,10 @@ fn next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 fn select(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let n = a.n as i64;
-    if let Value::Str(s) = vm.arg(&a, 0) {
-        if vm.heap.bytes(s) == b"#" {
-            return vm.ret(&a, &[Value::Int(n - 1)]);
-        }
+    if let Value::Str(s) = vm.arg(&a, 0)
+        && vm.heap.bytes(s) == b"#"
+    {
+        return vm.ret(&a, &[Value::Int(n - 1)]);
     }
     let mut i = vm.check_int(&a, 0)?;
     if i < 0 {

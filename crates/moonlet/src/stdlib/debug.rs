@@ -101,10 +101,10 @@ fn getregistry(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let Some(registry) = vm.registry_table else {
         return vm.ret(&a, &[Value::Nil]);
     };
-    if vm.raw_get(registry, Value::Int(1)).is_nil() {
-        if let Some(main) = vm.info.first().and_then(|i| i.object) {
-            vm.raw_set(registry, Value::Int(1), Value::Thread(main))?;
-        }
+    if vm.raw_get(registry, Value::Int(1)).is_nil()
+        && let Some(main) = vm.info.first().and_then(|i| i.object)
+    {
+        vm.raw_set(registry, Value::Int(1), Value::Thread(main))?;
     }
     vm.ret(&a, &[Value::Table(registry)])
 }
@@ -650,17 +650,18 @@ mod inspect {
         if what.contains(&b't') {
             set_field(vm, t, "istailcall", Value::Bool(info.tail))?;
         }
-        if what.contains(&b'L') && !c_like {
-            if let Some(p) = &info.proto {
-                let lines = vm.heap.new_table(0, p.code.len())?;
-                // Not a vararg function's `VarargPrep`, as C Lua's
-                // `collectvalidlines` leaves out its VARARGPREP.
-                let skip = usize::from(matches!(p.code.first(), Some(Op::VarargPrep { .. })));
-                for line in p.all_lines().skip(skip) {
-                    vm.raw_set(lines, Value::Int(i64::from(line)), Value::Bool(true))?;
-                }
-                set_field(vm, t, "activelines", Value::Table(lines))?;
+        if what.contains(&b'L')
+            && !c_like
+            && let Some(p) = &info.proto
+        {
+            let lines = vm.heap.new_table(0, p.code.len())?;
+            // Not a vararg function's `VarargPrep`, as C Lua's
+            // `collectvalidlines` leaves out its VARARGPREP.
+            let skip = usize::from(matches!(p.code.first(), Some(Op::VarargPrep { .. })));
+            for line in p.all_lines().skip(skip) {
+                vm.raw_set(lines, Value::Int(i64::from(line)), Value::Bool(true))?;
             }
+            set_field(vm, t, "activelines", Value::Table(lines))?;
         }
         if what.contains(&b'f') {
             set_field(vm, t, "func", info.func)?;
@@ -763,10 +764,9 @@ mod inspect {
                 },
             ..
         }) = frames.get(index + 1)
+            && *ntransfer != 0
         {
-            if *ntransfer != 0 {
-                info.transfer = (*ftransfer, *ntransfer);
-            }
+            info.transfer = (*ftransfer, *ntransfer);
         }
         if let Ret::Hook { .. } = frame.ret {
             info.name = Some((b"?".to_vec(), "hook"));

@@ -55,10 +55,10 @@ const _: () = assert!(size_of::<Table>() <= 72);
 /// A key as tables store it: floats with an integer value become integers.
 #[inline]
 fn normalize(key: Value) -> Value {
-    if let Value::Float(f) = key {
-        if let Some(i) = float_to_int(f) {
-            return Value::Int(i);
-        }
+    if let Value::Float(f) = key
+        && let Some(i) = float_to_int(f)
+    {
+        return Value::Int(i);
     }
     key
 }
@@ -405,10 +405,11 @@ impl Table {
                 return self.append(val, strings, seed, mem);
             }
         }
-        if let Value::Str(s) = key {
-            if !s.is_long() && self.set_short(s, val, seed) {
-                return Ok(());
-            }
+        if let Value::Str(s) = key
+            && !s.is_long()
+            && self.set_short(s, val, seed)
+        {
+            return Ok(());
         }
         if let Some(slot) = self.find(key, strings, seed) {
             self.nodes[slot].val = val;
@@ -547,20 +548,20 @@ impl Table {
             }
         }
         for node in &self.nodes {
-            if !node.key.is_nil() && !node.val.is_nil() {
-                if let Value::Int(k) = node.key {
-                    if k >= 1 {
-                        count_int(k, &mut nums);
-                        total_int += 1;
-                    }
-                }
-            }
-        }
-        if let Value::Int(k) = extra {
-            if k >= 1 {
+            if !node.key.is_nil()
+                && !node.val.is_nil()
+                && let Value::Int(k) = node.key
+                && k >= 1
+            {
                 count_int(k, &mut nums);
                 total_int += 1;
             }
+        }
+        if let Value::Int(k) = extra
+            && k >= 1
+        {
+            count_int(k, &mut nums);
+            total_int += 1;
         }
         // The best array size.
         let mut accumulated = 0;
@@ -770,10 +771,10 @@ impl Table {
         max: usize,
         out: &mut Vec<Value>,
     ) -> Option<usize> {
-        if from == 0 {
-            if let Some(m) = self.meta {
-                out.push(Value::Table(m));
-            }
+        if from == 0
+            && let Some(m) = self.meta
+        {
+            out.push(Value::Table(m));
         }
         let total = self.arr.len() + self.nodes.len();
         let end = from.saturating_add(max).min(total);

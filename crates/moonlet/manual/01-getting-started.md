@@ -9,7 +9,7 @@ moonlet is not on crates.io yet. Depend on it through git, at a release tag:
 moonlet = { git = "https://github.com/emblaze182/moonlet", tag = "v0.1.0" }
 ```
 
-It needs Rust 1.85 or later. It has no dependencies of its own, no build script and no C code.
+It needs Rust 1.95 or later. It has no dependencies of its own, no build script and no C code.
 
 ## A first program
 

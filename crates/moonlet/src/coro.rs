@@ -557,10 +557,10 @@ impl Vm {
             return None;
         }
         // Out of memory stays that, for the host to tell.
-        if let (Value::Str(a), Value::Str(b)) = (value, self.memory_value()) {
-            if a == b {
-                return Some(RtError::memory());
-            }
+        if let (Value::Str(a), Value::Str(b)) = (value, self.memory_value())
+            && a == b
+        {
+            return Some(RtError::memory());
         }
         Some(match value {
             Value::Str(s) => {

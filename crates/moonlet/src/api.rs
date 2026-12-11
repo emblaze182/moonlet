@@ -374,10 +374,10 @@ fn same_object(a: &Rc<Root>, b: &Rc<Root>) -> bool {
 impl Drop for Root {
     fn drop(&mut self) {
         // Never borrows the state, so it is safe at any time.
-        if let Some(released) = self.released.upgrade() {
-            if let Ok(mut list) = released.try_borrow_mut() {
-                list.push(self.slot);
-            }
+        if let Some(released) = self.released.upgrade()
+            && let Ok(mut list) = released.try_borrow_mut()
+        {
+            list.push(self.slot);
         }
     }
 }

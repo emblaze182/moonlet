@@ -196,14 +196,14 @@ fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         m.reset();
         let r = m.do_match(s1, 0);
         vm.set_step_budget(m.budget);
-        if let Some(e) = r.map_err(|err| pattern_error(vm, err))? {
-            if e as i64 != last {
-                let upvals = &mut vm.heap.native_mut(a.func).upvals;
-                upvals[2] = Value::Int(e as i64);
-                upvals[3] = Value::Int(e as i64);
-                let n = put_captures(vm, &m, s1, e, a.base, true)?;
-                return Ok(Flow::Return(n));
-            }
+        if let Some(e) = r.map_err(|err| pattern_error(vm, err))?
+            && e as i64 != last
+        {
+            let upvals = &mut vm.heap.native_mut(a.func).upvals;
+            upvals[2] = Value::Int(e as i64);
+            upvals[3] = Value::Int(e as i64);
+            let n = put_captures(vm, &m, s1, e, a.base, true)?;
+            return Ok(Flow::Return(n));
         }
         s1 += 1;
     }
@@ -432,11 +432,11 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
 
 fn finish(vm: &mut Vm, base: usize, st: &mut Gsub) -> Result<Flow, RtError> {
     // Nothing changed: the subject itself, as C Lua returns it.
-    if !st.changed {
-        if let Value::Str(_) = vm.stack[base] {
-            vm.stack[base + 1] = Value::Int(st.n);
-            return Ok(Flow::Return(2));
-        }
+    if !st.changed
+        && let Value::Str(_) = vm.stack[base]
+    {
+        vm.stack[base + 1] = Value::Int(st.n);
+        return Ok(Flow::Return(2));
     }
     let rest = st.src[st.pos.min(st.src.len())..].to_vec();
     st.out.extend_from_slice(&rest);

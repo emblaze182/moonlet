@@ -508,14 +508,14 @@ impl Compiler<'_> {
         while list != NO_JUMP {
             let next = self.next_jump(list);
             let mut aim = target;
-            if let Some(op) = self.control(list) {
-                if let Op::TestSet { b, k, .. } = *op {
-                    aim = with_value;
-                    *op = match reg {
-                        Some(a) if a != b => Op::TestSet { a, b, k },
-                        _ => Op::Test { a: b, k },
-                    };
-                }
+            if let Some(op) = self.control(list)
+                && let Op::TestSet { b, k, .. } = *op
+            {
+                aim = with_value;
+                *op = match reg {
+                    Some(a) if a != b => Op::TestSet { a, b, k },
+                    _ => Op::Test { a: b, k },
+                };
             }
             self.patch(list as usize, aim);
             list = next;
@@ -961,14 +961,15 @@ impl Compiler<'_> {
     /// `LoadNil`, merged with a `LoadNil` just before it when they touch.
     fn load_nil(&mut self, from: u8, n: u32) {
         let pc = self.pc();
-        if pc > 0 && self.fr().last_target != pc {
-            if let Some(Op::LoadNil { a, n: m }) = self.f().code.last_mut() {
-                let (start, end) = (u32::from(*a), u32::from(*a) + u32::from(*m));
-                if start <= u32::from(from) && u32::from(from) <= end + 1 {
-                    let new_end = end.max(u32::from(from) + n - 1);
-                    *m = (new_end - start) as u8;
-                    return;
-                }
+        if pc > 0
+            && self.fr().last_target != pc
+            && let Some(Op::LoadNil { a, n: m }) = self.f().code.last_mut()
+        {
+            let (start, end) = (u32::from(*a), u32::from(*a) + u32::from(*m));
+            if start <= u32::from(from) && u32::from(from) <= end + 1 {
+                let new_end = end.max(u32::from(from) + n - 1);
+                *m = (new_end - start) as u8;
+                return;
             }
         }
         self.emit(Op::LoadNil {
@@ -1223,10 +1224,10 @@ impl Compiler<'_> {
     fn check_conflict(&mut self, lhs: &mut [Exp], local: u8) -> R<()> {
         let mut conflict = false;
         for e in lhs.iter() {
-            if let E::Index { t, key } = e.e {
-                if t == local || key == u16::from(local) {
-                    conflict = true;
-                }
+            if let E::Index { t, key } = e.e
+                && (t == local || key == u16::from(local))
+            {
+                conflict = true;
             }
         }
         if conflict {
@@ -1261,20 +1262,20 @@ impl Compiler<'_> {
         let copy = self.reserve(1)?;
         self.emit(Op::GetUpval { a: copy, up });
         for e in lhs.iter_mut() {
-            if let E::IndexUp { up: u, k } = e.e {
-                if u == up {
-                    let key = if (k as usize) < MAX_RK_CONST {
-                        RK_CONST + k
-                    } else {
-                        let r = self.reserve(1)?;
-                        self.emit(Op::LoadK {
-                            a: r,
-                            k: u32::from(k),
-                        });
-                        u16::from(r)
-                    };
-                    e.e = E::Index { t: copy, key };
-                }
+            if let E::IndexUp { up: u, k } = e.e
+                && u == up
+            {
+                let key = if (k as usize) < MAX_RK_CONST {
+                    RK_CONST + k
+                } else {
+                    let r = self.reserve(1)?;
+                    self.emit(Op::LoadK {
+                        a: r,
+                        k: u32::from(k),
+                    });
+                    u16::from(r)
+                };
+                e.e = E::Index { t: copy, key };
             }
         }
         Ok(())
@@ -1289,10 +1290,10 @@ impl Compiler<'_> {
                 // A value just made in a temporary is made in the local
                 // instead, as C Lua does (no `Move`); jumps that carry a
                 // value put theirs there too.
-                if let E::Reg(t) = value.e {
-                    if self.retarget_last(t, r) {
-                        value.e = E::Reg(r);
-                    }
+                if let E::Reg(t) = value.e
+                    && self.retarget_last(t, r)
+                {
+                    value.e = E::Reg(r);
                 }
                 self.put_in(value, r)?;
             }
@@ -1657,20 +1658,20 @@ impl Compiler<'_> {
         let (linfo, rinfo) = (left.info.clone(), right.info.clone());
         // An integer added or taken away goes in the instruction, as C Lua's
         // ADDI.
-        if let (E::Int(i), ArithOp::Add | ArithOp::Sub) = (&right.e, aop) {
-            if let Ok(i) = i32::try_from(*i) {
-                let b = self.put_any(left)?;
-                self.free_exp(&E::Reg(b));
-                let a = self.reserve(1)?;
-                let op = if aop == ArithOp::Add {
-                    Op::AddI { a, b, i }
-                } else {
-                    Op::SubI { a, b, i }
-                };
-                let pc = self.emit(op);
-                self.name(pc, 1, &linfo);
-                return Ok(Exp::new(E::Reg(a)));
-            }
+        if let (E::Int(i), ArithOp::Add | ArithOp::Sub) = (&right.e, aop)
+            && let Ok(i) = i32::try_from(*i)
+        {
+            let b = self.put_any(left)?;
+            self.free_exp(&E::Reg(b));
+            let a = self.reserve(1)?;
+            let op = if aop == ArithOp::Add {
+                Op::AddI { a, b, i }
+            } else {
+                Op::SubI { a, b, i }
+            };
+            let pc = self.emit(op);
+            self.name(pc, 1, &linfo);
+            return Ok(Exp::new(E::Reg(a)));
         }
         // A number on the right is a constant operand.
         let key = match &right.e {
@@ -1723,31 +1724,31 @@ impl Compiler<'_> {
     fn compare_right(&mut self, left: Exp, op: BinOp, right: Exp) -> R<Cmp> {
         // A small integer on the left: the comparison turns around (`2 < x`
         // is `x > 2`), unless the right is a constant too.
-        if let E::Int(i) = left.e {
-            if let Ok(i) = i32::try_from(i) {
-                if !matches!(right.e, E::Int(_) | E::Float(_) | E::Str(_)) {
-                    let r = self.put_any(right)?;
-                    self.free_exp(&E::Reg(r));
-                    let op = match op {
-                        BinOp::Lt => BinOp::Gt,
-                        BinOp::Le => BinOp::Ge,
-                        BinOp::Gt => BinOp::Lt,
-                        BinOp::Ge => BinOp::Le,
-                        other => other,
-                    };
-                    return Ok(Cmp::Imm(r, i, op));
-                }
-                let l = self.put_rk(left)?;
-                let r = self.put_rk(right)?;
-                return Ok(Cmp::rk(l, r, op));
+        if let E::Int(i) = left.e
+            && let Ok(i) = i32::try_from(i)
+        {
+            if !matches!(right.e, E::Int(_) | E::Float(_) | E::Str(_)) {
+                let r = self.put_any(right)?;
+                self.free_exp(&E::Reg(r));
+                let op = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    other => other,
+                };
+                return Ok(Cmp::Imm(r, i, op));
             }
+            let l = self.put_rk(left)?;
+            let r = self.put_rk(right)?;
+            return Ok(Cmp::rk(l, r, op));
         }
         let l = self.put_rk(left)?;
-        if let (true, E::Int(i)) = (l < RK_CONST, &right.e) {
-            if let Ok(i) = i32::try_from(*i) {
-                self.free_rk(l);
-                return Ok(Cmp::Imm(l as u8, i, op));
-            }
+        if let (true, E::Int(i)) = (l < RK_CONST, &right.e)
+            && let Ok(i) = i32::try_from(*i)
+        {
+            self.free_rk(l);
+            return Ok(Cmp::Imm(l as u8, i, op));
         }
         let r = self.put_rk(right)?;
         self.free_rks(l, r);
@@ -1798,10 +1799,10 @@ impl Compiler<'_> {
     /// Makes the jumps of `list` carry no value: each `TestSet` a `Test`.
     fn remove_values(&mut self, mut list: u32) {
         while list != NO_JUMP {
-            if let Some(op) = self.control(list) {
-                if let Op::TestSet { b, k, .. } = *op {
-                    *op = Op::Test { a: b, k };
-                }
+            if let Some(op) = self.control(list)
+                && let Op::TestSet { b, k, .. } = *op
+            {
+                *op = Op::Test { a: b, k };
             }
             list = self.next_jump(list);
         }

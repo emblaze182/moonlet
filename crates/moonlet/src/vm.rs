@@ -1065,13 +1065,12 @@ impl Vm {
 
     /// The name the source gives operand `slot` of the running instruction.
     fn varinfo(&self, slot: u8) -> String {
-        if let Some(frame) = self.frames.last() {
-            if let Some((kind, name)) = self
+        if let Some(frame) = self.frames.last()
+            && let Some((kind, name)) = self
                 .proto_of(frame)
                 .and_then(|p| p.name_of(frame.pc.saturating_sub(1), slot))
-            {
-                return format!(" ({} '{}')", kind.text(), crate::text::name(name));
-            }
+        {
+            return format!(" ({} '{}')", kind.text(), crate::text::name(name));
         }
         String::new()
     }
@@ -1113,10 +1112,10 @@ impl Vm {
                     // manual, 2.5.3); it is looked up again when the object
                     // is collected. Once the state is closed, no more (as C
                     // Lua while it closes).
-                    if let Some(key) = self.heap.gc_key.filter(|_| !self.closed) {
-                        if !self.raw_get(m, Value::Str(key)).is_nil() {
-                            self.heap.register_finalizer(t);
-                        }
+                    if let Some(key) = self.heap.gc_key.filter(|_| !self.closed)
+                        && !self.raw_get(m, Value::Str(key)).is_nil()
+                    {
+                        self.heap.register_finalizer(t);
                     }
                 }
                 return;
@@ -1501,10 +1500,10 @@ impl Vm {
                 break;
             }
             for idx in reached {
-                if let Some(id) = self.heap.thread_id_at(idx) {
-                    if id != self.current {
-                        self.thread_values(id, &mut values, &mut upvals);
-                    }
+                if let Some(id) = self.heap.thread_id_at(idx)
+                    && id != self.current
+                {
+                    self.thread_values(id, &mut values, &mut upvals);
                 }
             }
             // An open upvalue keeps its thread's stack alive.
@@ -1565,10 +1564,10 @@ impl Vm {
                             self.call_builtin(f, n, func, nargs, nres, ret, false)
                         }
                         NativeKind::Host(_) => {
-                            if self.hook.mask & crate::hook::MASK_CALL != 0 {
-                                if let Some(c) = self.hook_native_call(func, nargs, nres, ret)? {
-                                    return Ok(c);
-                                }
+                            if self.hook.mask & crate::hook::MASK_CALL != 0
+                                && let Some(c) = self.hook_native_call(func, nargs, nres, ret)?
+                            {
+                                return Ok(c);
                             }
                             self.pending = Some(Pending {
                                 func,
@@ -1684,10 +1683,10 @@ impl Vm {
         ret: Ret,
         direct: bool,
     ) -> Result<Called, RtError> {
-        if self.hook.mask & crate::hook::MASK_CALL != 0 {
-            if let Some(c) = self.hook_native_call(func, nargs, nres, ret)? {
-                return Ok(c);
-            }
+        if self.hook.mask & crate::hook::MASK_CALL != 0
+            && let Some(c) = self.hook_native_call(func, nargs, nres, ret)?
+        {
+            return Ok(c);
         }
         self.call_builtin_now(f, native, func, nargs, nres, ret, direct)
     }
@@ -1857,12 +1856,12 @@ impl Vm {
     /// out of line.
     #[inline(always)]
     pub(crate) fn finish_call(&mut self, func: usize, src: usize, n: usize, nres: i32, ret: Ret) {
-        if let (Ret::Values, 1, 1) = (ret, n, nres) {
-            if let (Some(&v), true) = (self.stack.get(src), func < self.stack.len()) {
-                self.stack[func] = v;
-                self.top = func + 1;
-                return;
-            }
+        if let (Ret::Values, 1, 1) = (ret, n, nres)
+            && let (Some(&v), true) = (self.stack.get(src), func < self.stack.len())
+        {
+            self.stack[func] = v;
+            self.top = func + 1;
+            return;
         }
         self.finish_call_rest(func, src, n, nres, ret);
     }
@@ -1911,10 +1910,10 @@ impl Vm {
             }
             Ret::Cond { k } => {
                 let truth = n > 0 && self.stack[src].truthy();
-                if truth != k {
-                    if let Some(f) = self.frames.last_mut() {
-                        f.pc += 1;
-                    }
+                if truth != k
+                    && let Some(f) = self.frames.last_mut()
+                {
+                    f.pc += 1;
                 }
             }
             Ret::Discard => {}
@@ -2587,10 +2586,10 @@ impl Vm {
 
     /// Sends a warning to the host, if warnings are on.
     pub(crate) fn warning(&mut self, msg: &[u8]) {
-        if self.warn_on {
-            if let Some(f) = self.warn_fn.clone() {
-                f(&String::from_utf8_lossy(msg));
-            }
+        if self.warn_on
+            && let Some(f) = self.warn_fn.clone()
+        {
+            f(&String::from_utf8_lossy(msg));
         }
     }
 
@@ -5302,8 +5301,8 @@ impl Vm {
 
     /// The `k` of the comparison instruction now running.
     fn pending_k(&self) -> bool {
-        if let Some(frame) = self.frames.last() {
-            if let Some(
+        if let Some(frame) = self.frames.last()
+            && let Some(
                 Op::Eq { k, .. }
                 | Op::Lt { k, .. }
                 | Op::Le { k, .. }
@@ -5315,9 +5314,8 @@ impl Vm {
             ) = self
                 .proto_of(frame)
                 .and_then(|p| p.code.get(frame.pc.saturating_sub(1)))
-            {
-                return *k;
-            }
+        {
+            return *k;
         }
         true
     }
@@ -5410,12 +5408,11 @@ impl Vm {
             kind: Kind::Boundary,
             ..
         }) = self.frames.last()
+            && let Some(frame) = self.frames.pop()
         {
-            if let Some(frame) = self.frames.pop() {
-                // Nothing above the call's place is in use any more; the
-                // collector must not keep what is left there alive.
-                self.top = frame.base;
-            }
+            // Nothing above the call's place is in use any more; the
+            // collector must not keep what is left there alive.
+            self.top = frame.base;
         }
         if self.frames.is_empty() {
             self.top = 0;

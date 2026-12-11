@@ -61,10 +61,10 @@ fn to_num(vm: &Vm, v: Value) -> Option<Value> {
 
 fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, RtError> {
     let (x, y) = (vm.arg(&a, 0), vm.arg(&a, 1));
-    if let (Some(p), Some(q)) = (to_num(vm, x), to_num(vm, y)) {
-        if let Some(v) = vm.arith_value_from(op, p, q, false)? {
-            return vm.ret(&a, &[v]);
-        }
+    if let (Some(p), Some(q)) = (to_num(vm, x), to_num(vm, y))
+        && let Some(v) = vm.arith_value_from(op, p, q, false)?
+    {
+        return vm.ret(&a, &[v]);
     }
     // The other operand may have the metamethod.
     let event = vm.new_string(op.event().as_bytes())?;

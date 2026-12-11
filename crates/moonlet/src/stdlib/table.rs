@@ -603,10 +603,12 @@ fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let comp = vm.arg(&a, 1);
     // As C Lua: the order function is checked only for two or more items
     // (the Lua version checks it after taking the length).
-    if let Some(t) = plain(vm, vm.arg(&a, 0)) {
-        if vm.raw_len(t) > 1 && !comp.is_nil() && !comp.is_function() {
-            return Err(vm.type_error(&a, 1, "function"));
-        }
+    if let Some(t) = plain(vm, vm.arg(&a, 0))
+        && vm.raw_len(t) > 1
+        && !comp.is_nil()
+        && !comp.is_function()
+    {
+        return Err(vm.type_error(&a, 1, "function"));
     }
     // Plain numbers or plain strings, no comparison function: sort here.
     if let (Some(t), true) = (plain(vm, vm.arg(&a, 0)), comp.is_nil()) {

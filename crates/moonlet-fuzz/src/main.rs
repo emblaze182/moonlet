@@ -486,11 +486,11 @@ fn load_seeds(dirs: &[PathBuf], target: Target) -> Vec<Vec<u8>> {
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
-            if p.extension().is_some_and(|e| e == "lua") {
-                if let Ok(mut bytes) = std::fs::read(&p) {
-                    bytes.truncate(MAX_INPUT);
-                    seeds.push(bytes);
-                }
+            if p.extension().is_some_and(|e| e == "lua")
+                && let Ok(mut bytes) = std::fs::read(&p)
+            {
+                bytes.truncate(MAX_INPUT);
+                seeds.push(bytes);
             }
         }
     }
