@@ -51,6 +51,8 @@ pub(crate) enum LibCont {
     Format(Box<string::FormatState>),
     /// `gsub` waiting for its replacement function or `__index`.
     Gsub(Box<strfind::Gsub>),
+    /// `math.max` or `math.min` waiting for an `__lt`.
+    Best(math::Best),
 }
 
 impl LibCont {
@@ -90,6 +92,7 @@ pub(crate) fn resume(
         LibCont::Gsub(state) => strfind::gsub_resume(vm, base, at, n, state),
         LibCont::Format(state) => string::format_resume(vm, at, n, *state),
         LibCont::Load(state) => base::load_resume(vm, base, at, n, state),
+        LibCont::Best(best) => math::best_resume(vm, base, at, n, best),
         LibCont::Pass => {
             vm.ensure_stack(base + n + 1)?;
             vm.stack.copy_within(at..at + n, base);

@@ -5320,7 +5320,8 @@ impl Vm {
         true
     }
 
-    /// `x < y` (or `<=`) beyond two numbers of one kind.
+    /// `x < y` (or `<=`) beyond two numbers of one kind, its metamethod
+    /// called for the comparison instruction running.
     fn less(
         &mut self,
         x: Value,
@@ -5328,6 +5329,28 @@ impl Vm {
         le: bool,
         k: bool,
     ) -> Result<Result<bool, Called>, RtError> {
+        match self.lt_or_handler(x, y, le, true)? {
+            Ok(r) => Ok(Ok(r)),
+            Err(h) => Ok(Err(self.call_meta(
+                if le { "le" } else { "lt" },
+                h,
+                &[x, y],
+                Ret::Cond { k },
+            )?)),
+        }
+    }
+
+    /// `x < y` (or `<=`) beyond two numbers of one kind: the answer, or
+    /// the metamethod to call with `x` and `y` for it. An error names the
+    /// line running when `in_lua`; from a library function it names none,
+    /// as C Lua's, raised in C.
+    pub(crate) fn lt_or_handler(
+        &mut self,
+        x: Value,
+        y: Value,
+        le: bool,
+        in_lua: bool,
+    ) -> Result<Result<bool, Value>, RtError> {
         let r = match (x, y) {
             (Value::Int(p), Value::Float(q)) => Some(if le {
                 le_int_float(p, q)
@@ -5356,18 +5379,18 @@ impl Vm {
         }
         if h.is_nil() {
             let (tx, ty) = (self.type_name_of(x), self.type_name_of(y));
-            return Err(if tx == ty {
-                self.rt_msg(format!("attempt to compare two {tx} values"))
+            let msg = if tx == ty {
+                format!("attempt to compare two {tx} values")
             } else {
-                self.rt_msg(format!("attempt to compare {tx} with {ty}"))
+                format!("attempt to compare {tx} with {ty}")
+            };
+            return Err(if in_lua {
+                self.rt_msg(msg)
+            } else {
+                RtError::msg(msg)
             });
         }
-        Ok(Err(self.call_meta(
-            if le { "le" } else { "lt" },
-            h,
-            &[x, y],
-            Ret::Cond { k },
-        )?))
+        Ok(Err(h))
     }
 
     // ---- host entry ----

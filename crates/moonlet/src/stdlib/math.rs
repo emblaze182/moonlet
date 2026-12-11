@@ -2,39 +2,13 @@
 //! Lua (xoshiro256**), seeded the same way, so seeded scripts draw the same
 //! numbers.
 
-use super::{LibCont, LoadError, new_lib, set_field};
-use crate::heap::{Native, NativeKind};
+use super::{LibCont, new_lib, set_field};
 use crate::number::float_to_int;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Cont, Flow, Request, RtError, Vm};
-use std::borrow::Cow;
-
-/// `min` and `max` for anything but numbers: C Lua compares the arguments
-/// with `<` itself, so strings compare, metamethods run, and the errors
-/// are those of `<`.
-const IN_LUA: &str = r##"
-local select = select
-local function min(...)
-  local m = ...
-  for i = 2, select("#", ...) do
-    local v = (select(i, ...))
-    if v < m then m = v end
-  end
-  return m
-end
-local function max(...)
-  local m = ...
-  for i = 2, select("#", ...) do
-    local v = (select(i, ...))
-    if m < v then m = v end
-  end
-  return m
-end
-return min, max
-"##;
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
-    let funcs: [(&'static str, Builtin); 24] = [
+    let funcs: [(&'static str, Builtin); 23] = [
         ("random", random),
         ("randomseed", randomseed),
         ("abs", abs),
@@ -58,26 +32,8 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
         ("ult", ult),
         ("deg", deg),
         ("rad", rad),
-        ("abs", abs),
     ];
     let lib = new_lib(vm, "math", &funcs)?;
-    let chunk = super::load_chunk(vm, IN_LUA.as_bytes(), "=[C]", None).map_err(|e| match e {
-        LoadError::Syntax(m, _) => RtError::msg(m),
-        LoadError::Memory => RtError::memory(),
-    })?;
-    let slow = vm.run_now(chunk, &[])?;
-    for (i, (name, f)) in [("min", min as Builtin), ("max", max)]
-        .into_iter()
-        .enumerate()
-    {
-        let n = vm.heap.new_native(Native {
-            kind: NativeKind::Builtin(f),
-            upvals: Box::new([slow.get(i).copied().unwrap_or(Value::Nil)]),
-            shown: 0,
-            name: Cow::Owned(format!("math.{name}")),
-        })?;
-        set_field(vm, lib, name, Value::Native(n))?;
-    }
     set_field(vm, lib, "pi", Value::Float(std::f64::consts::PI))?;
     set_field(vm, lib, "huge", Value::Float(f64::INFINITY))?;
     set_field(vm, lib, "maxinteger", Value::Int(i64::MAX))?;
@@ -256,60 +212,115 @@ fn modf(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     vm.ret(&a, &[rounded(int), Value::Float(frac)])
 }
 
-fn compare_lt(x: Value, y: Value) -> bool {
+/// `x < y` for two numbers; `None` for any other pair.
+fn num_lt(x: Value, y: Value) -> Option<bool> {
     use crate::number::*;
     match (x, y) {
-        (Value::Int(p), Value::Int(q)) => p < q,
-        (Value::Float(p), Value::Float(q)) => p < q,
-        (Value::Int(p), Value::Float(q)) => lt_int_float(p, q),
-        (Value::Float(p), Value::Int(q)) => lt_float_int(p, q),
-        _ => false,
+        (Value::Int(p), Value::Int(q)) => Some(p < q),
+        (Value::Float(p), Value::Float(q)) => Some(p < q),
+        (Value::Int(p), Value::Float(q)) => Some(lt_int_float(p, q)),
+        (Value::Float(p), Value::Int(q)) => Some(lt_float_int(p, q)),
+        _ => None,
     }
 }
 
 fn max(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    best_of(vm, a, compare_lt)
+    best_of(vm, a, true)
 }
 
 fn min(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    best_of(vm, a, |best, v| compare_lt(v, best))
+    best_of(vm, a, false)
 }
 
-/// The argument `better` prefers, when all are numbers; otherwise the Lua
-/// version (in the function's upvalue) decides.
-fn best_of(vm: &mut Vm, a: Args, better: fn(Value, Value) -> bool) -> Result<Flow, RtError> {
+/// How far `math.max` (`min`) is: argument `next` is compared with the
+/// best so far, of `n` (indices from the first argument).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Best {
+    next: u32,
+    best: u32,
+    n: u32,
+    max: bool,
+}
+
+/// The argument `<` chooses, as C Lua's: the first, until `best < v`
+/// (`v < best` for `min`) says another. Two numbers compare here; any
+/// other pair as `<` does, through an `__lt`.
+fn best_of(vm: &mut Vm, a: Args, max: bool) -> Result<Flow, RtError> {
     if a.n == 0 {
         return Err(vm.arg_error(&a, 0, "value expected"));
     }
-    let args = &vm.stack[a.base..a.base + a.n];
-    if !args
-        .iter()
-        .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
-    {
-        let slow = vm
-            .heap
-            .native(a.func)
-            .upvals
-            .first()
-            .copied()
-            .unwrap_or(Value::Nil);
-        let at = a.base + a.n;
-        vm.ensure_stack(at + a.n + 2)?;
-        vm.stack[at] = slow;
-        vm.stack.copy_within(a.base..a.base + a.n, at + 1);
-        return Ok(vm.ask(Request::Call {
-            at,
-            nargs: a.n,
-            then: Cont::Lib(Box::new(LibCont::Truncate(1))),
-        }));
+    let b = Best {
+        next: 1,
+        best: 0,
+        n: a.n as u32,
+        max,
+    };
+    best_from(vm, a.base, b)
+}
+
+/// Goes on once an `__lt` has answered, at `at` (`n` results).
+pub(crate) fn best_resume(
+    vm: &mut Vm,
+    base: usize,
+    at: usize,
+    n: usize,
+    mut b: Best,
+) -> Result<Flow, RtError> {
+    if n > 0 && vm.stack[at].truthy() {
+        b.best = b.next;
     }
-    let mut best = args[0];
-    for &v in &args[1..] {
-        if better(best, v) {
-            best = v;
+    b.next += 1;
+    best_from(vm, base, b)
+}
+
+/// Compares from argument `next` on: numbers in a run here, any other
+/// pair through `lt_or_handler`, asking for its `__lt` when it has one.
+fn best_from(vm: &mut Vm, base: usize, b: Best) -> Result<Flow, RtError> {
+    let (n, max) = (b.n as usize, b.max);
+    let (mut next, mut best) = (b.next as usize, b.best as usize);
+    loop {
+        let args = &vm.stack[base..base + n];
+        let mut m = args[best];
+        let mut pair = None;
+        while let Some(&v) = args.get(next) {
+            let (x, y) = if max { (m, v) } else { (v, m) };
+            match num_lt(x, y) {
+                Some(true) => (best, m) = (next, v),
+                Some(false) => {}
+                None => {
+                    pair = Some((x, y));
+                    break;
+                }
+            }
+            next += 1;
         }
+        let Some((x, y)) = pair else {
+            vm.stack[base] = m;
+            return Ok(Flow::Return(1));
+        };
+        match vm.lt_or_handler(x, y, false, false)? {
+            Ok(true) => best = next,
+            Ok(false) => {}
+            Err(h) => {
+                let at = base + n;
+                vm.ensure_stack(at + 3)?;
+                vm.stack[at] = h;
+                vm.stack[at + 1] = x;
+                vm.stack[at + 2] = y;
+                let b = Best {
+                    next: next as u32,
+                    best: best as u32,
+                    ..b
+                };
+                return Ok(vm.ask(Request::Call {
+                    at,
+                    nargs: 2,
+                    then: Cont::Lib(Box::new(LibCont::Best(b))),
+                }));
+            }
+        }
+        next += 1;
     }
-    vm.ret(&a, &[best])
 }
 
 macro_rules! float_fn {
