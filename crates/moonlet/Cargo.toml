@@ -20,5 +20,9 @@ exclude = ["tests/"]
 # slows everything down.
 coverage = []
 
+[[bench]]
+name = "host_strings"
+harness = false
+
 [lints]
 workspace = true

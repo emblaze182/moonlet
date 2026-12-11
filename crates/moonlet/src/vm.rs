@@ -3371,7 +3371,7 @@ impl Vm {
                             a,
                             b,
                         } => match reg!(b) {
-                            Value::Str(s) => reg!(a) = Value::Int(self.heap.bytes(s).len() as i64),
+                            Value::Str(s) => reg!(a) = Value::Int(self.heap.str(s).len() as i64),
                             Value::Table(t) => {
                                 let table = self.heap.tables.get(t.idx, t.generation);
                                 match (table.meta, table.len_hot()) {
@@ -5176,7 +5176,7 @@ impl Vm {
             }
             UnaryOp::Len => match x {
                 Value::Str(s) => {
-                    self.stack[dst] = Value::Int(self.heap.bytes(s).len() as i64);
+                    self.stack[dst] = Value::Int(self.heap.str(s).len() as i64);
                     Ok(None)
                 }
                 _ => {
@@ -5217,7 +5217,7 @@ impl Vm {
                 let mut len = 0usize;
                 for i in first..top {
                     len += match self.stack[i] {
-                        Value::Str(s) => self.heap.bytes(s).len(),
+                        Value::Str(s) => self.heap.str(s).len(),
                         _ => 24,
                     };
                 }

@@ -192,7 +192,7 @@ impl Table {
                     let strings = strings?;
                     let long = strings.get(s.idx, s.generation());
                     if !long.hashed() {
-                        strings.add_work(long.bytes.len());
+                        strings.add_work(long.len());
                     }
                     long.hash(seed)
                 } else {
@@ -221,9 +221,9 @@ impl Table {
                         );
                         // A key found by its hash has the same one: mostly
                         // the same bytes, read through and counted.
-                        x.bytes.len() == y.bytes.len() && {
-                            strings.add_work(x.bytes.len());
-                            x.bytes == y.bytes
+                        x.len() == y.len() && {
+                            strings.add_work(x.len());
+                            x.bytes() == y.bytes()
                         }
                     })
             }

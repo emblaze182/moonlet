@@ -2,7 +2,7 @@
 //! changes little to use moonlet.
 
 use crate::error::{Error, Result};
-use crate::heap::{MemoryError, Native, NativeKind};
+use crate::heap::{LuaStr, MemoryError, Native, NativeKind};
 use crate::stack::StackGuard;
 use crate::value::Value as V;
 use crate::vm::{Exit, MAX_HOST_DEPTH, Raised, RtError, Vm};
@@ -297,22 +297,55 @@ impl std::ops::DerefMut for MultiValue {
     }
 }
 
-/// A Lua string: bytes, not necessarily UTF-8. It shares the bytes with
-/// the state and holds nothing else of it.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// A Lua string: bytes, not necessarily UTF-8. It holds nothing of the
+/// state: a long string shares its bytes with it, a short one is a copy,
+/// in the value itself up to 7 bytes.
+#[derive(Clone)]
 pub struct String {
-    bytes: Rc<[u8]>,
+    bytes: Bytes,
 }
 
+#[derive(Clone)]
+enum Bytes {
+    Inline(u8, [u8; 7]),
+    Shared(Rc<[u8]>),
+}
+const _: () = assert!(size_of::<String>() == 16 && size_of::<Value>() == 24);
+
 impl String {
+    /// The host's copy of a string of the state.
+    fn of(s: &LuaStr) -> String {
+        match s.shared() {
+            Some(rc) => String {
+                bytes: Bytes::Shared(rc.clone()),
+            },
+            None => String::copy(s.bytes()),
+        }
+    }
+
+    fn copy(bytes: &[u8]) -> String {
+        let mut inline = [0; 7];
+        let bytes = match inline.get_mut(..bytes.len()) {
+            Some(to) => {
+                to.copy_from_slice(bytes);
+                Bytes::Inline(bytes.len() as u8, inline)
+            }
+            None => Bytes::Shared(Rc::from(bytes)),
+        };
+        String { bytes }
+    }
+
     /// The bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.bytes {
+            Bytes::Inline(len, bytes) => bytes.get(..usize::from(*len)).unwrap_or_default(),
+            Bytes::Shared(bytes) => bytes,
+        }
     }
 
     /// The text, if it is UTF-8.
     pub fn to_str(&self) -> Result<&str> {
-        std::str::from_utf8(&self.bytes).map_err(|e| Error::FromLuaConversionError {
+        std::str::from_utf8(self.as_bytes()).map_err(|e| Error::FromLuaConversionError {
             from: "string",
             to: "&str".into(),
             message: Some(e.to_string()),
@@ -321,7 +354,22 @@ impl String {
 
     /// The text, with invalid UTF-8 replaced.
     pub fn to_string_lossy(&self) -> std::string::String {
-        std::string::String::from_utf8_lossy(&self.bytes).into_owned()
+        std::string::String::from_utf8_lossy(self.as_bytes()).into_owned()
+    }
+}
+
+/// Equal bytes.
+impl PartialEq for String {
+    fn eq(&self, other: &String) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for String {}
+
+impl std::hash::Hash for String {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
     }
 }
 
@@ -333,13 +381,13 @@ impl fmt::Debug for String {
 
 impl PartialEq<str> for String {
     fn eq(&self, other: &str) -> bool {
-        &*self.bytes == other.as_bytes()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<&str> for String {
     fn eq(&self, other: &&str) -> bool {
-        &*self.bytes == other.as_bytes()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -601,9 +649,7 @@ impl Buffer {
         let mut vm = inner.vm()?;
         let bytes = &self.bytes;
         let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
-        let out = String {
-            bytes: vm.heap.str(s).bytes.clone(),
-        };
+        let out = String::of(vm.heap.str(s));
         self.bytes.clear();
         Ok(out)
     }
@@ -736,9 +782,7 @@ impl Lua {
             V::Bool(b) => Value::Boolean(b),
             V::Int(i) => Value::Integer(i),
             V::Float(f) => Value::Number(f),
-            V::Str(s) => Value::String(String {
-                bytes: vm.heap.str(s).bytes.clone(),
-            }),
+            V::Str(s) => Value::String(String::of(vm.heap.str(s))),
             V::Table(_) => Value::Table(Table {
                 root: self.root(vm, v),
             }),
@@ -770,9 +814,11 @@ impl Lua {
             Value::Integer(i) => V::Int(*i),
             Value::Number(f) => V::Float(*f),
             Value::String(s) => V::Str(
-                vm.heap
-                    .new_str_rc(s.bytes.clone())
-                    .map_err(|_| memory_error())?,
+                match &s.bytes {
+                    Bytes::Shared(rc) => vm.heap.new_str_rc(rc.clone()),
+                    Bytes::Inline(..) => vm.heap.new_str(s.as_bytes()),
+                }
+                .map_err(|_| memory_error())?,
             ),
             Value::Table(t) => self.rooted(vm, &t.root)?,
             Value::Function(f) => self.rooted(vm, &f.root)?,
@@ -860,9 +906,7 @@ impl Lua {
             .heap
             .new_str(bytes.as_ref())
             .map_err(|_| memory_error())?;
-        Ok(String {
-            bytes: vm.heap.str(s).bytes.clone(),
-        })
+        Ok(String::of(vm.heap.str(s)))
     }
 
     /// An empty table.
@@ -2197,9 +2241,9 @@ impl FromLua for String {
     fn from_lua(value: Value, _: &Lua) -> Result<Self> {
         match &value {
             Value::String(s) => Ok(s.clone()),
-            Value::Integer(_) | Value::Number(_) => Ok(String {
-                bytes: Rc::from(string_from(&value).unwrap_or_default()),
-            }),
+            Value::Integer(_) | Value::Number(_) => {
+                Ok(String::copy(&string_from(&value).unwrap_or_default()))
+            }
             _ => Err(conversion_error(
                 &value,
                 "String",

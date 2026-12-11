@@ -4,7 +4,7 @@
 use crate::proto::{Chunk, Proto};
 use crate::table::Table;
 use crate::value::{ClosureRef, NativeRef, StrRef, TableRef, ThreadRef, UpvalRef, Value};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::{Rc, Weak};
 
@@ -270,36 +270,148 @@ fn set_mark(marks: &mut [bool], idx: u32) -> bool {
     }
 }
 
-pub(crate) struct LuaStr {
-    pub bytes: Rc<[u8]>,
-    /// Its hash; for a long string worked out when first needed (0 until
-    /// then), as C Lua does, so a large string never used as a key is
-    /// never read through.
-    hash: std::cell::Cell<u64>,
+/// Strings this long or shorter keep their bytes in their slot.
+const INLINE: usize = 18;
+
+/// The end of a chain of the intern table.
+const NONE: u32 = u32::MAX;
+
+/// A string, in its arena slot. Interned strings (up to `SHORT_STRING`
+/// bytes) keep no hash: the intern table works it out again from the
+/// bytes when it needs it, so the slot has room for 18 of them.
+pub(crate) enum LuaStr {
+    /// Interned, up to `INLINE` bytes: the slot is the whole string.
+    Inline {
+        /// The next string of its chain in the intern table.
+        link: u32,
+        len: u8,
+        bytes: [u8; INLINE],
+    },
+    /// Longer, in a block shared with those that hold it (the library's
+    /// functions, the host). Up to `SHORT_STRING` bytes it is interned and
+    /// `word` is its link; longer, it is not, and `word` is its hash,
+    /// worked out when first needed (0 until then), as C Lua does, so a
+    /// large string never used as a key is never read through.
+    Shared { word: Cell<u32>, rc: Rc<[u8]> },
 }
+const _: () = assert!(size_of::<Slot<LuaStr>>() == 32);
 
 impl LuaStr {
-    /// Whether the hash is worked out already (a short string's always is).
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            LuaStr::Inline { len, bytes, .. } => bytes.get(..usize::from(*len)).unwrap_or_default(),
+            LuaStr::Shared { rc, .. } => rc,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            LuaStr::Inline { len, .. } => usize::from(*len),
+            LuaStr::Shared { rc, .. } => rc.len(),
+        }
+    }
+
+    /// Whether a long string's hash is worked out already.
     #[inline]
     pub(crate) fn hashed(&self) -> bool {
-        self.hash.get() != 0
+        matches!(self, LuaStr::Shared { word, rc } if rc.len() > SHORT_STRING && word.get() != 0)
     }
 
-    /// The string's hash under `seed` (the heap's).
+    /// The string's hash under `seed` (the heap's): a long string keeps it.
     #[inline]
     pub(crate) fn hash(&self, seed: u64) -> u64 {
-        let h = self.hash.get();
-        if h != 0 {
-            return h;
+        match self {
+            LuaStr::Shared { word, rc } if rc.len() > SHORT_STRING => {
+                if word.get() == 0 {
+                    word.set(intern_hash(seed, rc).max(1));
+                }
+                u64::from(word.get())
+            }
+            s => u64::from(intern_hash(seed, s.bytes())),
         }
-        let h = hash_bytes(seed, &self.bytes).max(1);
-        self.hash.set(h);
-        h
     }
 
-    /// The bytes the string owns, for the memory count.
+    /// An interned string's link: the next string of its chain.
+    fn link(&self) -> Option<u32> {
+        match self {
+            LuaStr::Inline { link, .. } => Some(*link),
+            LuaStr::Shared { word, rc } if rc.len() <= SHORT_STRING => Some(word.get()),
+            LuaStr::Shared { .. } => None,
+        }
+    }
+
+    fn set_link(&mut self, to: u32) {
+        match self {
+            LuaStr::Inline { link, .. } => *link = to,
+            LuaStr::Shared { word, rc } if rc.len() <= SHORT_STRING => word.set(to),
+            LuaStr::Shared { .. } => {}
+        }
+    }
+
+    /// The bytes, to hold while the heap changes: copied when they fit in
+    /// the slot, else shared.
+    pub(crate) fn held(&self) -> HeldStr {
+        match self {
+            LuaStr::Inline { len, bytes, .. } => HeldStr::Inline(*len, *bytes),
+            LuaStr::Shared { rc, .. } => HeldStr::Shared(rc.clone()),
+        }
+    }
+
+    /// The bytes the host shares: those of a string in a block.
+    pub(crate) fn shared(&self) -> Option<&Rc<[u8]>> {
+        match self {
+            LuaStr::Inline { .. } => None,
+            LuaStr::Shared { rc, .. } => Some(rc),
+        }
+    }
+
+    /// The bytes the string owns outside its slot, for the memory count.
     fn heap_size(&self) -> usize {
-        self.bytes.len() + 2 * size_of::<usize>()
+        match self {
+            LuaStr::Inline { .. } => 0,
+            LuaStr::Shared { rc, .. } => rc.len() + 2 * size_of::<usize>(),
+        }
+    }
+}
+
+/// Equal bytes.
+impl PartialEq for LuaStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+/// A string's bytes held apart from the heap, so the heap may change
+/// meanwhile: copied when they fit in a slot, else shared.
+#[derive(Clone, Debug)]
+pub(crate) enum HeldStr {
+    Inline(u8, [u8; INLINE]),
+    Shared(Rc<[u8]>),
+}
+
+impl HeldStr {
+    pub(crate) fn new(bytes: &[u8]) -> HeldStr {
+        let mut copy = [0; INLINE];
+        match copy.get_mut(..bytes.len()) {
+            Some(to) => {
+                to.copy_from_slice(bytes);
+                HeldStr::Inline(bytes.len() as u8, copy)
+            }
+            None => HeldStr::Shared(Rc::from(bytes)),
+        }
+    }
+}
+
+impl std::ops::Deref for HeldStr {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            HeldStr::Inline(len, bytes) => bytes.get(..usize::from(*len)).unwrap_or_default(),
+            HeldStr::Shared(rc) => rc,
+        }
     }
 }
 
@@ -357,9 +469,24 @@ pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
         h ^= h >> 29;
     }
     if !rest.is_empty() {
-        let mut word = [0u8; 8];
-        word[..rest.len()].copy_from_slice(rest);
-        h = (h ^ u64::from_le_bytes(word)).wrapping_mul(K);
+        // The tail's bytes at the bottom of a word, as a copy into a zeroed
+        // word would put them, from reads of fixed size, which need no call:
+        // the last 8 bytes, overlapping the words before, shifted down; in a
+        // shorter string, its first and last 4 bytes, or its first, middle
+        // and last byte, each at its place (where reads overlap, the same
+        // byte meets itself).
+        let word = if let Some(last) = bytes.last_chunk::<8>() {
+            u64::from_le_bytes(*last) >> (64 - 8 * rest.len())
+        } else if let (Some(first), Some(last)) =
+            (bytes.first_chunk::<4>(), bytes.last_chunk::<4>())
+        {
+            u64::from(u32::from_le_bytes(*first))
+                | u64::from(u32::from_le_bytes(*last)) << (8 * (bytes.len() - 4))
+        } else {
+            let at = |i: usize| u64::from(bytes.get(i).copied().unwrap_or(0)) << (8 * i);
+            at(0) | at(bytes.len() / 2) | at(bytes.len() - 1)
+        };
+        h = (h ^ word).wrapping_mul(K);
         h ^= h >> 29;
     }
     h ^ (h >> 32)
@@ -384,8 +511,8 @@ fn is_collectable(v: Value) -> bool {
     )
 }
 
-/// The intern table's hasher: its keys are the strings' own seeded
-/// hashes already, so it passes them on.
+/// The hasher of maps whose keys are seeded hashes already: it passes
+/// them on.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct KeyIsHash;
 
@@ -411,41 +538,9 @@ impl BuildHasher for KeyIsHash {
     }
 }
 
-/// The interned strings with one hash: almost always one.
-pub(crate) enum Bucket {
-    One(StrRef),
-    Many(Vec<StrRef>),
-}
-
-/// The hash a short string keeps: never 0, which a long string's hash
-/// cell holds until it is computed.
-fn short_str_hash(seed: u64, bytes: &[u8]) -> u64 {
-    hash_bytes(seed, bytes).max(1)
-}
-
-/// Takes the string at `idx`, with hash `h`, out of the intern table;
-/// true if it was there.
-fn unintern(intern: &mut HashMap<u64, Bucket, KeyIsHash>, h: u64, idx: u32) -> bool {
-    let Some(bucket) = intern.get_mut(&h) else {
-        return false;
-    };
-    match bucket {
-        Bucket::One(r) if r.idx == idx => {
-            intern.remove(&h);
-            true
-        }
-        Bucket::One(_) => false,
-        Bucket::Many(list) => {
-            let Some(i) = list.iter().position(|r| r.idx == idx) else {
-                return false;
-            };
-            list.swap_remove(i);
-            if let [only] = list[..] {
-                *bucket = Bucket::One(only);
-            }
-            true
-        }
-    }
+/// The hash an interned string keeps, and a long string as a key.
+fn intern_hash(seed: u64, bytes: &[u8]) -> u32 {
+    hash_bytes(seed, bytes) as u32
 }
 
 /// A random seed from the standard library's own source of randomness.
@@ -454,9 +549,6 @@ fn random_seed() -> u64 {
         .build_hasher()
         .finish()
 }
-
-/// The bytes one entry of the intern table costs, roughly.
-const INTERN_ENTRY: usize = size_of::<(u64, Bucket)>() + 8;
 
 /// Where the collector is in its cycle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -632,9 +724,13 @@ pub(crate) struct Heap {
     pub tobefnz: std::collections::VecDeque<TableRef>,
     /// Weak tables found while marking: index, weak keys, weak values.
     weak: Vec<(u32, bool, bool)>,
-    /// Short strings by their hash: each is hashed once, when it is made,
-    /// and growing the table hashes nothing again.
-    intern: HashMap<u64, Bucket, KeyIsHash>,
+    /// The interned strings: the first of each chain (`NONE` for none), by
+    /// the low bits of the hash, the chains running through the strings'
+    /// links. Each string keeps its hash, so growing hashes nothing again.
+    intern: Vec<u32>,
+    /// The strings in the chains; the table doubles before it would hold
+    /// more than it has chains.
+    interned: usize,
     /// Compiled code, each function by itself (a chunk's main function
     /// often goes before the functions made in it) and each chunk's
     /// shared part; freed when nothing holds it any more.
@@ -685,7 +781,8 @@ impl Heap {
             finobj: Vec::new(),
             tobefnz: std::collections::VecDeque::new(),
             weak: Vec::new(),
-            intern: HashMap::with_hasher(KeyIsHash),
+            intern: Vec::new(),
+            interned: 0,
             compiled: Vec::new(),
             epoch: 0,
             pause: 200,
@@ -696,33 +793,27 @@ impl Heap {
     // ---- strings ----
 
     pub(crate) fn new_str(&mut self, bytes: &[u8]) -> Result<StrRef, MemoryError> {
-        if bytes.len() <= SHORT_STRING {
-            let h = short_str_hash(self.seed, bytes);
-            if let Some(found) = self.interned(bytes, h) {
-                return Ok(found);
-            }
-            self.insert_short(Rc::from(bytes), h)
-        } else {
-            self.insert_long(Rc::from(bytes))
+        if bytes.len() > SHORT_STRING {
+            return self.insert_long(Rc::from(bytes));
         }
+        let h = intern_hash(self.seed, bytes);
+        if let Some(found) = self.interned(bytes, h) {
+            return Ok(found);
+        }
+        self.insert_short(bytes, h)
     }
 
-    /// A string from bytes the host already holds; a long one shares them.
+    /// A string from bytes the host holds: a long one shares them.
     pub(crate) fn new_str_rc(&mut self, rc: Rc<[u8]>) -> Result<StrRef, MemoryError> {
         if rc.len() <= SHORT_STRING {
-            let h = short_str_hash(self.seed, &rc);
-            if let Some(found) = self.interned(&rc, h) {
-                return Ok(found);
-            }
-            self.insert_short(rc, h)
-        } else {
-            self.insert_long(rc)
+            return self.new_str(&rc);
         }
+        self.insert_long(rc)
     }
 
     /// The interned string with these bytes and hash `h`, given its mark
     /// for this cycle (it is in use again), if there is one.
-    fn interned(&mut self, bytes: &[u8], h: u64) -> Option<StrRef> {
+    fn interned(&mut self, bytes: &[u8], h: u32) -> Option<StrRef> {
         let found = self.find_interned(bytes, h)?;
         mark_new(
             &mut self.gc.strings,
@@ -733,12 +824,20 @@ impl Heap {
         Some(found)
     }
 
-    fn find_interned(&self, bytes: &[u8], h: u64) -> Option<StrRef> {
-        let same = |r: &StrRef| &*self.strings.get(r.idx, r.generation()).bytes == bytes;
-        match self.intern.get(&h)? {
-            Bucket::One(r) => same(r).then_some(*r),
-            Bucket::Many(list) => list.iter().copied().find(|r| same(r)),
+    fn find_interned(&self, bytes: &[u8], h: u32) -> Option<StrRef> {
+        // An empty table's mask is all ones, which finds no chain; a chain
+        // ends at `NONE`, which finds no slot.
+        let mut at = *self
+            .intern
+            .get(h as usize & self.intern.len().wrapping_sub(1))?;
+        while let Some(slot) = self.strings.slots.get(at as usize) {
+            let s = slot.obj.as_ref()?;
+            if s.bytes() == bytes {
+                return Some(StrRef::new(at, slot.generation, false));
+            }
+            at = s.link()?;
         }
+        None
     }
 
     /// A string made from `bytes` without copying them again.
@@ -757,12 +856,27 @@ impl Heap {
         self.insert_long(Rc::from(bytes))
     }
 
-    fn insert_short(&mut self, rc: Rc<[u8]>, hash: u64) -> Result<StrRef, MemoryError> {
-        let s = LuaStr {
-            bytes: rc,
-            hash: std::cell::Cell::new(hash),
+    fn insert_short(&mut self, bytes: &[u8], hash: u32) -> Result<StrRef, MemoryError> {
+        if self.interned >= self.intern.len() {
+            self.grow_intern()?;
+        }
+        let bucket = hash as usize & (self.intern.len() - 1);
+        let link = self.intern[bucket];
+        let s = if bytes.len() <= INLINE {
+            let mut inline = [0; INLINE];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            LuaStr::Inline {
+                link,
+                len: bytes.len() as u8,
+                bytes: inline,
+            }
+        } else {
+            LuaStr::Shared {
+                word: Cell::new(link),
+                rc: Rc::from(bytes),
+            }
         };
-        let size = s.heap_size() + INTERN_ENTRY;
+        let size = s.heap_size();
         self.mem.charge(size)?;
         let (idx, generation) = match self.strings.insert(s, &mut self.mem) {
             Ok(at) => at,
@@ -772,26 +886,38 @@ impl Heap {
             }
         };
         mark_new(&mut self.gc.strings, self.strings.swept, idx, self.gc.phase);
-        let r = StrRef::new(idx, generation, false);
-        match self.intern.entry(hash) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(Bucket::One(r));
-            }
-            std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
-                Bucket::One(first) => {
-                    let first = *first;
-                    *e.get_mut() = Bucket::Many(vec![first, r]);
-                }
-                Bucket::Many(list) => list.push(r),
-            },
-        }
-        Ok(r)
+        self.intern[bucket] = idx;
+        self.interned += 1;
+        Ok(StrRef::new(idx, generation, false))
     }
 
-    fn insert_long(&mut self, rc: Rc<[u8]>) -> Result<StrRef, MemoryError> {
-        let s = LuaStr {
-            bytes: rc,
-            hash: std::cell::Cell::new(0),
+    /// Doubles the intern table, counted, and moves each string to its
+    /// chain there, hashing it again.
+    fn grow_intern(&mut self) -> Result<(), MemoryError> {
+        let before = self.intern.len();
+        let after = (before * 2).max(64);
+        self.mem.resize(before, after, size_of::<u32>())?;
+        let mut heads = vec![NONE; after];
+        for head in std::mem::take(&mut self.intern) {
+            let mut at = head;
+            while let Some(s) = self.strings.at_mut(at) {
+                let Some(next) = s.link() else {
+                    break;
+                };
+                let bucket = intern_hash(self.seed, s.bytes()) as usize & (after - 1);
+                s.set_link(heads[bucket]);
+                heads[bucket] = at;
+                at = next;
+            }
+        }
+        self.intern = heads;
+        Ok(())
+    }
+
+    fn insert_long(&mut self, bytes: Rc<[u8]>) -> Result<StrRef, MemoryError> {
+        let s = LuaStr::Shared {
+            word: Cell::new(0),
+            rc: bytes,
         };
         let size = s.heap_size();
         self.mem.charge(size)?;
@@ -813,7 +939,7 @@ impl Heap {
         if bytes.len() > SHORT_STRING {
             return None;
         }
-        self.find_interned(bytes, short_str_hash(self.seed, bytes))
+        self.find_interned(bytes, intern_hash(self.seed, bytes))
     }
 
     #[inline]
@@ -823,7 +949,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn bytes(&self, r: StrRef) -> &[u8] {
-        &self.strings.get(r.idx, r.generation()).bytes
+        self.strings.get(r.idx, r.generation()).bytes()
     }
 
     /// Whether two strings hold the same bytes.
@@ -836,17 +962,16 @@ impl Heap {
             return false;
         }
         let (a, b) = (self.str(a), self.str(b));
-        if a.bytes.len() != b.bytes.len() {
+        if a.len() != b.len() {
             return false;
         }
         // Hashes known on both sides can tell a difference at once; else
         // the bytes, which stop at the first difference.
-        let (ha, hb) = (a.hash.get(), b.hash.get());
-        if ha != 0 && hb != 0 && ha != hb {
+        if a.hashed() && b.hashed() && a.hash(self.seed) != b.hash(self.seed) {
             return false;
         }
-        self.strings.add_work(a.bytes.len());
-        a.bytes == b.bytes
+        self.strings.add_work(a.len());
+        a == b
     }
 
     // ---- other objects ----
@@ -1224,7 +1349,7 @@ impl Heap {
         };
         match meta.get_str(key, &self.strings, self.seed) {
             Value::Str(s) => match self.strings.at(s.idx) {
-                Some(mode) => (mode.bytes.contains(&b'k'), mode.bytes.contains(&b'v')),
+                Some(mode) => (mode.bytes().contains(&b'k'), mode.bytes().contains(&b'v')),
                 None => (false, false),
             },
             _ => (false, false),
@@ -1380,6 +1505,46 @@ impl Heap {
     /// over, frees unused prototypes, sets the threshold of the next cycle
     /// and returns true.
     pub(crate) fn sweep_some(&mut self, budget: &mut usize) -> bool {
+        // Interned strings are weak: the dead ones this step frees leave
+        // their chains first, while their neighbours can still be reached.
+        let swept = self.strings.swept;
+        let end = (swept as usize)
+            .saturating_add(*budget)
+            .min(self.strings.slots.len());
+        for idx in swept..end as u32 {
+            if is_set(&self.gc.strings, idx) {
+                continue;
+            }
+            let Some(s) = self.strings.at(idx) else {
+                continue;
+            };
+            let Some(next) = s.link() else {
+                continue;
+            };
+            let mask = self.intern.len().wrapping_sub(1);
+            let Some(head) = self
+                .intern
+                .get_mut(intern_hash(self.seed, s.bytes()) as usize & mask)
+            else {
+                continue;
+            };
+            self.interned -= 1;
+            let mut at = *head;
+            if at == idx {
+                *head = next;
+                continue;
+            }
+            while let Some(s) = self.strings.at_mut(at) {
+                let Some(after) = s.link() else {
+                    break;
+                };
+                if after == idx {
+                    s.set_link(next);
+                    break;
+                }
+                at = after;
+            }
+        }
         let Heap {
             mem,
             gc,
@@ -1390,14 +1555,10 @@ impl Heap {
             natives,
             threads,
             freed_threads,
-            intern,
             ..
         } = self;
-        let done = strings.sweep_some(&mut gc.strings, mem, budget, |idx, s| {
-            // Interned strings are weak: a dead one leaves the intern table.
-            let interned = s.bytes.len() <= SHORT_STRING && unintern(intern, s.hash.get(), idx);
-            s.heap_size() + if interned { INTERN_ENTRY } else { 0 }
-        }) && tables.sweep_some(&mut gc.tables, mem, budget, |_, t| t.heap_size())
+        let done = strings.sweep_some(&mut gc.strings, mem, budget, |_, s| s.heap_size())
+            && tables.sweep_some(&mut gc.tables, mem, budget, |_, t| t.heap_size())
             && closures.sweep_some(&mut gc.closures, mem, budget, |_, c| {
                 c.upvals.len() * size_of::<UpvalRef>()
             })
@@ -1441,5 +1602,175 @@ impl Heap {
         }
         mem.threshold = next;
         self.gc.phase = Phase::Pause;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every byte counts in a hash: one bit changed anywhere in a string
+    /// of any short length changes it. A tail read wrong would skip some.
+    #[test]
+    fn every_byte_counts_in_the_hash() {
+        for len in 0..=SHORT_STRING {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let h = hash_bytes(7, &bytes);
+            for at in 0..len {
+                for bit in 0..8 {
+                    let mut changed = bytes.clone();
+                    changed[at] ^= 1 << bit;
+                    assert_ne!(
+                        hash_bytes(7, &changed),
+                        h,
+                        "length {len}, byte {at}, bit {bit}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a string adds to the count: its slot, its block if it has one,
+    /// and the intern table's growth if it made the table grow.
+    #[test]
+    fn a_string_costs_its_slot_and_its_block() {
+        let mut heap = Heap::new();
+        let slot = Arena::<LuaStr>::SLOT;
+        let rc = 2 * size_of::<usize>();
+        for (bytes, block) in [
+            (&[b'i'; 5][..], 0),
+            (&[b'i'; 18][..], 0),
+            (&[b'm'; 19][..], 19 + rc),
+            (&[b'm'; 40][..], 40 + rc),
+            (&[b'l'; 41][..], 41 + rc),
+            (&[b'l'; 1000][..], 1000 + rc),
+        ] {
+            let (used, buckets) = (heap.mem.used, heap.intern.len());
+            heap.new_str(bytes).unwrap();
+            let grown = (heap.intern.len() - buckets) * size_of::<u32>();
+            assert_eq!(
+                heap.mem.used - used,
+                slot + block + grown,
+                "{}",
+                bytes.len()
+            );
+        }
+    }
+
+    /// The intern table doubles when it would hold more strings than it
+    /// has chains, and the doubling is counted: refused at the limit, it
+    /// leaves no string made.
+    #[test]
+    fn the_intern_table_grows_within_the_limit() {
+        let mut heap = Heap::new();
+        // Both kinds, in the slot and in a block: both are hashed again.
+        let name = |i: usize| match i % 2 {
+            0 => format!("s{i}"),
+            _ => format!("a string in a block, {i}"),
+        };
+        let mut i = 0;
+        while heap.interned < heap.intern.len() || heap.intern.is_empty() {
+            heap.new_str(name(i).as_bytes()).unwrap();
+            i += 1;
+        }
+        let buckets = heap.intern.len();
+        let grown = buckets * size_of::<u32>();
+        // The growth is charged first: a slot is counted already when free,
+        // and by the arena's own growth when not.
+        heap.mem.limit = heap.mem.total() + grown - 1;
+        assert!(heap.new_str(b"one more").is_err());
+        assert!(heap.str_ref(b"one more").is_none());
+        assert_eq!(heap.intern.len(), buckets);
+        heap.mem.limit = usize::MAX;
+        let used = heap.mem.used;
+        let r = heap.new_str(b"one more").unwrap();
+        assert_eq!(heap.intern.len(), 2 * buckets);
+        assert_eq!(heap.mem.used - used, Arena::<LuaStr>::SLOT + grown);
+        // Every string is still found after the chains were rebuilt.
+        assert_eq!(heap.str_ref(b"one more"), Some(r));
+        for k in 0..i {
+            assert!(heap.str_ref(name(k).as_bytes()).is_some(), "{}", name(k));
+        }
+    }
+
+    /// A dead interned string leaves its chain, at its head or inside it,
+    /// and the live ones of the same chain are still found.
+    #[test]
+    fn a_dead_string_leaves_its_chain() {
+        let mut vm = crate::vm::Vm::new().unwrap();
+        let heap = &mut vm.heap;
+        // Room for four more, so that the table keeps its size.
+        while heap.interned + 4 > heap.intern.len() {
+            heap.new_str(format!("filler{}", heap.interned).as_bytes())
+                .unwrap();
+        }
+        let (seed, mask) = (heap.seed, heap.intern.len() - 1);
+        let bucket = |name: &[u8]| intern_hash(seed, name) as usize & mask;
+        // Four names of one chain, of both kinds: in a block, in the slot.
+        let of_kind = |in_block: bool| {
+            (0..)
+                .map(move |i| {
+                    if in_block {
+                        format!("a string in a block, {i}").into_bytes()
+                    } else {
+                        format!("chain{i}").into_bytes()
+                    }
+                })
+                .filter(move |n| bucket(n) == bucket(b"chain0"))
+        };
+        let (mut blocks, mut slots) = (of_kind(true), of_kind(false));
+        let names: Vec<Vec<u8>> = (0..4)
+            .filter_map(|k| {
+                if k % 2 == 0 {
+                    blocks.next()
+                } else {
+                    slots.next()
+                }
+            })
+            .collect();
+        let refs: Vec<StrRef> = names.iter().map(|n| heap.new_str(n).unwrap()).collect();
+        // The newest is the head: 3, 2, 1, 0. The head and the third die,
+        // both in their slots; the second, which links past the third, is
+        // in a block.
+        let mut chain = vec![heap.intern[bucket(&names[0])]];
+        while let Some(next) = heap
+            .strings
+            .at(chain[chain.len() - 1])
+            .and_then(LuaStr::link)
+        {
+            chain.push(next);
+        }
+        let idx: Vec<u32> = refs.iter().rev().map(|r| r.idx).collect();
+        assert_eq!(chain[..4], idx[..]);
+        let g = vm.globals;
+        let Heap {
+            tables,
+            strings,
+            mem,
+            seed,
+            ..
+        } = &mut vm.heap;
+        for kept in [refs[2], refs[0]] {
+            tables
+                .get_mut(g.idx, g.generation)
+                .set(Value::Str(kept), Value::Bool(true), strings, *seed, mem)
+                .unwrap();
+        }
+        vm.collect();
+        assert_eq!(vm.heap.str_ref(&names[3]), None);
+        assert_eq!(vm.heap.str_ref(&names[1]), None);
+        assert_eq!(vm.heap.str_ref(&names[2]), Some(refs[2]));
+        assert_eq!(vm.heap.str_ref(&names[0]), Some(refs[0]));
+        // Every chain holds live strings only, as many as are counted.
+        let mut count = 0;
+        for &head in &vm.heap.intern {
+            let mut at = head;
+            while let Some(next) = vm.heap.strings.at(at).and_then(LuaStr::link) {
+                count += 1;
+                at = next;
+            }
+            assert_eq!(at, NONE);
+        }
+        assert_eq!(count, vm.heap.interned);
     }
 }

@@ -6,6 +6,7 @@
 //! `os.date("%H")` and `os.date("!%H")` agree.
 
 use super::{new_lib, set_field};
+use crate::heap::HeldStr;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Flow, RtError, Vm};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -356,9 +357,7 @@ fn strftime(
 }
 
 fn date(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let fmt = vm
-        .opt_str(&a, 0)?
-        .unwrap_or_else(|| std::rc::Rc::from(&b"%c"[..]));
+    let fmt = vm.opt_str(&a, 0)?.unwrap_or_else(|| HeldStr::new(b"%c"));
     vm.charge_scan(fmt.len())?;
     let t = if vm.arg(&a, 1).is_nil() {
         now()

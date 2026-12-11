@@ -15,12 +15,11 @@ mod utf8;
 
 use crate::api::StdLib;
 use crate::compiler::{CompileError, compile};
-use crate::heap::Upval;
+use crate::heap::{HeldStr, Upval};
 use crate::number::{Number, float_to_int, str_to_number};
 use crate::stack::StackGuard;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Flow, RtError, Vm};
-use std::rc::Rc;
 
 /// Bytes a library function builds per step charged.
 pub(crate) const BYTES_PER_STEP: usize = 1024;
@@ -381,18 +380,18 @@ impl Vm {
     }
 
     /// A string argument; numbers are converted.
-    pub(crate) fn check_str(&self, a: &Args, i: usize) -> Result<Rc<[u8]>, RtError> {
+    pub(crate) fn check_str(&self, a: &Args, i: usize) -> Result<HeldStr, RtError> {
         match self.arg(a, i) {
-            Value::Str(s) => Ok(self.heap.str(s).bytes.clone()),
+            Value::Str(s) => Ok(self.heap.str(s).held()),
             v @ (Value::Int(_) | Value::Float(_)) => {
-                Ok(Rc::from(self.tostring_basic(v).unwrap_or_default()))
+                Ok(HeldStr::new(&self.tostring_basic(v).unwrap_or_default()))
             }
             _ => Err(self.type_error(a, i, "string")),
         }
     }
 
     #[inline]
-    pub(crate) fn opt_str(&self, a: &Args, i: usize) -> Result<Option<Rc<[u8]>>, RtError> {
+    pub(crate) fn opt_str(&self, a: &Args, i: usize) -> Result<Option<HeldStr>, RtError> {
         if self.arg(a, i).is_nil() {
             Ok(None)
         } else {

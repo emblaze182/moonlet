@@ -206,7 +206,7 @@ fn codes(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     }
     let subject = match vm.arg(&a, 0) {
         v @ Value::Str(_) => v,
-        _ => Value::Str(vm.heap.new_str_rc(s)?),
+        _ => Value::Str(vm.heap.new_str(&s)?),
     };
     let f: Builtin = if strict { codes_strict } else { codes_lax };
     let iter = vm.heap.new_native(Native {

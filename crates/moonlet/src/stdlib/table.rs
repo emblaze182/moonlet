@@ -6,7 +6,7 @@
 //! `__newindex`, `__len` and comparison functions simply work.
 
 use super::{LibCont, LoadError, set_field};
-use crate::heap::{Native, NativeKind};
+use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
 use crate::value::*;
 use crate::vm::{Args, Builtin, Cont, Event, Flow, Request, RtError, Vm};
@@ -524,9 +524,7 @@ fn join(vm: &mut Vm, a: &Args, t: TableRef, sep: &[u8], i: i64, j: i64) -> Resul
 
 fn concat(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     check_tab(vm, &a, 0, TAB_R | TAB_L)?;
-    let sep = vm
-        .opt_str(&a, 1)?
-        .unwrap_or_else(|| std::rc::Rc::from(&b""[..]));
+    let sep = vm.opt_str(&a, 1)?.unwrap_or_else(|| HeldStr::new(b""));
     let i = vm.opt_int(&a, 2, 1)?;
     if !vm.arg(&a, 3).is_nil() {
         vm.check_int(&a, 3)?;

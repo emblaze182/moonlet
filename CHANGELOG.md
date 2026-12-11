@@ -4,6 +4,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** a string of up to 18 bytes lives in its own slot, without a separate block, and the intern table chains through the slots: 100,000 short strings take 6.2 MB, 11.7 before (C Lua: 7.1), and a new state 55 KB, 66 before. String work is faster (`tostring` 9%, `gsub` 3%, building strings up to 23%); calling library functions with short strings and `..` are 2 to 3% slower. A host `String` keeps up to 7 bytes in itself and shares longer ones; reading one of 8 to 18 bytes now copies it.
 - **Changed:** a table's hash part keeps colliding keys in chains through its own free nodes, so it holds fewer and smaller nodes: 100,000 records of three fields take 22.1 MB, 35.3 before (C Lua: 16.4). Method calls are 8% faster, building and filling tables about 4%; `sort` is 0.2% slower on Linux and up to 2% on the Mac.
 - **Fixed:** an error message named a string constant that decided an `and` or `or` expression: `("x" or 1) >> 1` reported "(constant 'x')", where C Lua names no operand. A constant that passes the expression on, as in `(nil or "x")`, keeps the name of what it passes on, as before.
 - **Changed:** moonlet needs Rust 1.95 or later; it needed 1.85.

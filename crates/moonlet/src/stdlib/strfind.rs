@@ -3,10 +3,9 @@
 use super::LibCont;
 use super::base::{Lookup, lookup};
 use super::pattern::{Capture, Matcher, PatError, SPECIALS, first_byte};
-use crate::heap::{Native, NativeKind};
+use crate::heap::{HeldStr, Native, NativeKind};
 use crate::value::*;
 use crate::vm::{Args, Cont, Flow, Request, RtError, Vm};
-use std::rc::Rc;
 
 fn pattern_error(vm: &Vm, e: PatError) -> RtError {
     match e {
@@ -142,7 +141,7 @@ fn string_value(vm: &mut Vm, a: &Args, i: usize) -> Result<Value, RtError> {
         v @ Value::Str(_) => Ok(v),
         _ => {
             let bytes = vm.check_str(a, i)?;
-            Ok(Value::Str(vm.heap.new_str_rc(bytes)?))
+            Ok(Value::Str(vm.heap.new_str(&bytes)?))
         }
     }
 }
@@ -153,7 +152,7 @@ pub(super) fn gmatch(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let Value::Str(sr) = s else {
         return Err(RtError::memory());
     };
-    let len = vm.heap.bytes(sr).len();
+    let len = vm.heap.str(sr).len();
     // A start past the end goes beyond the last position, where not even
     // an empty match is found.
     let mut init = start_pos(vm.opt_int(&a, 2, 1)?, len) - 1;
@@ -180,10 +179,11 @@ fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     else {
         return vm.ret(&a, &[Value::Nil]);
     };
-    let src = vm.heap.str(sr).bytes.clone();
-    let pat = vm.heap.str(pr).bytes.clone();
-    let mut m = Matcher::new(&src, &pat, vm.step_budget());
-    let first = first_byte(&pat, 0);
+    let (src, pat) = (vm.heap.str(sr).held(), vm.heap.str(pr).held());
+    // Read through once: the loop indexes them at every byte.
+    let (src, pat): (&[u8], &[u8]) = (&src, &pat);
+    let mut m = Matcher::new(src, pat, vm.step_budget());
+    let first = first_byte(pat, 0);
     let mut s1 = pos as usize;
     while s1 <= src.len() {
         if let Some(b) = first {
@@ -214,8 +214,8 @@ fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 /// The state of a `gsub` while a replacement function or `__index` runs.
 #[derive(Clone, Debug)]
 pub(crate) struct Gsub {
-    src: Rc<[u8]>,
-    pat: Rc<[u8]>,
+    src: HeldStr,
+    pat: HeldStr,
     repl: Value,
     anchor: bool,
     p0: usize,
@@ -343,15 +343,16 @@ fn add_result(vm: &mut Vm, st: &mut Gsub, v: Value, s: usize, e: usize) -> Resul
 }
 
 fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
-    let src = st.src.clone();
-    let pat = st.pat.clone();
+    let (src, pat) = (st.src.clone(), st.pat.clone());
+    // Read through once: the loop indexes them at every byte.
+    let (src, pat): (&[u8], &[u8]) = (&src, &pat);
     let first = if st.anchor {
         None
     } else {
-        first_byte(&pat, st.p0)
+        first_byte(pat, st.p0)
     };
     while st.n < st.max_n {
-        let mut m = Matcher::new(&src, &pat, vm.step_budget());
+        let mut m = Matcher::new(src, pat, vm.step_budget());
         if let Some(b) = first {
             // The bytes before the next place a match can start are kept.
             let next = m.skip_to(st.pos, b);
@@ -370,7 +371,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                 let s = st.pos;
                 match st.repl {
                     Value::Str(r) => {
-                        let repl = vm.heap.str(r).bytes.clone();
+                        let repl = vm.heap.str(r).held();
                         add_string(vm, &mut st, &m, &repl, s, e)?;
                     }
                     v @ (Value::Int(_) | Value::Float(_)) => {

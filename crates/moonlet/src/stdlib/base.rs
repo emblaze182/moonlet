@@ -1,7 +1,7 @@
 //! The base library (manual §6.1).
 
 use super::{LibCont, LoadError, set_field};
-use crate::heap::{Native, NativeKind};
+use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, float_to_string};
 use crate::value::*;
 use crate::vm::{Args, Builtin, Cont, Event, Flow, Request, RtError, Vm};
@@ -271,7 +271,7 @@ fn tonumber(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     if !(2..=36).contains(&base) {
         return Err(vm.arg_error(&a, 1, "base out of range"));
     }
-    vm.charge_scan(vm.heap.bytes(s).len())?;
+    vm.charge_scan(vm.heap.str(s).len())?;
     let bytes = vm.heap.bytes(s);
     let text = {
         let start = bytes
@@ -442,7 +442,7 @@ fn rawequal(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn rawlen(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let n = match vm.arg(&a, 0) {
         Value::Table(t) => vm.raw_len(t),
-        Value::Str(s) => vm.heap.bytes(s).len() as i64,
+        Value::Str(s) => vm.heap.str(s).len() as i64,
         _ => return Err(vm.type_error(&a, 0, "table or string")),
     };
     vm.ret(&a, &[Value::Int(n)])
@@ -495,8 +495,8 @@ fn getmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 pub(crate) struct LoadState {
     reader: Value,
     pieces: Vec<u8>,
-    name: Option<std::rc::Rc<[u8]>>,
-    mode: Option<std::rc::Rc<[u8]>>,
+    name: Option<HeldStr>,
+    mode: Option<HeldStr>,
     env: Option<Value>,
 }
 
@@ -524,7 +524,7 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     };
     match chunk {
         Value::Str(s) => {
-            let source = vm.heap.str(s).bytes.clone();
+            let source = vm.heap.str(s).held();
             // C Lua takes the name as a C string: up to its first zero byte.
             let name = name.map_or_else(|| crate::text::name(&source), |n| crate::text::name(&n));
             finish_load(

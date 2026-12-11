@@ -3,6 +3,7 @@
 
 use super::base::plain_tostring;
 use super::{new_lib, set_field};
+use crate::heap::HeldStr;
 use crate::number::{format_e, format_f, format_g_alt};
 use crate::proto::ArithOp;
 use crate::value::*;
@@ -197,9 +198,7 @@ fn reverse(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn rep(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let s = vm.check_str(&a, 0)?;
     let n = vm.check_int(&a, 1)?;
-    let sep = vm
-        .opt_str(&a, 2)?
-        .unwrap_or_else(|| std::rc::Rc::from(&b""[..]));
+    let sep = vm.opt_str(&a, 2)?.unwrap_or_else(|| HeldStr::new(b""));
     if n <= 0 || (s.is_empty() && sep.is_empty()) {
         return str_result(vm, &a, b"");
     }
@@ -457,6 +456,8 @@ fn format_from(
     mut out: Vec<u8>,
 ) -> Result<Flow, RtError> {
     let fmt = vm.check_str(&a, 0)?;
+    // Read through once: the loop indexes it at every byte.
+    let fmt: &[u8] = &fmt;
     // Charged once, not again when it goes on after a `__tostring`.
     if i == 0 {
         vm.charge_scan(fmt.len())?;
