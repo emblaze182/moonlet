@@ -4,6 +4,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** a table's hash part keeps colliding keys in chains through its own free nodes, so it holds fewer and smaller nodes: 100,000 records of three fields take 22.1 MB, 35.3 before (C Lua: 16.4). Method calls are 8% faster, building and filling tables about 4%; `sort` is 0.2% slower on Linux and up to 2% on the Mac.
 - **Fixed:** an error message named a string constant that decided an `and` or `or` expression: `("x" or 1) >> 1` reported "(constant 'x')", where C Lua names no operand. A constant that passes the expression on, as in `(nil or "x")`, keeps the name of what it passes on, as before.
 - **Changed:** moonlet needs Rust 1.95 or later; it needed 1.85.
 - **Changed:** `#t` on a table with holes answers C Lua's border more often. Its two constant cases, a sequence grown by one and one removal at its end, are answered without a call. Past them it searches over the array part's allocated size, as C Lua searches over its own. On random sequences of changes, a fifth fewer answers differ from C Lua's. Any border is right by the manual. Where the answers still differ, C Lua's depends on how it sized its array part and on the table's earlier reads.

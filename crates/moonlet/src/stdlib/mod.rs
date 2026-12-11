@@ -165,7 +165,7 @@ pub(crate) fn new_lib(
     name: &str,
     funcs: &[(&'static str, Builtin)],
 ) -> Result<TableRef, RtError> {
-    let t = vm.heap.new_table(0, funcs.len())?;
+    let t = vm.heap.new_table(0, funcs.len() * 2)?;
     for (fname, f) in funcs {
         let v = vm.builtin_named(std::borrow::Cow::Owned(format!("{name}.{fname}")), *f)?;
         set_field(vm, t, fname, v)?;
