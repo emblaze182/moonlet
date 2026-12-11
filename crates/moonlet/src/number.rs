@@ -6,6 +6,7 @@
 //! the manual give them.)
 
 use crate::lexer::is_space;
+use std::fmt::Write;
 
 /// A number read from text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,29 +298,38 @@ pub(crate) fn format_g_alt(f: f64, precision: usize, alt: bool) -> String {
         return non_finite(f);
     }
     let p = precision.max(1);
-    let sci = format!("{:.*e}", p - 1, f);
-    let exp: i64 = sci
-        .rsplit_once('e')
-        .and_then(|(_, e)| e.parse().ok())
-        .unwrap_or(0);
-    if exp < p as i64 && exp >= -4 {
-        let mut fixed = format!("{:.*}", (p as i64 - 1 - exp) as usize, f);
-        if !alt {
-            strip_fraction_zeros(&mut fixed);
-        } else if !fixed.contains('.') {
-            fixed.push('.');
-        }
-        fixed
-    } else {
-        let (mantissa, _) = sci.split_once('e').unwrap_or((&sci, "0"));
-        let mut mantissa = mantissa.to_string();
-        if !alt {
-            strip_fraction_zeros(&mut mantissa);
-        } else if !mantissa.contains('.') {
-            mantissa.push('.');
-        }
-        format!("{mantissa}{}", exponent_text(exp))
+    // Style e with precision P - 1 gives the P significant digits and the
+    // exponent X. When P > X >= -4, C writes style f with precision
+    // P - (X + 1) instead, which rounds at the same digit: the same digits
+    // with the point moved. So one conversion serves both styles.
+    let (mut text, exp) = scientific(f, p - 1);
+    if !alt {
+        strip_fraction_zeros(&mut text);
     }
+    if exp < -4 || exp >= p as i64 {
+        if alt && !text.contains('.') {
+            text.push('.');
+        }
+        push_exponent(&mut text, exp);
+        return text;
+    }
+    let sign = usize::from(f.is_sign_negative());
+    if let Some(dot) = text.find('.') {
+        text.remove(dot);
+    }
+    if exp < 0 {
+        // The point, then -X - 1 zeros before the digits.
+        text.insert_str(sign, &"0.000"[..(1 - exp) as usize]);
+        return text;
+    }
+    let point = sign + exp as usize + 1;
+    while text.len() < point {
+        text.push('0');
+    }
+    if text.len() > point || alt {
+        text.insert(point, '.');
+    }
+    text
 }
 
 /// C's `%.<precision>e`.
@@ -327,14 +337,36 @@ pub(crate) fn format_e(f: f64, precision: usize, alt: bool) -> String {
     if !f.is_finite() {
         return non_finite(f);
     }
-    let sci = format!("{:.*e}", precision, f);
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exp: i64 = exp.parse().unwrap_or(0);
-    let mut mantissa = mantissa.to_string();
+    let (mut text, exp) = scientific(f, precision);
     if alt && precision == 0 {
-        mantissa.push('.');
+        text.push('.');
     }
-    format!("{mantissa}{}", exponent_text(exp))
+    push_exponent(&mut text, exp);
+    text
+}
+
+/// `f` as `d.ddd` with `precision` digits after the point, every digit
+/// exact, and its exponent apart.
+fn scientific(f: f64, precision: usize) -> (String, i64) {
+    let mut text = String::with_capacity(precision + 8);
+    // Writing to a String does not fail.
+    let _ = write!(text, "{f:.precision$e}");
+    let e = text.rfind('e').unwrap_or(text.len());
+    let exp = text[e + 1..].parse().unwrap_or(0);
+    text.truncate(e);
+    (text, exp)
+}
+
+/// The exponent as C writes it: a sign and at least two digits.
+fn push_exponent(text: &mut String, exp: i64) {
+    text.push('e');
+    text.push(if exp < 0 { '-' } else { '+' });
+    let a = exp.unsigned_abs();
+    if a >= 100 {
+        text.push(char::from(b'0' + (a / 100 % 10) as u8));
+    }
+    text.push(char::from(b'0' + (a / 10 % 10) as u8));
+    text.push(char::from(b'0' + (a % 10) as u8));
 }
 
 /// C's `%.<precision>f`.
@@ -357,11 +389,6 @@ fn non_finite(f: f64) -> String {
     } else {
         "-inf".into()
     }
-}
-
-fn exponent_text(exp: i64) -> String {
-    let sign = if exp < 0 { '-' } else { '+' };
-    format!("e{sign}{:02}", exp.unsigned_abs())
 }
 
 fn strip_fraction_zeros(text: &mut String) {
@@ -579,6 +606,190 @@ mod tests {
         assert_eq!(format_e(12345.678, 2, false), "1.23e+04");
         assert_eq!(format_f(2.5, 0, false), "2");
         assert_eq!(format_f(0.125, 2, false), "0.12");
+    }
+
+    /// The hard cases of `%g`, each text as C's printf writes it for the
+    /// same double: ties (C rounds them to even), the switch between the
+    /// two styles before and after rounding, subnormals, every digit of a
+    /// large precision, zeros, every precision from 1 to 17, and the `#`
+    /// flag.
+    #[test]
+    fn format_g_as_c_writes_it() {
+        let cases = [
+            (0.5, 1, "0.5"),
+            (1.5, 1, "2"),
+            (2.5, 1, "2"),
+            (3.5, 1, "4"),
+            (8.5, 1, "8"),
+            (0.25, 1, "0.2"),
+            (0.75, 1, "0.8"),
+            (0.125, 2, "0.12"),
+            (0.375, 2, "0.38"),
+            (123456789012345.0, 14, "1.2345678901234e+14"),
+            (2.5e-1, 1, "0.2"),
+            (9.5, 1, "1e+01"),
+            (99.5, 2, "1e+02"),
+            (0.95, 1, "0.9"),
+            (0.0001, 14, "0.0001"),
+            (0.00001, 14, "1e-05"),
+            (9.99995e-5, 5, "9.9999e-05"),
+            (9.99995e-5, 6, "9.99995e-05"),
+            (99999.5, 5, "1e+05"),
+            (99999.4, 5, "99999"),
+            (1e14, 15, "100000000000000"),
+            (1e15, 15, "1e+15"),
+            (1e15, 14, "1e+15"),
+            (999999999999999.0, 14, "1e+15"),
+            (0.000099999999999999, 14, "9.9999999999999e-05"),
+            (5e-324, 14, "4.9406564584125e-324"),
+            (5e-324, 1, "5e-324"),
+            // The largest subnormal.
+            (
+                f64::from_bits(0x000f_ffff_ffff_ffff),
+                17,
+                "2.2250738585072009e-308",
+            ),
+            (f64::MIN_POSITIVE, 17, "2.2250738585072014e-308"),
+            (1e-310, 6, "1e-310"),
+            (f64::MAX, 17, "1.7976931348623157e+308"),
+            (
+                f64::MAX,
+                400,
+                concat!(
+                    "179769313486231570814527423731704356798070567525844996598917",
+                    "476803157260780028538760589558632766878171540458953514382464",
+                    "234321326889464182768467546703537516986049910576551282076245",
+                    "490090389328944075868508455133942304583236903222948165808559",
+                    "332123348274797826204144723168738177180919299881250404026184",
+                    "124858368",
+                ),
+            ),
+            (0.1, 40, "0.1000000000000000055511151231257827021182"),
+            (1e23, 30, "99999999999999991611392"),
+            (9223372036854775808.0, 14, "9.2233720368548e+18"),
+            (
+                5e-324,
+                800,
+                concat!(
+                    "4.9406564584124654417656879286822137236505980261432476442558",
+                    "568250067550727020875186529983636163599237979656469544571773",
+                    "092665671035593979639877479601078187812630071319031140452784",
+                    "581716784898210368871863605699873072305000638740915356498438",
+                    "731247339727316961514003171538539807412623856559117102665855",
+                    "668676818703956031062493194527159149245532930545654440112748",
+                    "012970999954193198940908041656332452475714786901472678015935",
+                    "523861155013480352649347201937902681071074917033322268447533",
+                    "357208324319360923828934583680601060115061698097530783422773",
+                    "183292479049825247307763759272478746560847782037344696995336",
+                    "470179726777175851256605511991315048911014510378627381672509",
+                    "558373897335989936648099411642057026370902792427675445652290",
+                    "87538682506419718265533447265625e-324",
+                ),
+            ),
+            (0.0, 14, "0"),
+            (-0.0, 1, "-0"),
+            (-0.0, 14, "-0"),
+            (-0.0, 17, "-0"),
+            (-1.5, 14, "-1.5"),
+        ];
+        for (x, p, want) in cases {
+            assert_eq!(format_g(x, p), want, "{x:e}, precision {p}");
+        }
+        let alt = [
+            (100.0, 6, "100.000"),
+            (-0.0, 6, "-0.00000"),
+            (0.0001, 1, "0.0001"),
+            (123.0, 1, "1.e+02"),
+            (1e-5, 3, "1.00e-05"),
+            (2.5, 1, "2."),
+            (0.5, 3, "0.500"),
+            (1e100, 2, "1.0e+100"),
+            // Rounding carries 99999.5 from fixed style into e style. Some C
+            // libraries then write `1.e+05`, dropping the zeros `#` keeps;
+            // C's definition of `%g` gives these.
+            (99999.5, 5, "1.0000e+05"),
+            (0.0, 1, "0."),
+        ];
+        for (x, p, want) in alt {
+            assert_eq!(format_g_alt(x, p, true), want, "{x:e}, precision {p}, #");
+        }
+        let every = [
+            (
+                2.0 / 3.0,
+                [
+                    "0.7",
+                    "0.67",
+                    "0.667",
+                    "0.6667",
+                    "0.66667",
+                    "0.666667",
+                    "0.6666667",
+                    "0.66666667",
+                    "0.666666667",
+                    "0.6666666667",
+                    "0.66666666667",
+                    "0.666666666667",
+                    "0.6666666666667",
+                    "0.66666666666667",
+                    "0.666666666666667",
+                    "0.6666666666666666",
+                    "0.66666666666666663",
+                ],
+            ),
+            (
+                5e-324,
+                [
+                    "5e-324",
+                    "4.9e-324",
+                    "4.94e-324",
+                    "4.941e-324",
+                    "4.9407e-324",
+                    "4.94066e-324",
+                    "4.940656e-324",
+                    "4.9406565e-324",
+                    "4.94065646e-324",
+                    "4.940656458e-324",
+                    "4.9406564584e-324",
+                    "4.94065645841e-324",
+                    "4.940656458412e-324",
+                    "4.9406564584125e-324",
+                    "4.94065645841247e-324",
+                    "4.940656458412465e-324",
+                    "4.9406564584124654e-324",
+                ],
+            ),
+            (
+                123456.789,
+                [
+                    "1e+05",
+                    "1.2e+05",
+                    "1.23e+05",
+                    "1.235e+05",
+                    "1.2346e+05",
+                    "123457",
+                    "123456.8",
+                    "123456.79",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                    "123456.789",
+                ],
+            ),
+        ];
+        for (x, texts) in every {
+            for (p, want) in (1..).zip(texts) {
+                assert_eq!(format_g(x, p), want, "{x:e}, precision {p}");
+            }
+        }
+        assert_eq!(format_g(f64::INFINITY, 14), "inf");
+        assert_eq!(format_g(f64::NEG_INFINITY, 6), "-inf");
+        assert_eq!(format_g(f64::NAN, 14), "nan");
+        assert_eq!(format_g(-f64::NAN, 1), "-nan");
     }
 
     #[test]
