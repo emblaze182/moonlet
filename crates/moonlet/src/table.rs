@@ -49,6 +49,8 @@ pub(crate) struct Table {
     /// knows when a table it traces in parts must be traced again.
     pub(crate) moves: u32,
 }
+// One to a table's arena slot, so it must not grow.
+const _: () = assert!(size_of::<Table>() <= 72);
 
 /// A key as tables store it: floats with an integer value become integers.
 #[inline]
@@ -644,68 +646,78 @@ impl Table {
         Ok(())
     }
 
-    /// `#t` for the interpreter's fast path, with no call: a border in
-    /// the array part, or its end when the hash part holds nothing. None
-    /// when the hash part must be asked, which `len` does.
+    /// `#t` for the interpreter's fast path, with no call, in its two
+    /// constant cases: the array part ends in a value and the hash part
+    /// holds nothing (its length), or it ends in nil after a value (one
+    /// less: a pop). None for the rest, which `len` searches.
     #[inline(always)]
     pub(crate) fn len_hot(&self) -> Option<i64> {
         let n = self.arr.len();
         if n > 0 && self.arr[n - 1].is_nil() {
-            // A border inside the array part. As C Lua (`luaH_getn`): the
-            // slot before the last first, then a binary search.
-            if n >= 2 && !self.arr[n - 2].is_nil() {
-                return Some(n as i64 - 1);
-            }
-            let (mut lo, mut hi) = (0usize, n);
-            while hi - lo > 1 {
-                let m = (lo + hi) / 2;
-                if self.arr[m - 1].is_nil() {
-                    hi = m;
-                } else {
-                    lo = m;
-                }
-            }
-            return Some(lo as i64);
+            return (n >= 2 && !self.arr[n - 2].is_nil()).then_some(n as i64 - 1);
         }
         (self.used == 0).then_some(n as i64)
     }
 
-    /// `#t`: a border, as §3.4.7 defines it.
+    /// `#t`: a border, as §3.4.7 defines it; past the constant cases, the
+    /// one C Lua answers when the two array parts have the same size. The
+    /// search runs over the array part's capacity, which doubles as it
+    /// grows (`reserve_arr`), so it halves where C Lua's does. Each key is
+    /// read where it lives, past the array part in the hash part: the
+    /// search's ends are what they claim, and the answer is a border.
     pub(crate) fn len(&self, strings: &Arena<LuaStr>, seed: u64) -> i64 {
         if let Some(n) = self.len_hot() {
             return n;
         }
-        let n = self.arr.len();
-        if self
-            .get_hash(Value::Int(n as i64 + 1), strings, seed)
-            .is_nil()
-        {
-            return n as i64;
-        }
-        // Unbounded search in the hash part.
-        let mut lo = n as u64 + 1;
-        let mut hi = lo * 2;
-        loop {
-            if hi > i64::MAX as u64 / 2 {
-                // Pathological: fall back to a linear search.
-                let mut i = lo;
-                while !self.get_int(i as i64 + 1, strings, seed).is_nil() {
-                    i += 1;
+        // `t[k]` is not nil, for k >= 1.
+        let n = self.arr.len() as u64;
+        let present = |k: u64| match k.wrapping_sub(1) {
+            i if i < n => !self.arr[i as usize].is_nil(),
+            _ => self.used > 0 && !self.get_hash(Value::Int(k as i64), strings, seed).is_nil(),
+        };
+        let size = self.arr.capacity() as u64;
+        // A border between `lo`, present (or 0), and `hi`, absent.
+        let (mut lo, mut hi) = if size > 0 && !present(size) {
+            if size == 1 || present(size - 1) {
+                return size as i64 - 1;
+            }
+            (0, size)
+        } else {
+            // Past the array part: doubling until a key is absent.
+            let (mut lo, mut hi) = (size, size + 1);
+            while present(hi) {
+                lo = hi;
+                if hi > i64::MAX as u64 / 2 {
+                    // Pathological: a linear search.
+                    while present(lo + 1) {
+                        lo += 1;
+                    }
+                    return lo as i64;
                 }
-                return i as i64;
+                hi *= 2;
             }
-            if self.get_int(hi as i64, strings, seed).is_nil() {
-                break;
+            (lo, hi)
+        };
+        // An array part grown by doubling spans a power of two: halving a
+        // step then reaches the same midpoints as halving the range, for
+        // less.
+        if (hi - lo).is_power_of_two() {
+            let mut step = (hi - lo) / 2;
+            while step > 0 {
+                if present(lo + step) {
+                    lo += step;
+                }
+                step /= 2;
             }
-            lo = hi;
-            hi *= 2;
+            return lo as i64;
         }
         while hi - lo > 1 {
+            // No overflow: `hi` stays below 2^63.
             let m = (lo + hi) / 2;
-            if self.get_int(m as i64, strings, seed).is_nil() {
-                hi = m;
-            } else {
+            if present(m) {
                 lo = m;
+            } else {
+                hi = m;
             }
         }
         lo as i64
@@ -897,6 +909,44 @@ mod tests {
         set(&mut heap, t, Value::Int(5), Value::Nil);
         let n = len(&heap, t);
         assert!(n == 4 || n == 9, "{n}");
+    }
+
+    /// Whatever a table went through, `#t` is a border (§3.4.7): `t[n]`
+    /// present or n = 0, and `t[n + 1]` absent. Appends, removals at the
+    /// end and changes anywhere, on tables made with no room, with an
+    /// array part as a constructor makes it (its capacity then a power of
+    /// two or not), and with room in the hash part.
+    #[test]
+    fn length_is_always_a_border() {
+        let mut x: u64 = 1;
+        let mut rnd = |n: u64| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) % n
+        };
+        for case in 0..300 {
+            let mut heap = Heap::new();
+            let narr = rnd(4) as usize * 5;
+            let t = heap.new_table(narr, rnd(2) as usize * 4).unwrap();
+            for step in 0..200 {
+                let n = len(&heap, t);
+                let present = |k: i64| !get(&heap, t, Value::Int(k)).is_nil();
+                assert!(
+                    (n == 0 || present(n)) && !present(n + 1),
+                    "case {case} step {step}: {n}"
+                );
+                let (k, v) = match rnd(6) {
+                    0 | 1 => (n + 1, Value::Int(step)),
+                    2 => (n, Value::Nil),
+                    3 => (rnd(80) as i64 + 1, Value::Nil),
+                    _ => (rnd(80) as i64 + 1, Value::Int(step)),
+                };
+                if k >= 1 {
+                    set(&mut heap, t, Value::Int(k), v);
+                }
+            }
+        }
     }
 
     #[test]
