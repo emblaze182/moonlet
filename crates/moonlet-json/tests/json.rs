@@ -92,6 +92,32 @@ fn a_number_is_decoded_from_its_text() {
     assert_eq!((a, b.as_str(), c), (1.5, "float", 7));
 }
 
+/// `json.safe` reports a wrong count of arguments to `encode` and `decode`
+/// as it reports their other errors, where `cjson.safe` raises it; `json`
+/// raises it as lua-cjson does.
+#[test]
+fn the_safe_module_reports_a_wrong_count_of_arguments() {
+    let lua = state();
+    let (e, d, two): (String, String, String) = lua
+        .load(
+            "local function report(f, ...) local v, m = f(...) assert(v == nil) return m end\n\
+             return report(safe.encode), report(safe.decode), report(safe.encode, 1, 2)",
+        )
+        .eval()
+        .expect("eval");
+    let want = "bad argument #1 to '?' (expected 1 argument)";
+    assert_eq!((e.as_str(), d.as_str(), two.as_str()), (want, want, want));
+    let raised: String = lua
+        .load("return select(2, pcall(function () return json.decode() end))")
+        .set_name("=t")
+        .eval()
+        .expect("eval");
+    assert_eq!(
+        raised,
+        "t:1: bad argument #1 to 'decode' (expected 1 argument)"
+    );
+}
+
 /// A long decode is charged as it goes: the step limit ends it.
 #[test]
 fn the_step_limit_stops_a_long_decode() {

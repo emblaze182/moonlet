@@ -10,7 +10,7 @@
 set -uo pipefail
 MOONLET=${MOONLET:-/target/release/moonlet}
 files=("$@")
-[ ${#files[@]} -eq 0 ] && files=(tests/diff/*.lua tests/json/decode.lua tests/json/encode.lua)
+[ ${#files[@]} -eq 0 ] && files=(tests/diff/*.lua tests/json/decode.lua tests/json/encode.lua tests/json/safe.lua tests/json/settings.lua)
 out=$(mktemp -d)
 bad=0
 for f in "${files[@]}"; do

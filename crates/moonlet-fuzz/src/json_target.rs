@@ -1,7 +1,7 @@
 //! The `json` target: the input's bytes as a JSON text, decoded by both
 //! modules of moonlet-json and encoded again, and as steps that build a
 //! value to encode, under a memory and a step limit. A text `encode`
-//! writes must decode.
+//! writes must decode, and an indent may add only spaces and new lines.
 
 use crate::rng::Rng;
 use moonlet::{Error, Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
@@ -33,6 +33,7 @@ const SCALARS: &[&[u8]] = &[
     b"\"\\ud83d\\ude00\"",
     b"\"\\n\\t\\/\\\"\"",
     b"\"\\u0000\"",
+    b"\"[ ]{ },: \\\\\"",
     b"\"\xff\"",
 ];
 
@@ -106,23 +107,51 @@ fn value(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
     out.push(if object { b'}' } else { b']' });
 }
 
-/// Decodes `input` with both modules and encodes what comes back, then
-/// encodes the value `build` makes of it, each with both modules and with
-/// sorted keys; `Some(bytes)` if the state held more than `limit` allows.
+/// Decodes `input` with both modules and with comments allowed, and
+/// encodes what comes back, then encodes the value `build` makes of it,
+/// each with both modules and with sorted keys, without an indent and with
+/// one; `Some(bytes)` if the state held more than `limit` allows.
 pub fn run(input: &[u8], limit: usize) -> Option<usize> {
     let lua = Lua::new_with(StdLib::NONE, LuaOptions::new()).ok()?;
     lua.set_memory_limit(limit).ok()?;
     lua.set_step_limit(Some(2_000_000));
     let modules = moonlet_json::open(&lua).ok()?;
-    let sorted: Table = modules.json.get::<Function>("new").ok()?.call(()).ok()?;
-    let _ = sorted
-        .get::<Function>("encode_sort_keys")
-        .ok()?
-        .call::<Value>(true);
+    let new: Function = modules.json.get("new").ok()?;
+    let sorted: Table = new.call(()).ok()?;
+    let indented: Table = new.call(()).ok()?;
+    // The first byte says whether unsupported values are left out, and
+    // how wide the indent is.
+    let first = input.first().copied().unwrap_or(0);
+    let indent = lua
+        .create_string(" ".repeat(1 + usize::from(first >> 1 & 3) * 3))
+        .ok()?;
+    let settings = [
+        (&sorted, "encode_sort_keys", Value::Boolean(true)),
+        (
+            &sorted,
+            "encode_skip_unsupported_value_types",
+            Value::Boolean(first & 1 == 1),
+        ),
+        (&indented, "encode_sort_keys", Value::Boolean(true)),
+        (
+            &indented,
+            "encode_skip_unsupported_value_types",
+            Value::Boolean(first & 1 == 1),
+        ),
+        (&indented, "encode_indent", Value::String(indent)),
+        (&indented, "decode_allow_comment", Value::Boolean(true)),
+    ];
+    for (module, name, value) in settings {
+        module
+            .get::<Function>(name)
+            .ok()?
+            .call::<Value>(value)
+            .ok()?;
+    }
     let decode: Function = modules.json.get("decode").ok()?;
     let text = lua.create_string(input).ok()?;
     let mut values = Vec::new();
-    for module in [&modules.json, &modules.safe] {
+    for module in [&modules.json, &modules.safe, &indented] {
         if let Ok(decode) = module.get::<Function>("decode") {
             values.extend(decode.call::<Value>(text.clone()).ok());
         }
@@ -131,19 +160,49 @@ pub fn run(input: &[u8], limit: usize) -> Option<usize> {
     let steps = &input[..input.len().min(1024)];
     values.extend(build(&lua, &modules.json, steps).ok());
     for value in values {
-        for module in [&modules.json, &modules.safe, &sorted] {
-            let Ok(encode) = module.get::<Function>("encode") else {
-                continue;
+        let mut texts = Vec::new();
+        for module in [&modules.json, &modules.safe, &sorted, &indented] {
+            let text = match module.get::<Function>("encode") {
+                Ok(encode) => encode.call::<Value>(value.clone()).ok(),
+                Err(_) => None,
             };
-            if let Ok(Value::String(text)) = encode.call::<Value>(value.clone())
-                && let Err(Error::RuntimeError(m)) = decode.call::<Value>(text)
+            if let Some(Value::String(text)) = &text
+                && let Err(Error::RuntimeError(m)) = decode.call::<Value>(text.clone())
             {
                 panic!("encode wrote a text decode refuses: {m}");
             }
+            texts.push(text);
+        }
+        if let [.., Some(Value::String(plain)), Some(Value::String(laid))] = &texts[..] {
+            assert!(
+                without_layout(laid.as_bytes()) == plain.as_bytes(),
+                "the indent changed more than the layout"
+            );
         }
     }
     let used = lua.used_memory();
     (used > limit).then_some(used)
+}
+
+/// `text` without the spaces and new lines outside its strings.
+fn without_layout(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let (mut inside, mut escaped) = (false, false);
+    for &b in text {
+        if !inside && (b == b' ' || b == b'\n') {
+            continue;
+        }
+        out.push(b);
+        if !inside {
+            inside = b == b'"';
+        } else if escaped {
+            escaped = false;
+        } else {
+            escaped = b == b'\\';
+            inside = b != b'"';
+        }
+    }
+    out
 }
 
 /// A value built from the input's bytes, one step each, the low four bits
@@ -191,8 +250,9 @@ fn build(lua: &Lua, json: &Table, input: &[u8]) -> moonlet::Result<Value> {
                     b"\0\x1f\x7f",
                     b"\xff\xc3",
                     b"\xe2\x82\xac",
+                    b"[ ]{ },: \\",
                 ];
-                Value::String(lua.create_string(bytes[high % 6])?)
+                Value::String(lua.create_string(bytes[high % 7])?)
             }
             5 => {
                 let f = lua.create_function(|_, _: MultiValue| Ok(()))?;

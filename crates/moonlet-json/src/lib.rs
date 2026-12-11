@@ -18,7 +18,7 @@ mod decode;
 mod encode;
 
 use moonlet::{Buffer, Error, FromLua, Function, Lua, MultiValue, Table, Value};
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// The two modules of a state: they share `null`, `empty_array`,
@@ -57,9 +57,30 @@ struct Shared {
     empty_array_mt: Table,
 }
 
-/// The settings of one module, with lua-cjson's defaults.
-#[derive(Clone)]
+/// The settings of one module, with lua-cjson's defaults: plain values,
+/// the encoder's and the decoder's apart, so that a call copies only its
+/// own.
+#[derive(Clone, Copy)]
 struct Settings {
+    encode: EncodeSettings,
+    decode: DecodeSettings,
+    /// Stored and returned only: no buffer is kept between calls.
+    encode_keep_buffer: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            encode: EncodeSettings::default(),
+            decode: DecodeSettings::default(),
+            encode_keep_buffer: true,
+        }
+    }
+}
+
+/// What `encode` reads, each named as the function that sets it.
+#[derive(Clone, Copy)]
+struct EncodeSettings {
     /// An excessively sparse array is an object instead of an error. An
     /// array is excessively sparse when the ratio is not 0, its largest
     /// index passes the safe limit, and it is more than the ratio times
@@ -80,19 +101,15 @@ struct Settings {
     encode_skip_unsupported_value_types: bool,
     /// Object keys in the byte order of their texts.
     encode_sort_keys: bool,
-    /// Arrays and objects nested deeper are an error.
-    decode_max_depth: usize,
-    /// NaN, infinities, hexadecimal, `+` and leading zeros read.
-    decode_invalid_numbers: bool,
-    /// Decoded arrays get `array_mt`.
-    decode_array_with_array_mt: bool,
-    /// `/* */` and `//` comments read as white space.
-    decode_allow_comment: bool,
+    /// Each element on a line of its own, indented with the module's
+    /// indent string once for each table around it: on when that string
+    /// is not empty.
+    encode_indent: bool,
 }
 
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
+impl Default for EncodeSettings {
+    fn default() -> EncodeSettings {
+        EncodeSettings {
             encode_sparse_convert: false,
             encode_sparse_ratio: 2,
             encode_sparse_safe: 10,
@@ -103,6 +120,27 @@ impl Default for Settings {
             encode_escape_forward_slash: true,
             encode_skip_unsupported_value_types: false,
             encode_sort_keys: false,
+            encode_indent: false,
+        }
+    }
+}
+
+/// What `decode` reads, each named as the function that sets it.
+#[derive(Clone, Copy)]
+struct DecodeSettings {
+    /// Arrays and objects nested deeper are an error.
+    decode_max_depth: usize,
+    /// NaN, infinities, hexadecimal, `+` and leading zeros read.
+    decode_invalid_numbers: bool,
+    /// Decoded arrays get `array_mt`.
+    decode_array_with_array_mt: bool,
+    /// `/* */` and `//` comments read as white space.
+    decode_allow_comment: bool,
+}
+
+impl Default for DecodeSettings {
+    fn default() -> DecodeSettings {
+        DecodeSettings {
             decode_max_depth: 1000,
             decode_invalid_numbers: true,
             decode_array_with_array_mt: false,
@@ -113,10 +151,6 @@ impl Default for Settings {
 
 /// What `encode_invalid_numbers` makes of NaN and the infinities.
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "set from Lua with the other settings' functions")
-)]
 enum Invalid {
     /// An error.
     Refuse,
@@ -130,10 +164,13 @@ enum Invalid {
 struct Module {
     /// Copied when a call starts: a setting changed while it runs, from a
     /// `__len` or a finalizer, waits for the next call.
-    settings: RefCell<Settings>,
+    settings: Cell<Settings>,
     /// Reports errors instead of raising them.
     safe: bool,
     shared: Rc<Shared>,
+    /// The indent string at index 1, when there is one: held in the state,
+    /// where its bytes count as the state's memory.
+    indent: Table,
 }
 
 /// A function value that is an error to call, as `null` is.
@@ -145,11 +182,12 @@ fn refuse_call(lua: &Lua, message: &'static str) -> moonlet::Result<Function> {
 
 fn module(lua: &Lua, shared: &Rc<Shared>, safe: bool) -> moonlet::Result<Table> {
     let m = Rc::new(Module {
-        settings: RefCell::new(Settings::default()),
+        settings: Cell::new(Settings::default()),
         safe,
         shared: shared.clone(),
+        indent: lua.create_table()?,
     });
-    let t = lua.create_table_with_capacity(0, 16)?;
+    let t = lua.create_table_with_capacity(0, 32)?;
     t.raw_set("_NAME", "json")?;
     t.raw_set("_VERSION", env!("CARGO_PKG_VERSION"))?;
     t.raw_set("null", &shared.null)?;
@@ -161,10 +199,54 @@ fn module(lua: &Lua, shared: &Rc<Shared>, safe: bool) -> moonlet::Result<Table> 
         "new",
         lua.create_function(move |lua, _: MultiValue| module(lua, &shared, safe))?,
     )?;
-    t.raw_set(
-        "encode_sort_keys",
-        flag_setting(lua, &m, |s| &mut s.encode_sort_keys)?,
-    )?;
+    let flags: [(&str, Field<bool>); 8] = [
+        ("encode_keep_buffer", |s| &mut s.encode_keep_buffer),
+        ("encode_empty_table_as_object", |s| {
+            &mut s.encode.encode_empty_table_as_object
+        }),
+        ("encode_escape_forward_slash", |s| {
+            &mut s.encode.encode_escape_forward_slash
+        }),
+        ("encode_skip_unsupported_value_types", |s| {
+            &mut s.encode.encode_skip_unsupported_value_types
+        }),
+        ("encode_sort_keys", |s| &mut s.encode.encode_sort_keys),
+        ("decode_invalid_numbers", |s| {
+            &mut s.decode.decode_invalid_numbers
+        }),
+        ("decode_array_with_array_mt", |s| {
+            &mut s.decode.decode_array_with_array_mt
+        }),
+        ("decode_allow_comment", |s| {
+            &mut s.decode.decode_allow_comment
+        }),
+    ];
+    for (name, field) in flags {
+        t.raw_set(name, flag_setting(lua, &m, field)?)?;
+    }
+    let integers: [(&str, Field<usize>, i64); 3] = [
+        (
+            "encode_max_depth",
+            |s| &mut s.encode.encode_max_depth,
+            MAX_INT,
+        ),
+        (
+            "decode_max_depth",
+            |s| &mut s.decode.decode_max_depth,
+            MAX_INT,
+        ),
+        (
+            "encode_number_precision",
+            |s| &mut s.encode.encode_number_precision,
+            16,
+        ),
+    ];
+    for (name, field, max) in integers {
+        t.raw_set(name, integer_setting(lua, &m, field, max)?)?;
+    }
+    t.raw_set("encode_invalid_numbers", invalid_numbers_setting(lua, &m)?)?;
+    t.raw_set("encode_sparse_array", sparse_setting(lua, &m)?)?;
+    t.raw_set("encode_indent", indent_setting(lua, &m)?)?;
     let e = m.clone();
     t.raw_set(
         "encode",
@@ -181,36 +263,174 @@ fn module(lua: &Lua, shared: &Rc<Shared>, safe: bool) -> moonlet::Result<Table> 
     Ok(t)
 }
 
+/// Where a setting function finds its setting.
+type Field<T> = fn(&mut Settings) -> &mut T;
+
+/// The largest integer setting, as lua-cjson takes them.
+const MAX_INT: i64 = 2147483647;
+
 /// A setting function for a flag: `true`, `false`, "on" or "off" sets it,
 /// nil or nothing keeps it; it returns the flag. A bad argument raises in
 /// both modules, as in lua-cjson.
-fn flag_setting(
+fn flag_setting(lua: &Lua, m: &Rc<Module>, field: Field<bool>) -> moonlet::Result<Function> {
+    let m = m.clone();
+    lua.create_function(move |lua, args: MultiValue| {
+        at_most(&args, 1)?;
+        let new = flag(lua, args.first(), 1)?;
+        Ok(change(&m, field, new))
+    })
+}
+
+/// A setting function for an integer from 1 to `max`, read as Lua reads
+/// an integer argument; it returns the setting.
+fn integer_setting(
     lua: &Lua,
     m: &Rc<Module>,
-    field: fn(&mut Settings) -> &mut bool,
+    field: Field<usize>,
+    max: i64,
 ) -> moonlet::Result<Function> {
     let m = m.clone();
     lua.create_function(move |lua, args: MultiValue| {
-        let mut settings = m.settings.borrow_mut();
-        let flag = field(&mut settings);
-        match args.as_slice() {
-            [] | [Value::Nil] => {}
-            [Value::Boolean(b)] => *flag = *b,
-            [Value::String(s)] if s == "on" => *flag = true,
-            [Value::String(s)] if s == "off" => *flag = false,
-            [v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))] => {
+        at_most(&args, 1)?;
+        let new = integer(lua, args.first(), 1, (1, max))?;
+        Ok(change(&m, field, new.map(|i| i as usize)) as i64)
+    })
+}
+
+/// `encode_invalid_numbers`: a flag, or "null" to write them as `null`.
+fn invalid_numbers_setting(lua: &Lua, m: &Rc<Module>) -> moonlet::Result<Function> {
+    let m = m.clone();
+    lua.create_function(move |lua, args: MultiValue| {
+        at_most(&args, 1)?;
+        let new = match args.first() {
+            Some(Value::String(s)) if s == "null" => Some(Invalid::Null),
+            v => flag(lua, v, 1)?.map(|on| if on { Invalid::Write } else { Invalid::Refuse }),
+        };
+        Ok(
+            match change(&m, |s| &mut s.encode.encode_invalid_numbers, new) {
+                Invalid::Refuse => Value::Boolean(false),
+                Invalid::Write => Value::Boolean(true),
+                Invalid::Null => Value::String(lua.create_string("null")?),
+            },
+        )
+    })
+}
+
+/// `encode_sparse_array([convert[, ratio[, safe]]])`: each changed only
+/// when given; it returns all three.
+fn sparse_setting(lua: &Lua, m: &Rc<Module>) -> moonlet::Result<Function> {
+    let m = m.clone();
+    lua.create_function(move |lua, args: MultiValue| {
+        at_most(&args, 3)?;
+        let convert = flag(lua, args.first(), 1)?;
+        let ratio = integer(lua, args.get(1), 2, (0, MAX_INT))?;
+        let safe = integer(lua, args.get(2), 3, (0, MAX_INT))?;
+        let convert = change(&m, |s| &mut s.encode.encode_sparse_convert, convert);
+        let ratio = ratio.map(|i| i as u32);
+        let ratio = change(&m, |s| &mut s.encode.encode_sparse_ratio, ratio);
+        let safe = safe.map(|i| i as u32);
+        let safe = change(&m, |s| &mut s.encode.encode_sparse_safe, safe);
+        Ok((convert, i64::from(ratio), i64::from(safe)))
+    })
+}
+
+/// `encode_indent([indent])`: a string, or a number as its text; it
+/// returns the indent.
+fn indent_setting(lua: &Lua, m: &Rc<Module>) -> moonlet::Result<Function> {
+    let m = m.clone();
+    lua.create_function(move |lua, args: MultiValue| {
+        at_most(&args, 1)?;
+        match args.first() {
+            None | Some(Value::Nil) => {}
+            Some(v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => {
                 let text = moonlet::String::from_lua(v.clone(), lua)?;
-                let option = format!("invalid option '{}'", text.to_string_lossy());
-                return Err(bad_argument(1, option));
+                let on = !text.as_bytes().is_empty();
+                m.indent.raw_set(1, on.then_some(text))?;
+                change(&m, |s| &mut s.encode.encode_indent, Some(on));
             }
-            [v] => {
+            Some(v) => {
                 let expected = format!("string expected, got {}", v.type_name());
                 return Err(bad_argument(1, expected));
             }
-            _ => return Err(bad_argument(2, "found too many arguments".into())),
         }
-        Ok(*flag)
+        match m.indent.raw_get(1)? {
+            Some(text) => Ok(text),
+            None => lua.create_string(""),
+        }
     })
+}
+
+/// Sets the setting `field` to `new`, when given; returns the setting.
+fn change<T: Copy>(m: &Module, field: Field<T>, new: Option<T>) -> T {
+    let mut settings = m.settings.get();
+    let setting = field(&mut settings);
+    *setting = new.unwrap_or(*setting);
+    let now = *setting;
+    m.settings.set(settings);
+    now
+}
+
+/// Refuses more than `max` arguments, at the first one too many, nil or
+/// not, as lua-cjson does.
+fn at_most(args: &[Value], max: usize) -> moonlet::Result<()> {
+    if args.len() > max {
+        return Err(bad_argument(max + 1, "found too many arguments".into()));
+    }
+    Ok(())
+}
+
+/// A flag argument at `pos`: `true`, `false`, "on" or "off"; None for nil
+/// or none. A number is an option by its text, as in lua-cjson.
+fn flag(lua: &Lua, arg: Option<&Value>, pos: usize) -> moonlet::Result<Option<bool>> {
+    let text = match arg {
+        None | Some(Value::Nil) => return Ok(None),
+        Some(Value::Boolean(b)) => return Ok(Some(*b)),
+        Some(v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => {
+            moonlet::String::from_lua(v.clone(), lua)?
+        }
+        Some(v) => {
+            let expected = format!("string expected, got {}", v.type_name());
+            return Err(bad_argument(pos, expected));
+        }
+    };
+    match text.as_bytes() {
+        b"on" => Ok(Some(true)),
+        b"off" => Ok(Some(false)),
+        _ => {
+            let option = format!("invalid option '{}'", text.to_string_lossy());
+            Err(bad_argument(pos, option))
+        }
+    }
+}
+
+/// An integer argument at `pos`, read as Lua reads one (a numeric string
+/// too), within `range`; None for nil or none. A value out of range is
+/// refused as argument 1 wherever it is, as lua-cjson refuses it.
+fn integer(
+    lua: &Lua,
+    arg: Option<&Value>,
+    pos: usize,
+    (min, max): (i64, i64),
+) -> moonlet::Result<Option<i64>> {
+    let Some(v) = arg.filter(|v| !v.is_nil()) else {
+        return Ok(None);
+    };
+    let n = match i64::from_lua(v.clone(), lua) {
+        Ok(n) => n,
+        Err(_) if f64::from_lua(v.clone(), lua).is_ok() => {
+            let message = "number has no integer representation";
+            return Err(bad_argument(pos, message.into()));
+        }
+        Err(_) => {
+            let expected = format!("number expected, got {}", v.type_name());
+            return Err(bad_argument(pos, expected));
+        }
+    };
+    if n < min || n > max {
+        let range = format!("expected integer between {min} and {max}");
+        return Err(bad_argument(1, range));
+    }
+    Ok(Some(n))
 }
 
 fn bad_argument(pos: usize, message: String) -> Error {
@@ -225,8 +445,14 @@ fn encode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
     let [value] = args else {
         return Err(Fail::Arg(1, "expected 1 argument".into()));
     };
-    let settings = m.settings.borrow().clone();
-    let text = encode::encode(lua, value.clone(), &settings, &m.shared)?;
+    let settings = m.settings.get().encode;
+    let text = if settings.encode_indent {
+        // The indent string, held for the call.
+        let indent: moonlet::String = m.indent.raw_get(1)?;
+        encode::encode(lua, value.clone(), &settings, indent.as_bytes(), &m.shared)?
+    } else {
+        encode::encode(lua, value.clone(), &settings, b"", &m.shared)?
+    };
     Ok(Value::String(text))
 }
 
@@ -247,8 +473,8 @@ fn decode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
             ));
         }
     };
-    let settings = m.settings.borrow().clone();
-    decode::decode(lua, text.as_bytes(), &settings, &m.shared)
+    let settings = m.settings.get().decode;
+    decode::decode(lua, text.as_bytes(), settings, &m.shared)
 }
 
 /// Why a call failed.

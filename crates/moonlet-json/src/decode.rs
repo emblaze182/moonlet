@@ -5,7 +5,7 @@
 //! their values come. No recursion: the open arrays and objects are a
 //! stack.
 
-use crate::{Fail, HANDLE_ROOT, STRING_COPY, Settings, Shared, Weight};
+use crate::{DecodeSettings, Fail, HANDLE_ROOT, STRING_COPY, Shared, Weight};
 use moonlet::{Buffer, Lua, Table, Value};
 
 /// A token, as lua-cjson names it in its messages; `Bad` is text that is
@@ -94,7 +94,7 @@ const TOKENS_PER_CHARGE: u64 = 1024;
 pub(crate) fn decode(
     lua: &Lua,
     text: &[u8],
-    settings: &Settings,
+    settings: DecodeSettings,
     shared: &Shared,
 ) -> Result<Value, Fail> {
     if text.len() >= 2 && (text[0] == 0 || text[1] == 0) {
@@ -247,7 +247,11 @@ struct Counting {
 /// passes the depth limit, as the decode does. The counts are exact for a
 /// text that decodes; for one that does not, they only size tables the
 /// decode never finishes.
-fn count_elements(text: &[u8], settings: &Settings, weight: &mut Weight) -> Result<Vec<u32>, Fail> {
+fn count_elements(
+    text: &[u8],
+    settings: DecodeSettings,
+    weight: &mut Weight,
+) -> Result<Vec<u32>, Fail> {
     let mut counts: Vec<u32> = Vec::new();
     let mut open: Vec<Counting> = Vec::new();
     let (mut i, mut held) = (0, 0);
@@ -350,8 +354,26 @@ fn comment(s: &[u8]) -> Option<(usize, bool)> {
 }
 
 /// Where the first `"` or `\` of `s` is: the end of a string or an escape.
+/// Eight bytes a step: a byte at a time, the loop's cost hangs on where
+/// it is placed.
 fn quote_or_backslash(s: &[u8]) -> Option<usize> {
-    s.iter().position(|&b| b == b'"' || b == b'\\')
+    let (words, rest) = s.as_chunks::<8>();
+    for (n, word) in words.iter().enumerate() {
+        let w = u64::from_le_bytes(*word);
+        let found = zero_bytes(w ^ u64::from_le_bytes([b'"'; 8]))
+            | zero_bytes(w ^ u64::from_le_bytes([b'\\'; 8]));
+        if found != 0 {
+            return Some(n * 8 + found.trailing_zeros() as usize / 8);
+        }
+    }
+    let at = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+    Some(words.len() * 8 + at)
+}
+
+/// The high bit of each zero byte of `w`, and perhaps of bytes above one:
+/// a borrow only travels up, so the lowest bit set is exact.
+fn zero_bytes(w: u64) -> u64 {
+    w.wrapping_sub(u64::from_le_bytes([1; 8])) & !w & u64::from_le_bytes([0x80; 8])
 }
 
 /// Reads the text token by token.
@@ -360,7 +382,7 @@ struct Lexer<'a> {
     text: &'a [u8],
     /// The next byte to read.
     pos: usize,
-    settings: &'a Settings,
+    settings: DecodeSettings,
     /// The value of the last string, number or boolean read.
     scalar: Value,
     /// A string with escapes, as it is decoded.
@@ -724,12 +746,12 @@ fn scale(m: u64, sticky: bool, e: i64) -> f64 {
     f64::from_bits(field + kept + u64::from(up))
 }
 
-/// The settings no function changes yet, against what lua-cjson does with
-/// them; and the stacks, which need no Rust stack and count their memory.
+/// The settings, against what lua-cjson does with them; and the stacks,
+/// which need no Rust stack and count their memory.
 #[cfg(test)]
 mod tests {
-    use super::{count_elements, decode};
-    use crate::{Fail, Settings, Weight, test_shared as shared};
+    use super::{count_elements, decode, quote_or_backslash};
+    use crate::{DecodeSettings, Fail, Weight, test_shared as shared};
     use moonlet::{Error, Function, Lua};
 
     /// Shows a value as tests/json/decode.lua does, `mt` marking `array_mt`.
@@ -754,7 +776,7 @@ mod tests {
         return show"#;
 
     /// Each text decoded with `settings`, shown, or "E" and the message.
-    fn check(settings: &Settings, cases: &[(&str, &str)]) {
+    fn check(settings: DecodeSettings, cases: &[(&str, &str)]) {
         let lua = Lua::new();
         let shared = shared(&lua);
         let show: Function = lua
@@ -773,11 +795,36 @@ mod tests {
 
     const VALUE: &str = "E Expected value but found";
 
+    /// The search a word at a time finds what a byte at a time finds: the
+    /// two bytes it looks for, their neighbours, the two with the high bit
+    /// set, and zero bytes, at every place in and across words.
+    #[test]
+    fn quote_or_backslash_by_words() {
+        let bytes = [
+            b'"', b'\\', b'!', b'#', b'[', b']', 0xa2, 0xdc, 0, 1, 0x80, 0xff, b'a',
+        ];
+        let mut state: u32 = 1;
+        for len in 0..40 {
+            for _ in 0..200 {
+                let text: Vec<u8> = (0..len)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        // Mostly plain bytes, so that runs pass whole words.
+                        let pick = (state >> 16) as usize % (bytes.len() * 4);
+                        bytes.get(pick).copied().unwrap_or(b'a')
+                    })
+                    .collect();
+                let want = text.iter().position(|&b| b == b'"' || b == b'\\');
+                assert_eq!(quote_or_backslash(&text), want, "{text:?}");
+            }
+        }
+    }
+
     #[test]
     fn strict_numbers() {
-        let strict = Settings {
+        let strict = DecodeSettings {
             decode_invalid_numbers: false,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         let bad_number = format!("{VALUE} invalid number at character 1");
         let bad_token = format!("{VALUE} invalid token at character 1");
@@ -814,17 +861,17 @@ mod tests {
         for text in [".5", "Infinity", "NaN", "+1"] {
             cases.push((text, bad_token.as_str()));
         }
-        check(&strict, &cases);
+        check(strict, &cases);
     }
 
     #[test]
     fn comments() {
-        let comments = Settings {
+        let comments = DecodeSettings {
             decode_allow_comment: true,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         check(
-            &comments,
+            comments,
             &[
                 ("/**/1", "1"),
                 ("1/**/", "1"),
@@ -865,12 +912,12 @@ mod tests {
 
     #[test]
     fn arrays_with_array_mt() {
-        let marked = Settings {
+        let marked = DecodeSettings {
             decode_array_with_array_mt: true,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         check(
-            &marked,
+            marked,
             &[
                 ("[]", "mt{}"),
                 ("{}", "{}"),
@@ -882,12 +929,12 @@ mod tests {
 
     #[test]
     fn depth_limit() {
-        let shallow = Settings {
+        let shallow = DecodeSettings {
             decode_max_depth: 2,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         check(
-            &shallow,
+            shallow,
             &[
                 ("[[]]", "{1={}}"),
                 (
@@ -910,12 +957,12 @@ mod tests {
             .stack_size(128 << 10)
             .spawn(|| {
                 let lua = Lua::new();
-                let settings = Settings {
+                let settings = DecodeSettings {
                     decode_max_depth: 1 << 31,
-                    ..Settings::default()
+                    ..DecodeSettings::default()
                 };
                 let text = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
-                decode(&lua, text.as_bytes(), &settings, &shared(&lua)).is_ok()
+                decode(&lua, text.as_bytes(), settings, &shared(&lua)).is_ok()
             })
             .expect("thread");
         assert!(deep.join().expect("joined"));
@@ -929,12 +976,12 @@ mod tests {
         let lua = Lua::new();
         lua.set_memory_limit(lua.used_memory() + (1 << 20))
             .expect("limit");
-        let settings = Settings {
+        let settings = DecodeSettings {
             decode_max_depth: 1 << 31,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         let text = "[".repeat(1 << 20);
-        let r = decode(&lua, text.as_bytes(), &settings, &shared(&lua));
+        let r = decode(&lua, text.as_bytes(), settings, &shared(&lua));
         assert!(matches!(r, Err(Fail::Lua(Error::MemoryError(_)))));
     }
 
@@ -947,7 +994,12 @@ mod tests {
         lua.set_memory_limit(lua.used_memory() + (1 << 20))
             .expect("limit");
         let text = "[".repeat(1 << 20);
-        let r = decode(&lua, text.as_bytes(), &Settings::default(), &shared(&lua));
+        let r = decode(
+            &lua,
+            text.as_bytes(),
+            DecodeSettings::default(),
+            &shared(&lua),
+        );
         let Err(Fail::Text(m)) = r else {
             panic!("not the depth error");
         };
@@ -963,9 +1015,9 @@ mod tests {
     #[test]
     fn the_first_pass_counts_elements() {
         let lua = Lua::new();
-        let comments = Settings {
+        let comments = DecodeSettings {
             decode_allow_comment: true,
-            ..Settings::default()
+            ..DecodeSettings::default()
         };
         for (text, want) in [
             ("[]", vec![0]),
@@ -980,7 +1032,7 @@ mod tests {
             ("[[1,2", vec![0, 0]),
         ] {
             let mut weight = Weight::new(&lua).expect("weight");
-            let counts = count_elements(text.as_bytes(), &comments, &mut weight);
+            let counts = count_elements(text.as_bytes(), comments, &mut weight);
             assert_eq!(counts.ok(), Some(want), "{text}");
         }
     }

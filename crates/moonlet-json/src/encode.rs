@@ -10,8 +10,12 @@
 //! before any error inside it, and a `__len` inside it does not run. So
 //! before an error is raised and before Lua code runs, the tables still
 //! walked by their pairs are classified first (`Encoder::settle`).
+//!
+//! With an indent, the text is written without one first and then laid
+//! out again (`Encoder::laid_out`), so that writing without one, the usual
+//! case, pays nothing for it per element.
 
-use crate::{Fail, HANDLE_ROOT, Invalid, STRING_COPY, Settings, Shared, Weight};
+use crate::{EncodeSettings, Fail, HANDLE_ROOT, Invalid, STRING_COPY, Shared, Weight};
 use moonlet::number::format_g;
 use moonlet::{Buffer, Error, FromLua, Lua, MultiValue, Table, TablePairs, Value};
 
@@ -25,6 +29,9 @@ struct Frame {
     start: usize,
     /// Nothing written in it yet, not even its bracket.
     empty: bool,
+    /// An element was left out. With an indent, lua-cjson closes a table
+    /// that has elements on a line of its own, even when it wrote none.
+    skipped: bool,
     walk: Walk,
 }
 
@@ -101,11 +108,12 @@ const VALUES_PER_CHARGE: u64 = 1024;
 
 const SPARSE: &str = "Cannot serialise table: excessively sparse array";
 
-/// The JSON text of `value`.
+/// The JSON text of `value`; with an `indent`, on several lines.
 pub(crate) fn encode(
     lua: &Lua,
     value: Value,
-    settings: &Settings,
+    settings: &EncodeSettings,
+    indent: &[u8],
     shared: &Shared,
 ) -> Result<moonlet::String, Fail> {
     let mut e = Encoder {
@@ -139,6 +147,9 @@ pub(crate) fn encode(
         }
     }
     lua.charge_steps(e.values % VALUES_PER_CHARGE)?;
+    if !indent.is_empty() {
+        return e.laid_out(indent);
+    }
     if e.out.is_empty() {
         return Ok(lua.create_string(&e.pending)?);
     }
@@ -148,7 +159,7 @@ pub(crate) fn encode(
 
 struct Encoder<'a> {
     lua: &'a Lua,
-    settings: &'a Settings,
+    settings: &'a EncodeSettings,
     shared: &'a Shared,
     /// The text before `pending`'s, once it passes `RUN` bytes.
     out: Buffer,
@@ -201,6 +212,7 @@ impl Encoder<'_> {
             self.truncate(mark);
             if let Some(f) = self.stack.last_mut() {
                 f.empty = was_empty;
+                f.skipped = true;
             }
             return Ok(());
         }
@@ -232,6 +244,73 @@ impl Encoder<'_> {
         };
         top.empty = false;
         self.write(mark)
+    }
+
+    /// The text written, laid out again with `indent` as lua-cjson lays
+    /// it out: each element and each closing bracket of a table with
+    /// elements on a line of its own, a space after each colon, empty
+    /// tables as they are.
+    fn laid_out(&mut self, indent: &[u8]) -> Result<moonlet::String, Fail> {
+        // The text without an indent stays counted while it is laid out.
+        self.flush(&[])?;
+        let compact = std::mem::replace(&mut self.out, self.lua.create_buffer()?);
+        let mut depth = 0;
+        let mut rest = compact.as_bytes();
+        while let [b, after @ ..] = rest {
+            rest = after;
+            match (*b, rest) {
+                (b'"', _) => {
+                    // To the closing quote: one after a backslash is escaped.
+                    let mut escaped = false;
+                    let end = rest.iter().position(|&c| {
+                        let closing = c == b'"' && !escaped;
+                        escaped = c == b'\\' && !escaped;
+                        closing
+                    });
+                    let end = end.map_or(rest.len(), |at| at + 1);
+                    self.write(b"\"")?;
+                    self.write(&rest[..end])?;
+                    rest = &rest[end..];
+                }
+                (b'[' | b'{', [close @ (b']' | b'}'), after @ ..]) => {
+                    self.write(&[*b, *close])?;
+                    rest = after;
+                }
+                (b'[' | b'{', [b' ', close, after @ ..]) => {
+                    self.indented(&[*b], depth, &[*close], indent)?;
+                    rest = after;
+                }
+                (b'[' | b'{', _) => {
+                    depth += 1;
+                    self.indented(&[*b], depth, b"", indent)?;
+                }
+                (b']' | b'}', _) => {
+                    depth = depth.saturating_sub(1);
+                    self.indented(b"", depth, &[*b], indent)?;
+                }
+                (b',', _) => self.indented(b",", depth, b"", indent)?,
+                (b':', _) => self.write(b": ")?,
+                _ => self.write(&[*b])?,
+            }
+        }
+        self.flush(&[])?;
+        Ok(self.out.take_string()?)
+    }
+
+    /// `before`, a new line indented `depth` times, and `after`.
+    fn indented(
+        &mut self,
+        before: &[u8],
+        depth: usize,
+        after: &[u8],
+        indent: &[u8],
+    ) -> Result<(), Fail> {
+        self.write(before)?;
+        self.write(b"\n")?;
+        for _ in 0..depth {
+            self.write(indent)?;
+        }
+        self.write(after)
     }
 
     /// An object's key and its colon.
@@ -329,6 +408,7 @@ impl Encoder<'_> {
             table,
             start: self.len(),
             empty: true,
+            skipped: false,
             walk,
         });
         self.weigh(0)?;
@@ -448,6 +528,10 @@ impl Encoder<'_> {
         let text: &[u8] = match (f.empty, &f.walk) {
             (false, w) if w.object() => b"}",
             (false, _) => b"]",
+            // Its elements all left out: `laid_out` keeps its brackets on
+            // two lines. Marked by a space, the only one outside strings.
+            (true, w) if f.skipped && self.settings.encode_indent && w.object() => b"{ }",
+            (true, _) if f.skipped && self.settings.encode_indent => b"[ ]",
             (true, w) if w.object() => b"{}",
             // A table without a single pair.
             (true, Walk::Pairs { next: 1, .. }) if self.settings.encode_empty_table_as_object => {
@@ -516,6 +600,7 @@ impl Encoder<'_> {
         self.truncate(self.stack[at].start);
         let f = &mut self.stack[at];
         f.empty = true;
+        f.skipped = false;
         f.walk = Walk::Object {
             pairs: f.table.pairs(),
         };
@@ -796,17 +881,17 @@ fn call_len(lua: &Lua, field: &Value, table: &Table, twice: bool) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::encode;
-    use crate::{Fail, Invalid, Settings, test_shared};
+    use crate::{EncodeSettings, Fail, Invalid, test_shared};
     use moonlet::{Error, Lua, Value};
 
     /// Each Lua expression encoded with `settings`: the text, or "E" and
     /// the message. Every expected text is lua-cjson's.
-    fn check(settings: &Settings, cases: &[(&str, &str)]) {
+    fn check(settings: &EncodeSettings, cases: &[(&str, &str)]) {
         let lua = Lua::new();
         let shared = test_shared(&lua);
         for (expr, want) in cases {
             let v: Value = lua.load(format!("return {expr}")).eval().expect(expr);
-            let got = match encode(&lua, v, settings, &shared) {
+            let got = match encode(&lua, v, settings, b"", &shared) {
                 Ok(text) => String::from_utf8_lossy(text.as_bytes()).into_owned(),
                 Err(Fail::Text(m)) => format!("E {m}"),
                 Err(_) => "E other".into(),
@@ -820,9 +905,9 @@ mod tests {
 
     #[test]
     fn invalid_numbers_written_or_null() {
-        let mut s = Settings {
+        let mut s = EncodeSettings {
             encode_invalid_numbers: Invalid::Write,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -850,9 +935,9 @@ mod tests {
 
     #[test]
     fn unsupported_values_skipped() {
-        let mut s = Settings {
+        let mut s = EncodeSettings {
             encode_skip_unsupported_value_types: true,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -887,9 +972,9 @@ mod tests {
 
     #[test]
     fn sparse_settings() {
-        let mut s = Settings {
+        let mut s = EncodeSettings {
             encode_sparse_convert: true,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -908,10 +993,10 @@ mod tests {
 
     #[test]
     fn empty_tables_slashes_precision_depth() {
-        let s = Settings {
+        let s = EncodeSettings {
             encode_empty_table_as_object: false,
             encode_escape_forward_slash: false,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -921,9 +1006,9 @@ mod tests {
                 ("'a/b'", r#""a/b""#),
             ],
         );
-        let s = Settings {
+        let s = EncodeSettings {
             encode_max_depth: 2,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -940,9 +1025,9 @@ mod tests {
                 "[0.1,0.3333333333333333,100,123456789,9.223372036854776e+18]",
             ),
         ] {
-            let s = Settings {
+            let s = EncodeSettings {
                 encode_number_precision: precision,
-                ..Settings::default()
+                ..EncodeSettings::default()
             };
             check(&s, &[(numbers, want)]);
         }
@@ -950,9 +1035,9 @@ mod tests {
 
     #[test]
     fn sorted_keys() {
-        let s = Settings {
+        let s = EncodeSettings {
             encode_sort_keys: true,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         check(
             &s,
@@ -995,12 +1080,12 @@ mod tests {
             .expect("deep");
         lua.set_memory_limit(lua.used_memory() + (1 << 20))
             .expect("limit");
-        let settings = Settings {
+        let settings = EncodeSettings {
             encode_max_depth: usize::MAX,
-            ..Settings::default()
+            ..EncodeSettings::default()
         };
         let shared = test_shared(&lua);
-        let r = encode(&lua, deep, &settings, &shared);
+        let r = encode(&lua, deep, &settings, b"", &shared);
         assert!(matches!(r, Err(Fail::Lua(Error::MemoryError(_)))));
     }
 }
