@@ -446,7 +446,10 @@ pub(crate) struct Native {
     /// like): as many as C Lua's function has, so the state moonlet keeps
     /// where C Lua keeps none stays out of sight.
     pub shown: u8,
-    /// Its name for messages: qualified (`string.rep`) for a library's.
+    /// Its name, qualified (`string.rep`) for a library's: read only by
+    /// the fuzzer's coverage. Messages and tracebacks find a function in
+    /// the loaded modules, as C Lua does.
+    #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
     pub name: std::borrow::Cow<'static, str>,
 }
 

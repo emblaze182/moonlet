@@ -88,7 +88,7 @@ impl Node {
 
 /// What passing over an empty slot counts as, in bytes read (see
 /// `Arena::work`): 64 slots a step.
-const SLOT_WORK: usize = 16;
+pub(crate) const SLOT_WORK: usize = 16;
 
 const EMPTY: Node = Node {
     val: Value::Nil,

@@ -16,7 +16,7 @@ Like the engine, it needs Rust 1.95 or later and has no other dependency, no bui
 
 `moonlet_json::open` makes the two modules of a state at once: `json`, which raises its errors as lua-cjson's `cjson` does, and `json.safe`, which reports them as `nil` and a message, as `cjson.safe` does. Made together, they share `json.null` and the other values a script compares with, so a value one decodes is recognised by the other.
 
-moonlet has no `require`. Set the modules as globals, or give scripts a `require` that returns them:
+moonlet has no `require`. Set the modules as globals, or give scripts a `require` that returns them. Either way, put them in `lua.loaded()` too, the table C Lua's `require` keeps its modules in: a function called with no name, through `pcall` say, is then named after its module in a bad argument's message and in a traceback, `'json.decode'`, as in C Lua.
 
 ```rust
 use moonlet::{Error, Lua, Table, Value};
@@ -24,17 +24,19 @@ use moonlet::{Error, Lua, Table, Value};
 fn main() -> moonlet::Result<()> {
     let lua = Lua::new();
     let modules = moonlet_json::open(&lua)?;
+    let loaded: Table = lua.loaded()?;
+    loaded.set("json", &modules.json)?;
+    loaded.set("json.safe", &modules.safe)?;
 
     // As a global:
     lua.globals().set("json", &modules.json)?;
     let n: i64 = lua.load(r#"return json.decode('{"a": [1, 2, 3]}').a[3]"#).eval()?;
     assert_eq!(n, 3);
+    let shown: String = lua.load("return select(2, pcall(json.decode))").eval()?;
+    assert_eq!(shown, "bad argument #1 to 'json.decode' (expected 1 argument)");
 
     // Through a `require` of the host's own, as scripts written for
     // lua-cjson load it:
-    let loaded: Table = lua.create_table()?;
-    loaded.set("json", &modules.json)?;
-    loaded.set("json.safe", &modules.safe)?;
     let require = lua.create_function(move |_, name: String| {
         match loaded.get::<Value>(name.as_str())? {
             Value::Nil => Err(Error::RuntimeError(format!("module '{name}' not found"))),

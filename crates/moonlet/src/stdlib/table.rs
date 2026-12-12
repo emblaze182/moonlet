@@ -248,12 +248,12 @@ fn lib_arg_message(vm: &Vm, i: i64, msg: &str) -> String {
     match vm.lib_frames() {
         Some((wrapper, caller)) => {
             let own = match vm.stack.get(vm.frames[wrapper].func) {
-                Some(Value::Native(n)) => vm.heap.native(*n).name.to_string(),
-                _ => "?".to_string(),
+                Some(Value::Native(n)) => Some(*n),
+                _ => None,
             };
             vm.arg_message(
                 vm.call_site_name_at(caller),
-                &own,
+                own,
                 (i - 1).max(0) as usize,
                 msg,
             )

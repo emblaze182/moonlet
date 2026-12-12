@@ -93,7 +93,7 @@ fn main() -> moonlet::Result<()> {
 }
 ```
 
-A host function called with no name, such as an argument passed along or a table's field reached through a local, shows as `'?'` in a bad argument's message: C Lua searches its loaded modules for a name, and moonlet does not.
+A host function called with no name, such as an argument passed along or through `pcall`, is named as C Lua names one: where it is found among the loaded modules (`Lua::loaded()`), `'text.words'` for the field `words` of a module loaded as `text`, and a global function by its name. Found nowhere, it is `'?'`. The search runs only when such a message or a traceback is made, and its work counts against the step limit.
 
 If the error is not caught, the call from the host ends with it:
 - an error the host function returned comes back as the same variant (`External` with the same error inside);

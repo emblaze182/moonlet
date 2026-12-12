@@ -1176,19 +1176,19 @@ fn host_argument_errors_read_as_c_luas() {
             "=s:1: bad argument #2 to 'scale' (number expected, got boolean)",
         ),
         // Parentheses keep the name, as in C Lua. No name at the call:
-        // '?' (C Lua would search the loaded modules for one); and pcall
-        // calling it gives no position.
+        // where it is found in the loaded modules, here the global `str`;
+        // and pcall calling it gives no position.
         (
             "(str)({})",
             "=s:1: bad argument #1 to 'str' (string expected, got table)",
         ),
         (
             "(str or nil)({})",
-            "=s:1: bad argument #1 to '?' (string expected, got table)",
+            "=s:1: bad argument #1 to 'str' (string expected, got table)",
         ),
         (
             "error(select(2, pcall(str, {})), 0)",
-            "bad argument #1 to '?' (string expected, got table)",
+            "bad argument #1 to 'str' (string expected, got table)",
         ),
     ];
     let check: moonlet::Function = lua
@@ -1214,6 +1214,87 @@ fn host_argument_errors_read_as_c_luas() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A function its caller did not name is named, as C Lua names it, by
+/// where it is found in the loaded modules: `Lua::loaded`, the table
+/// `package.loaded` is in C Lua. "module.field", or "field" for `_G`;
+/// raw and one level deep; '?' when it is nowhere.
+#[test]
+fn functions_are_named_by_the_loaded_modules() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    let loaded = lua.loaded().unwrap();
+    let registry: Table = lua
+        .load("return debug.getregistry()._LOADED")
+        .eval()
+        .unwrap();
+    assert_eq!(loaded, registry);
+    assert!(loaded.get::<Value>("string").unwrap().is_table());
+    let f = lua.create_function(|_, s: String| Ok(s)).unwrap();
+    let message = lua
+        .load("local f = ... return select(2, pcall(f, {}))")
+        .into_function()
+        .unwrap();
+    let name_of = |f: &Function| -> String {
+        let m: String = message.call(f).unwrap();
+        m.split('\'').nth(1).unwrap_or_default().to_string()
+    };
+    assert_eq!(name_of(&f), "?");
+    let module = lua.create_table().unwrap();
+    module.set("f", &f).unwrap();
+    loaded.set("mod", &module).unwrap();
+    assert_eq!(name_of(&f), "mod.f");
+    loaded.set("mod", Value::Nil).unwrap();
+    loaded.set("a.b", &module).unwrap();
+    assert_eq!(name_of(&f), "a.b.f");
+    loaded.set("a.b", Value::Nil).unwrap();
+    lua.globals().set("g", &f).unwrap();
+    assert_eq!(name_of(&f), "g");
+    lua.globals().set("g", Value::Nil).unwrap();
+    // Not raw, or deeper than a module's fields: not found.
+    lua.load("local f = ... debug.getregistry()._LOADED.deep = {inner = {f = f}}")
+        .call::<()>(&f)
+        .unwrap();
+    assert_eq!(name_of(&f), "?");
+    // A library function moved is named where it is now.
+    lua.load("string.rep2, string.rep = string.rep, nil")
+        .exec()
+        .unwrap();
+    let m: String = lua
+        .load("return select(2, pcall(string.rep2))")
+        .eval()
+        .unwrap();
+    assert_eq!(
+        m,
+        "bad argument #1 to 'string.rep2' (string expected, got no value)"
+    );
+    // A `_LOADED` that is not a table is replaced by a new one.
+    lua.load("debug.getregistry()._LOADED = 5").exec().unwrap();
+    let fresh = lua.loaded().unwrap();
+    assert_eq!(fresh.pairs::<Value, Value>().count(), 0);
+    let again: Table = lua
+        .load("return debug.getregistry()._LOADED")
+        .eval()
+        .unwrap();
+    assert_eq!(fresh, again);
+}
+
+/// The search walks every loaded module, `_G` with every global a script
+/// made among them: it is charged against the step limit.
+#[test]
+fn naming_a_function_is_charged() {
+    let errors = |globals: usize| {
+        let lua = Lua::new();
+        lua.load("for i = 1, ... do _G['g' .. i] = i end")
+            .call::<()>(globals)
+            .unwrap();
+        lua.set_step_limit(Some(200_000));
+        // A function found nowhere: every module is walked to the end.
+        lua.load("local f = string.rep string.rep = nil for _ = 1, 1000 do pcall(f) end")
+            .exec()
+    };
+    errors(0).unwrap();
+    assert!(matches!(errors(100_000), Err(Error::StepLimit)));
 }
 
 #[test]

@@ -18,7 +18,7 @@ print(api.encode{b = 1, a = {1/0, 2}})
 --> }
 ```
 
-`json.safe.new()` makes a module that reports its errors, as `json.safe` does. A bad argument to a setting function is raised in both kinds of module, as in lua-cjson: `bad argument #1 to '?' (invalid option 'maybe')`.
+`json.safe.new()` makes a module that reports its errors, as `json.safe` does. A bad argument to a setting function is raised in both kinds of module, as in lua-cjson: `json.safe.encode_sort_keys("maybe")` raises `bad argument #1 to 'encode_sort_keys' (invalid option 'maybe')`.
 
 ## Flags
 

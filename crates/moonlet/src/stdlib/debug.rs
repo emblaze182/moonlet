@@ -63,11 +63,16 @@ fn traceback(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let text = match co {
         // Level 0 of the running thread is this function.
         None if level == 0 => {
-            let name = vm.heap.native(a.func).name.clone();
+            let name = match vm.global_name(a.func) {
+                Some(name) => format!("function '{name}'"),
+                None => vm
+                    .named_by(vm.frames.last())
+                    .unwrap_or_else(|| "?".to_string()),
+            };
             let tb = vm.traceback(1);
             match tb.split_once('\n') {
-                Some((head, rest)) => format!("{head}\n\t[C]: in function '{name}'\n{rest}"),
-                None => format!("{tb}\n\t[C]: in function '{name}'"),
+                Some((head, rest)) => format!("{head}\n\t[C]: in {name}\n{rest}"),
+                None => format!("{tb}\n\t[C]: in {name}"),
             }
         }
         None => vm.traceback(level),
@@ -76,6 +81,8 @@ fn traceback(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             None => "stack traceback:".to_string(),
         },
     };
+    // With the loaded modules walked to name its C functions.
+    vm.charge_string_work()?;
     out.extend_from_slice(&crate::text::to_bytes(&text));
     let s = vm.new_string(&out)?;
     vm.ret(&a, &[s])

@@ -273,28 +273,24 @@ impl Vm {
     }
 
     /// "bad argument #i to 'f' (msg)", naming the function as C Lua does:
-    /// by the name the calling Lua code used, else by its library name.
-    /// For a method call, `self` is not counted. Out of line and cold:
-    /// the error path's size must not decide whether a check is inlined.
+    /// by the name the calling Lua code used, else where it is found among
+    /// the loaded modules. For a method call, `self` is not counted. Out
+    /// of line and cold: the error path's size must not decide whether a
+    /// check is inlined.
     #[cold]
     #[inline(never)]
     pub(crate) fn arg_error(&self, a: &Args, i: usize, msg: impl std::fmt::Display) -> RtError {
-        let text = self.arg_message(
-            self.call_site_name(),
-            &self.heap.native(a.func).name,
-            i,
-            msg,
-        );
+        let text = self.arg_message(self.call_site_name(), Some(a.func), i, msg);
         self.rt_msg(text)
     }
 
     /// "bad argument #i to 'name' (msg)", as C Lua's `luaL_argerror` words
     /// it: the name the caller used (not counting `self` for a method), or
-    /// the function's own name when the caller gave none.
+    /// when the caller gave none, `func`'s name among the loaded modules.
     pub(crate) fn arg_message(
         &self,
         called_as: Option<(crate::proto::NameKind, &[u8])>,
-        own_name: &str,
+        func: Option<NativeRef>,
         i: usize,
         msg: impl std::fmt::Display,
     ) -> String {
@@ -308,10 +304,58 @@ impl Vm {
                 }
                 m
             }
-            Some((crate::proto::NameKind::Constant, _)) | None => own_name.to_string(),
+            Some((crate::proto::NameKind::Constant, _)) | None => func
+                .and_then(|f| self.global_name(f))
+                .unwrap_or_else(|| "?".to_string()),
             Some((_, n)) => crate::text::name(n),
         };
         format!("bad argument #{pos} to '{name}' ({msg})")
+    }
+
+    /// Where C Lua's messages and tracebacks find a function its caller
+    /// did not name: in `_LOADED` in the registry, as "key" for a value
+    /// there, or "key.field" for a field of a table there, with a leading
+    /// "_G." left out, cut at a zero byte. Raw, keys that are strings, one
+    /// level deep. Under two names the first met: C Lua's order is not
+    /// fixed either. Every table walked is charged by its slots as work
+    /// (see `Arena::work`): `_G` is among them, as big as a script makes
+    /// it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn global_name(&self, f: NativeRef) -> Option<String> {
+        let is_f = |v: Value| matches!(v, Value::Native(n) if n == f);
+        let key = self.heap.str_ref(b"_LOADED")?;
+        let Value::Table(loaded) = self.raw_get(self.registry_table?, Value::Str(key)) else {
+            return None;
+        };
+        let loaded = self.heap.table(loaded);
+        let mut slots = loaded.positions();
+        let mut found = None;
+        for (k, v) in loaded.entries() {
+            let Value::Str(k) = k else { continue };
+            if is_f(v) {
+                found = Some(self.heap.bytes(k).to_vec());
+                break;
+            }
+            let Value::Table(module) = v else { continue };
+            let module = self.heap.table(module);
+            slots += module.positions();
+            let field = module.entries().find_map(|(field, v)| match field {
+                Value::Str(field) if is_f(v) => Some(field),
+                _ => None,
+            });
+            if let Some(field) = field {
+                found = Some([self.heap.bytes(k), b".", self.heap.bytes(field)].concat());
+                break;
+            }
+        }
+        self.heap
+            .strings
+            .add_work(slots.saturating_mul(crate::table::SLOT_WORK));
+        let name = found?;
+        Some(crate::text::name(
+            name.strip_prefix(b"_G.").unwrap_or(&name),
+        ))
     }
 
     /// "bad argument #i to 'f' (T expected, got U)"; out of line and

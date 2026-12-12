@@ -908,23 +908,7 @@ impl Vm {
                 continue;
             }
             let frame = frames[i];
-            // What the caller's call instruction named the function: a
-            // metamethod after its event when the instruction is no call.
-            let by_caller = || -> Option<String> {
-                let f = frames.get(i + 1)?;
-                let p = self.proto_of(f)?;
-                let pc = f.pc.checked_sub(1)?;
-                if let Some(event) = meta_event(p.code.get(pc)?) {
-                    return Some(format!("metamethod '{event}'"));
-                }
-                let (kind, name) = p.name_of(pc, 0)?;
-                let kind = match kind {
-                    NameKind::Global => "function",
-                    NameKind::Constant | NameKind::ForIterator => return None,
-                    kind => kind.text(),
-                };
-                Some(format!("{kind} '{}'", crate::text::name(name)))
-            };
+            let by_caller = || self.named_by(frames.get(i + 1).copied());
             match frame.kind {
                 Kind::Lua { tail, .. } => {
                     let Some(proto) = self.proto_of(frame) else {
@@ -957,13 +941,11 @@ impl Vm {
                         | (_, Some(Value::Native(n))) => Some(*n),
                         _ => None,
                     };
-                    // A library function by its own (global) name, as C
-                    // Lua names one it finds in the loaded modules; any
-                    // other (a host's, a `wrap` function) as its caller
-                    // named it.
-                    let name = match native.map(|n| &*self.heap.native(n).name) {
-                        Some(name) if name != "?" => format!("function '{name}'"),
-                        _ => by_caller().unwrap_or_else(|| "?".to_string()),
+                    // Where it is found among the loaded modules, as C Lua
+                    // names a C function; else as its caller named it.
+                    let name = match native.and_then(|n| self.global_name(n)) {
+                        Some(name) => format!("function '{name}'"),
+                        None => by_caller().unwrap_or_else(|| "?".to_string()),
                     };
                     out.push_str(&format!("\n\t[C]: in {name}"));
                 }
@@ -972,6 +954,25 @@ impl Vm {
             }
         }
         out
+    }
+
+    /// What the call instruction of `caller` named the function it called,
+    /// as a traceback gives it: a metamethod after its event when the
+    /// instruction is no call.
+    pub(crate) fn named_by(&self, caller: Option<&Frame>) -> Option<String> {
+        let f = caller?;
+        let p = self.proto_of(f)?;
+        let pc = f.pc.checked_sub(1)?;
+        if let Some(event) = meta_event(p.code.get(pc)?) {
+            return Some(format!("metamethod '{event}'"));
+        }
+        let (kind, name) = p.name_of(pc, 0)?;
+        let kind = match kind {
+            NameKind::Global => "function",
+            NameKind::Constant => return None,
+            kind => kind.text(),
+        };
+        Some(format!("{kind} '{}'", crate::text::name(name)))
     }
 
     /// Runs `f` to the end now, as library setup does; host functions may
@@ -2255,7 +2256,13 @@ impl Vm {
     /// unwinding goes on after. `Ok` means the VM goes on: the error was
     /// caught, or a `__close` runs.
     fn unwind(&mut self, e: RtError) -> Result<(), RtError> {
-        let mut e = e;
+        // Work done on the error's way here, as naming a function for its
+        // message, is charged before anything can catch the error: past
+        // the step limit, that error stands instead.
+        let mut e = match self.charge_string_work() {
+            Ok(()) => e,
+            Err(steps) => steps,
+        };
         let mut raised_by = self.raised_by.take();
         // Again from here after an error leaves a coroutine through `wrap`:
         // the resumer may have an `xpcall` of its own.
@@ -5469,19 +5476,19 @@ impl Vm {
         Ok(())
     }
 
-    /// The host function failed: raise its error where it was called.
-    /// An argument error is the engine's own, as a library function's:
-    /// "f.lua:3: bad argument #1 to 'f' (string expected, got table)",
-    /// for the script and, if it is not caught, for the host. Other errors
-    /// reach the host as it made them.
-    pub(crate) fn host_failed(&mut self, e: RtError) -> Result<(), RtError> {
+    /// The host function `native` failed: raise its error where it was
+    /// called. An argument error is the engine's own, as a library
+    /// function's: "f.lua:3: bad argument #1 to 'f' (string expected, got
+    /// table)", for the script and, if it is not caught, for the host.
+    /// Other errors reach the host as it made them.
+    pub(crate) fn host_failed(&mut self, native: NativeRef, e: RtError) -> Result<(), RtError> {
         self.host_floors.pop();
         let e = match &*e.0 {
             Raised::Host(h) => match &**h {
                 crate::Error::BadArgument { pos, cause } => {
                     let text = self.arg_message(
                         self.call_site_name(),
-                        "?",
+                        Some(native),
                         pos.saturating_sub(1),
                         cause.argument_problem(),
                     );
@@ -5491,6 +5498,8 @@ impl Vm {
             },
             _ => e,
         };
+        // An xpcall handler's traceback names it, as a library function's.
+        self.raised_by = Some(native);
         self.unwind(e)
     }
 

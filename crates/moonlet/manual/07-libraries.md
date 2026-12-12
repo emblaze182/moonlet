@@ -4,7 +4,7 @@ A library is a table of host functions. The engine's own libraries are held to t
 
 ## Registering
 
-moonlet has no `require`. Set the library's table as a global, or give scripts a `require` of your own that returns it:
+moonlet has no `require`. Set the library's table as a global, or give scripts a `require` of your own that returns it. Put it in `lua.loaded()` too, the table of loaded modules (C Lua's `package.loaded`): a function of it called with no name is then named after it in a bad argument's message and in a traceback, as C Lua names its own libraries' functions.
 
 ```rust
 use moonlet::{Lua, Table};
@@ -22,8 +22,12 @@ fn open_text(lua: &Lua) -> moonlet::Result<Table> {
 
 fn main() -> moonlet::Result<()> {
     let lua = Lua::new();
-    lua.globals().set("text", open_text(&lua)?)?;
+    let text = open_text(&lua)?;
+    lua.globals().set("text", &text)?;
+    lua.loaded()?.set("text", &text)?;
     assert_eq!(lua.load("return text.words('to be or not')").eval::<i64>()?, 4);
+    let e: String = lua.load("return select(2, pcall(text.words))").eval()?;
+    assert_eq!(e, "bad argument #1 to 'text.words' (string expected, got no value)");
     Ok(())
 }
 ```

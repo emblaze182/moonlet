@@ -122,6 +122,32 @@ fn the_safe_module_reports_a_wrong_count_of_arguments() {
     );
 }
 
+/// Put among the loaded modules, as `require` puts them, the functions
+/// are named there when their caller gives no name, as lua-cjson's are in
+/// C Lua; a module `new()` makes is not among them.
+#[test]
+fn loaded_modules_name_their_functions() {
+    let lua = Lua::new();
+    let modules = moonlet_json::open(&lua).expect("open");
+    let loaded = lua.loaded().expect("loaded");
+    loaded.set("json", &modules.json).expect("json");
+    loaded.set("json.safe", &modules.safe).expect("json.safe");
+    let (d, s, n): (String, String, String) = lua
+        .load(
+            "local json, safe = ...\n\
+             return select(2, pcall(json.decode)), select(2, pcall(safe.encode_sort_keys, 'x')),\n\
+             select(2, pcall(json.new().decode))",
+        )
+        .call((&modules.json, &modules.safe))
+        .expect("call");
+    assert_eq!(d, "bad argument #1 to 'json.decode' (expected 1 argument)");
+    assert_eq!(
+        s,
+        "bad argument #1 to 'json.safe.encode_sort_keys' (invalid option 'x')"
+    );
+    assert_eq!(n, "bad argument #1 to '?' (expected 1 argument)");
+}
+
 /// A long decode is charged as it goes: the step limit ends it.
 #[test]
 fn the_step_limit_stops_a_long_decode() {

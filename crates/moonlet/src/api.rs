@@ -876,6 +876,34 @@ impl Lua {
         })
     }
 
+    /// The table of loaded modules, `_LOADED` in the registry: the table
+    /// `package.loaded` is in C Lua, where `require` keeps the modules it
+    /// loads. A function in one of its modules is named after it where its
+    /// caller gives it no name: "bad argument #1 to 'json.decode' (...)".
+    /// If the registry holds something else under `_LOADED`, a new table
+    /// is put there, as the manual's `luaL_getsubtable` does.
+    pub fn loaded(&self) -> Result<Table> {
+        let mut vm = self.inner.vm()?;
+        let registry = vm
+            .registry_table
+            .ok_or_else(|| Error::runtime("moonlet: the state has no registry"))?;
+        let key = vm
+            .new_string(b"_LOADED")
+            .map_err(|e| to_error(&mut vm, e))?;
+        let t = match vm.raw_get(registry, key) {
+            V::Table(t) => t,
+            _ => {
+                let t = vm.heap.new_table(0, 0).map_err(|_| memory_error())?;
+                vm.raw_set(registry, key, V::Table(t))
+                    .map_err(|e| to_error(&mut vm, e))?;
+                t
+            }
+        };
+        Ok(Table {
+            root: self.root(&mut vm, V::Table(t)),
+        })
+    }
+
     /// The table of global variables.
     pub fn globals(&self) -> Table {
         let mut vm = match self.inner.vm() {
@@ -1263,6 +1291,7 @@ impl Lua {
         };
         loop {
             if let Some((pending, host_fn, args)) = vm.take_pending() {
+                let native = pending.native;
                 let public: Vec<Value> =
                     args.iter().map(|v| self.host_value(&mut vm, *v)).collect();
                 drop(vm);
@@ -1284,8 +1313,8 @@ impl Lua {
                         match failed {
                             None => vm
                                 .host_results(pending, &internal)
-                                .or_else(|e| vm.host_failed(e)),
-                            Some(e) => vm.host_failed(RtError::host(e)),
+                                .or_else(|e| vm.host_failed(native, e)),
+                            Some(e) => vm.host_failed(native, RtError::host(e)),
                         }
                     }
                     Err(e) => {
@@ -1294,7 +1323,7 @@ impl Lua {
                             Error::StepLimit => RtError::steps(),
                             other => RtError::host(other),
                         };
-                        vm.host_failed(e)
+                        vm.host_failed(native, e)
                     }
                 };
                 if let Err(e) = outcome {

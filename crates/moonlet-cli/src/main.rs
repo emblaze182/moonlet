@@ -117,22 +117,9 @@ fn add_json(lua: &Lua, preload: &moonlet::Table) -> moonlet::Result<()> {
 fn add_runner_functions(lua: &Lua) -> moonlet::Result<()> {
     let globals = lua.globals();
     let package = lua.create_table()?;
-    let loaded = lua.create_table()?;
-    for name in [
-        "string",
-        "table",
-        "math",
-        "utf8",
-        "coroutine",
-        "os",
-        "debug",
-        "_G",
-    ] {
-        let lib: Value = globals.raw_get(name)?;
-        if !lib.is_nil() {
-            loaded.raw_set(name, lib)?;
-        }
-    }
+    // The engine's own table of loaded modules, which holds the libraries
+    // already: modules are named after it in messages, as in C Lua.
+    let loaded = lua.loaded()?;
     package.raw_set("loaded", &loaded)?;
     let preload = lua.create_table()?;
     add_json(lua, &preload)?;
