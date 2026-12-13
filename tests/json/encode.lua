@@ -38,7 +38,10 @@ enc("[21] of 10", (function () local t = {} for i = 1, 10 do t[i] = i end t[21] 
 enc("[1000]", {[1000] = "excessively sparse"})
 enc("[0]", {[0] = 1}) enc("[-1]", {[-1] = 1}) enc("[1.0]", {[1.0] = 1}) enc("[1.5]", {[1.5] = 1})
 enc('["1"]', {["1"] = 1}) enc("{a=1}", {a = 1}) enc("[true]", {[true] = 1})
-enc("[{}]", {[{}] = 1}) enc("[2^53]", {[2^53] = 1})
+enc("[{}]", {[{}] = 1}) enc("[2^31-1]", {[2^31 - 1] = 1})
+-- Keys from 2^31 up are left out: lua-cjson built for ARM takes them as
+-- indexes, as moonlet-json does, built for x86-64 as other keys
+-- (crates/moonlet-json/tests/json.rs).
 senc("mixed", {1, 2, a = 3}) senc("keys", {b = 1, a = 2, c = {z = 1, y = 2}, [10] = 3, [2] = 4, ["9"] = 5})
 senc("int keys", {[1] = 1, [2] = 2, [4] = 4, x = 0})
 
@@ -135,7 +138,7 @@ local d = proxy(0) for _ = 1, 1000 do d = {d} end enc("too deep around __len", d
 -- Keys and values lua-cjson cannot write, and in which order.
 enc("null as a key", {[json.null] = 1}) enc("empty_array as a key", {[json.empty_array] = 1})
 senc("sorted, null as a key", {[json.null] = 1}) senc("sorted, table as a key", {[{}] = 1, a = print})
-enc("-inf key", {[-1/0] = 1}) enc("inf key", {[1/0] = 1}) enc("nan value, bad key", {[true] = 0/0})
+enc("-inf key", {[-1/0] = 1}) enc("nan value, bad key", {[true] = 0/0})
 enc("thread in array", {coroutine.create(print)})
 local mods = json.new() local m2 = mods.new()
 try("new: own settings", function ()

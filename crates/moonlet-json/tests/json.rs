@@ -317,3 +317,44 @@ fn kept_classes_are_found_at_once() {
     let (shallow, deep) = (time(0), time(990));
     assert!(deep < shallow * 3, "{shallow:?} against {deep:?}");
 }
+
+/// A whole-number key counts as an index however large, `math.huge`
+/// included, as in lua-cjson built for ARM. Built for x86-64, lua-cjson
+/// takes keys from 2^31 up as other keys, and their table as an object,
+/// so the comparison scripts leave such keys out. moonlet-json gives the
+/// ARM result on every machine.
+#[test]
+fn large_whole_number_keys_are_indexes_as_on_arm() {
+    let lua = state();
+    let sparse = "Cannot serialise table: excessively sparse array";
+    for (value, want) in [
+        ("{[2^53] = 1}", sparse),
+        ("{[math.maxinteger] = 1}", sparse),
+        ("{[math.huge] = 1}", sparse),
+        ("{1, 2, [2^31] = 1}", sparse),
+        ("{a = {1, [2^32] = 2}}", sparse),
+        (
+            "setmetatable({1, 2, [2^31] = 1}, json.empty_array_mt)",
+            sparse,
+        ),
+        ("{1, 2, 3, [2^31 - 1 + 0.0] = 1}", sparse),
+        ("{[2^31 - 0.5] = 1}", r#"{"2147483647.5":1}"#),
+        ("{[-2^31] = 1}", r#"{"-2147483648":1}"#),
+    ] {
+        let got: String = lua
+            .load(format!("local _, r = pcall(json.encode, {value}) return r"))
+            .eval()
+            .expect("encoded");
+        assert!(got.ends_with(want), "{value}: {got}");
+    }
+    // Converted, or among other keys, such a key is an object's.
+    let got: String = lua
+        .load(
+            "local m = json.new() m.encode_sparse_array(true)
+             local s = json.new() s.encode_sort_keys(true)
+             return m.encode{[2^31] = 1} .. ' ' .. s.encode{[2^31] = 1, [5] = 2, b = 3}",
+        )
+        .eval()
+        .expect("encoded");
+    assert_eq!(got, r#"{"2147483648":1} {"2147483648":1,"5":2,"b":3}"#);
+}

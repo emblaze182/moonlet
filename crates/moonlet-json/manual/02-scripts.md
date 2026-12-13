@@ -38,7 +38,8 @@
 
 **A table is an array** when every key is a whole number from 1, and it is not excessively sparse:
 - the elements go from 1 to the largest key, holes written `null`: `{1, nil, 3}` is `[1,null,3]`;
-- excessively sparse means the largest key is over 10 and more than twice the number of elements, so `{[1] = "a", [4] = "d"}` is `["a",null,null,"d"]` but `{[1] = "a", [11] = "k"}` is an error.
+- excessively sparse means the largest key is over 10 and more than twice the number of elements, so `{[1] = "a", [4] = "d"}` is `["a",null,null,"d"]` but `{[1] = "a", [11] = "k"}` is an error;
+- a whole number counts however large, `math.huge` included, so `{[2^53] = 1}` is the sparse error too. lua-cjson does the same when built for ARM; built for x86-64, it takes a key from 2^31 up, or `math.huge`, as any other key, and the table as an object. moonlet-json gives the ARM result on every machine.
 
 **Every other table is an object:**
 - string keys as they are, number keys as their text in quotes (`{[1.5] = true}` is `{"1.5":true}`);
