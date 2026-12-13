@@ -4,7 +4,7 @@ use super::LibCont;
 use super::pattern::{Capture, Matcher, PatError, SPECIALS, first_byte};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::value::*;
-use crate::vm::{Args, Cont, Flow, Request, RtError, Vm};
+use crate::vm::{Args, Cont, Flow, RtError, Vm};
 
 fn pattern_error(vm: &Vm, e: PatError) -> RtError {
     match e {
@@ -388,11 +388,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                                 vm.stack[at + 1] = obj;
                                 vm.stack[at + 2] = key;
                                 st.pending = (s, e);
-                                return Ok(vm.ask(Request::Call {
-                                    at,
-                                    nargs: 2,
-                                    then: Cont::Lib(LibCont::Gsub(st)),
-                                }));
+                                return Ok(vm.call_then(at, 2, Cont::Lib(LibCont::Gsub(st))));
                             }
                         }
                     }
@@ -403,11 +399,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                         vm.stack[at] = f;
                         let n = put_captures(vm, &m, s, e, at + 1, true)?;
                         st.pending = (s, e);
-                        return Ok(vm.ask(Request::Call {
-                            at,
-                            nargs: n,
-                            then: Cont::Lib(LibCont::Gsub(st)),
-                        }));
+                        return Ok(vm.call_then(at, n, Cont::Lib(LibCont::Gsub(st))));
                     }
                 }
                 st.pos = e;
@@ -451,6 +443,7 @@ fn finish(vm: &mut Vm, base: usize, st: &mut Gsub) -> Result<Flow, RtError> {
 }
 
 /// Goes on with a `gsub` after its replacement call returned.
+#[inline(never)]
 pub(crate) fn gsub_resume(
     vm: &mut Vm,
     base: usize,

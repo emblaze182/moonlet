@@ -4,7 +4,7 @@ use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, float_to_string};
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Event, Flow, Request, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Event, Flow, RtError, Vm};
 use std::io::Write;
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
@@ -101,11 +101,7 @@ fn error(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 fn pcall(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     vm.check_any(&a, 0)?;
-    Ok(vm.ask(Request::Call {
-        at: a.base,
-        nargs: a.n - 1,
-        then: Cont::Pcall,
-    }))
+    Ok(vm.call_then(a.base, a.n - 1, Cont::Pcall))
 }
 
 fn xpcall(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -115,11 +111,7 @@ fn xpcall(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     }
     // f, then its arguments after the handler.
     vm.stack.copy_within(a.base + 2..a.base + a.n, a.base + 1);
-    Ok(vm.ask(Request::Call {
-        at: a.base,
-        nargs: a.n - 2,
-        then: Cont::Xpcall { handler },
-    }))
+    Ok(vm.call_then(a.base, a.n - 2, Cont::Xpcall { handler }))
 }
 
 /// A unique text for an object, standing for C Lua's address, as
@@ -177,11 +169,7 @@ fn tostring(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             let at = a.base + a.n;
             vm.stack[at] = h;
             vm.stack[at + 1] = v;
-            Ok(vm.ask(Request::Call {
-                at,
-                nargs: 1,
-                then: Cont::Tostring,
-            }))
+            Ok(vm.call_then(at, 1, Cont::Tostring))
         }
     }
 }
@@ -210,11 +198,7 @@ fn print(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     if print_args(vm, a.base, &mut st)? {
         return Ok(Flow::Return(0));
     }
-    Ok(vm.ask(Request::Call {
-        at: a.base + a.n,
-        nargs: 1,
-        then: Cont::Lib(LibCont::Print(Box::new(st))),
-    }))
+    Ok(vm.call_then(a.base + a.n, 1, Cont::Lib(LibCont::Print(Box::new(st)))))
 }
 
 /// Writes the arguments from `st.next` on; or, at one with a `__tostring`,
@@ -240,6 +224,7 @@ fn print_args(vm: &mut Vm, base: usize, st: &mut PrintState) -> Result<bool, RtE
     Ok(true)
 }
 
+#[inline(never)]
 pub(super) fn print_resume(
     vm: &mut Vm,
     base: usize,
@@ -257,11 +242,7 @@ pub(super) fn print_resume(
     if print_args(vm, base, &mut st)? {
         return Ok(Flow::Return(0));
     }
-    Ok(vm.ask(Request::Call {
-        at,
-        nargs: 1,
-        then: Cont::Lib(LibCont::Print(st)),
-    }))
+    Ok(vm.call_then(at, 1, Cont::Lib(LibCont::Print(st))))
 }
 
 fn type_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -337,11 +318,7 @@ fn ipairs_iter(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             vm.stack[at] = h;
             vm.stack[at + 1] = obj;
             vm.stack[at + 2] = Value::Int(i);
-            Ok(vm.ask(Request::Call {
-                at,
-                nargs: 2,
-                then: Cont::Lib(LibCont::Ipairs { i }),
-            }))
+            Ok(vm.call_then(at, 2, Cont::Lib(LibCont::Ipairs { i })))
         }
     }
 }
@@ -356,11 +333,7 @@ fn pairs(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let at = a.base + a.n;
     vm.stack[at] = h;
     vm.stack[at + 1] = t;
-    Ok(vm.ask(Request::Call {
-        at,
-        nargs: 1,
-        then: Cont::Lib(LibCont::Pairs),
-    }))
+    Ok(vm.call_then(at, 1, Cont::Lib(LibCont::Pairs)))
 }
 
 fn next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -532,14 +505,11 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn call_reader(vm: &mut Vm, at: usize, state: Box<LoadState>) -> Result<Flow, RtError> {
     vm.ensure_stack(at + 2)?;
     vm.stack[at] = state.reader;
-    Ok(vm.ask(Request::Call {
-        at,
-        nargs: 0,
-        then: Cont::Lib(LibCont::Load(state)),
-    }))
+    Ok(vm.call_then(at, 0, Cont::Lib(LibCont::Load(state))))
 }
 
 /// Goes on with `load` after its reader returned a piece.
+#[inline(never)]
 pub(super) fn load_resume(
     vm: &mut Vm,
     base: usize,

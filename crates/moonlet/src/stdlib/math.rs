@@ -5,7 +5,7 @@
 use super::{LibCont, new_lib, set_field};
 use crate::number::float_to_int;
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Flow, Request, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Flow, RtError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
     let funcs: [(&'static str, Builtin); 23] = [
@@ -259,6 +259,7 @@ fn best_of(vm: &mut Vm, a: Args, max: bool) -> Result<Flow, RtError> {
 }
 
 /// Goes on once an `__lt` has answered, at `at` (`n` results).
+#[inline(never)]
 pub(crate) fn best_resume(
     vm: &mut Vm,
     base: usize,
@@ -312,11 +313,7 @@ fn best_from(vm: &mut Vm, base: usize, b: Best) -> Result<Flow, RtError> {
                     best: best as u32,
                     ..b
                 };
-                return Ok(vm.ask(Request::Call {
-                    at,
-                    nargs: 2,
-                    then: Cont::Lib(LibCont::Best(b)),
-                }));
+                return Ok(vm.call_then(at, 2, Cont::Lib(LibCont::Best(b))));
             }
         }
         next += 1;

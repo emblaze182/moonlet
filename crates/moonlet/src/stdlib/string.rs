@@ -7,7 +7,7 @@ use crate::heap::HeldStr;
 use crate::number::{format_e, format_f, format_g_alt};
 use crate::proto::ArithOp;
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Flow, Request, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Flow, RtError, Vm};
 
 /// The longest string the library builds.
 const MAX_STRING: usize = i32::MAX as usize;
@@ -79,11 +79,7 @@ fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, R
             vm.stack[at] = h;
             vm.stack[at + 1] = x;
             vm.stack[at + 2] = y;
-            return Ok(vm.ask(Request::Call {
-                at,
-                nargs: 2,
-                then: Cont::Lib(super::LibCont::Truncate(1)),
-            }));
+            return Ok(vm.call_then(at, 2, Cont::Lib(super::LibCont::Truncate(1))));
         }
     }
     Err(vm.rt_msg(format!(
@@ -423,6 +419,7 @@ fn put_s(out: &mut Vec<u8>, s: &[u8], left: bool, width: usize, precision: Optio
 }
 
 /// Goes on with `string.format` after a `__tostring` returned.
+#[inline(never)]
 pub(crate) fn format_resume(
     vm: &mut Vm,
     at: usize,
@@ -683,11 +680,7 @@ fn format_from(
                             }
                             None => Box::new(state),
                         };
-                        return Ok(vm.ask(Request::Call {
-                            at,
-                            nargs: 1,
-                            then: Cont::Lib(super::LibCont::Format(state)),
-                        }));
+                        return Ok(vm.call_then(at, 1, Cont::Lib(super::LibCont::Format(state))));
                     }
                 }
             }

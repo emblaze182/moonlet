@@ -66,20 +66,21 @@ pub(crate) struct Args {
 }
 
 /// What a library function asks for when it is done: almost always to
-/// return `n` values. Anything else it asks for it puts in `Vm::request`
-/// first (`Vm::ask`), so that this, or an error, fits in two registers.
+/// return `n` values, or to call a function (`Vm::call_then`). Anything
+/// else it asks for it puts in `Vm::request` first (`Vm::ask`). So this,
+/// or an error, fits in two registers.
 pub(crate) enum Flow {
     /// It returns `n` values, put from `Args::base` on.
     Return(usize),
+    /// Call the function in this slot with the values after it up to the
+    /// top, then go on with `Vm::then` and the results.
+    Call(usize),
     /// What `Vm::request` holds.
     Request,
 }
 
-/// What a library function asks for besides returning.
+/// What a library function asks for besides returning and calling.
 pub(crate) enum Request {
-    /// Call the function at `at` with the `nargs` values after it, then
-    /// go on with `then` and the results.
-    Call { at: usize, nargs: usize, then: Cont },
     /// Resume a coroutine with the `n` arguments from `base` on.
     Resume {
         co: ThreadRef,
@@ -294,7 +295,7 @@ pub(crate) struct Frame {
 /// calls Lua with no continuation. Each stops a `coroutine.yield`; so the
 /// question costs one look at the top frame, not a walk down. Only
 /// whether a count is zero matters, so they saturate.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Guards {
     /// Host boundaries. A pausable call does not pause above one either.
     pub boundaries: u8,
@@ -381,7 +382,9 @@ impl Next {
     }
 }
 
-/// How a call went.
+/// How a call went. As wide as an error, so that either fits in two
+/// registers.
+#[repr(usize)]
 pub(crate) enum Called {
     /// A Lua frame was pushed: run it.
     Lua,
@@ -543,6 +546,9 @@ pub(crate) struct Vm {
     /// What the library function that returned `Flow::Request` asks for;
     /// taken at once by the call that ran it.
     pub(crate) request: Option<Request>,
+    /// What the library function that returned `Flow::Call` goes on with;
+    /// taken at once, as `request` is, and `Running` otherwise.
+    then: Cont,
 }
 
 /// The metamethod event an instruction calls, when it calls one.
@@ -686,6 +692,7 @@ impl Vm {
             warn_on: false,
             warn_fn: None,
             request: None,
+            then: Cont::Running,
         })
     }
 
@@ -1568,7 +1575,23 @@ impl Vm {
     // ---- calls ----
 
     /// Calls the value at `func` with the `nargs` values after it.
+    #[inline]
     pub(crate) fn call_value(
+        &mut self,
+        func: usize,
+        nargs: usize,
+        nres: i32,
+        ret: Ret,
+    ) -> Result<Called, RtError> {
+        match self.stack[func] {
+            Value::Closure(c) => self.push_lua(c, func, nargs, nres, ret, false),
+            _ => self.call_other(func, nargs, nres, ret),
+        }
+    }
+
+    /// `call_value` for anything but a Lua function.
+    #[inline(never)]
+    fn call_other(
         &mut self,
         func: usize,
         nargs: usize,
@@ -1771,14 +1794,25 @@ impl Vm {
                 return Err(e);
             }
         };
-        let Flow::Return(n) = flow else {
-            return self.builtin_flow(func, nres, ret);
+        let n = match flow {
+            Flow::Return(n) => n,
+            Flow::Call(at) => return self.first_call(at, func, nres, ret),
+            Flow::Request => return self.builtin_flow(func, nres, ret),
         };
         if self.hook.mask != 0 {
             return self.native_return_hooked(func, func + 1, n, nres, ret);
         }
         self.finish_call(func, func + 1, n, nres, ret);
         Ok(Called::Done)
+    }
+
+    /// Asks, from a library function, for a call of the function at `at`
+    /// with the `nargs` values after it; then it goes on with `then`.
+    #[inline]
+    pub(crate) fn call_then(&mut self, at: usize, nargs: usize, then: Cont) -> Flow {
+        self.then = then;
+        self.top = at + 1 + nargs;
+        Flow::Call(at)
     }
 
     /// Asks, from a library function, for `r` instead of returning.
@@ -1788,8 +1822,27 @@ impl Vm {
         Flow::Request
     }
 
-    /// What a library function asked for besides returning: to call a
-    /// function, resume or leave a coroutine, close one.
+    /// The first call a library function asks for: from now on it has a
+    /// frame, which stays for those it asks for next (`resume_cont`).
+    #[inline(never)]
+    fn first_call(
+        &mut self,
+        at: usize,
+        func: usize,
+        nres: i32,
+        ret: Ret,
+    ) -> Result<Called, RtError> {
+        let then = std::mem::replace(&mut self.then, Cont::Running);
+        self.push_cont(func, nres, ret, then, at)?;
+        match self.call_value(at, self.top - at - 1, -1, Ret::Values)? {
+            Called::Host => Ok(Called::Host),
+            // Done: the continuation runs next, from the loop.
+            Called::Lua | Called::Done => Ok(Called::Lua),
+        }
+    }
+
+    /// What a library function asked for besides returning and calling: to
+    /// resume or leave a coroutine, close one.
     #[inline(never)]
     fn builtin_flow(&mut self, func: usize, nres: i32, ret: Ret) -> Result<Called, RtError> {
         let Some(request) = self.request.take() else {
@@ -1798,16 +1851,6 @@ impl Vm {
             ));
         };
         match request {
-            Request::Call { at, nargs, then } => {
-                self.push_cont(func, nres, ret, then, at)?;
-                match self.call_value(at, nargs, -1, Ret::Values)? {
-                    Called::Lua => Ok(Called::Lua),
-                    Called::Host => Ok(Called::Host),
-                    // The call is done: the continuation runs next, from
-                    // the loop.
-                    Called::Done => Ok(Called::Lua),
-                }
-            }
             Request::Resume { co, base, n, wrap } => {
                 match self.do_resume(co, base, n, func, nres, ret, wrap)? {
                     Some(Called::Host) => Ok(Called::Host),
@@ -2019,37 +2062,14 @@ impl Vm {
             return Ok(Called::Done);
         };
         let cont = std::mem::replace(slot, Cont::Running);
-        if let Cont::HookCall { .. } | Cont::HookRet { .. } = cont {
-            return self.after_hook_stand_in(cont);
-        }
-        if let Cont::Handler { depth, .. } = cont {
-            // The message handler returned: now unwind to its xpcall,
-            // closing variables on the way.
-            let value = if self.top > at {
-                self.stack[at]
-            } else {
-                Value::Nil
-            };
-            self.error_slot = Value::Nil;
-            self.pop_for_unwind();
-            return Err(RtError::handled(depth as usize, value));
-        }
-        if let Cont::Unwind = cont {
-            // A `__close` returned: the error it was called for goes on.
-            self.frames.pop();
-            self.conts.pop();
-            let e = self.unwinding.pop();
-            return Err(
-                e.unwrap_or_else(|| RtError::msg("moonlet: an unwinding lost its error".into()))
-            );
-        }
         let n = self.top.saturating_sub(at);
-        let flow = self.run_cont(cont, base, at, n)?;
-        self.after_flow(flow)
-    }
-
-    /// Carries out what the continuation on top asked for.
-    fn after_flow(&mut self, flow: Flow) -> Result<Called, RtError> {
+        let flow = match cont {
+            Cont::Lib(lib) => crate::stdlib::resume(self, lib, base, at, n)?,
+            Cont::HookCall { .. } | Cont::HookRet { .. } => {
+                return self.after_hook_stand_in(cont);
+            }
+            cont => self.run_cont(cont, base, at, n)?,
+        };
         match flow {
             Flow::Return(n) => match self.frames.pop() {
                 Some(frame) => {
@@ -2058,12 +2078,14 @@ impl Vm {
                 }
                 None => Ok(Called::Done),
             },
-            Flow::Request => {
-                let Some(Request::Call { at, nargs, then }) = self.request.take() else {
-                    return Err(RtError::msg(
-                        "moonlet: a continuation asked to switch threads".into(),
-                    ));
-                };
+            // It asks again: its frame stays, at the new call. So do the
+            // frame's counts: what asks again lets a yield through, or
+            // not, as before.
+            Flow::Call(at) => {
+                debug_assert_eq!(
+                    self.guards(),
+                    self.guards_below().with(false, Some(&self.then))
+                );
                 if let Some(Frame {
                     kind: Kind::Cont { at: a },
                     ..
@@ -2071,22 +2093,18 @@ impl Vm {
                 {
                     *a = at as u32;
                 }
-                // The frame's counts follow its new continuation.
-                let below = match self.frames.len() {
-                    n if n >= 2 => self.frames[n - 2].guards,
-                    _ => Guards::default(),
-                };
-                if let Some(f) = self.frames.last_mut() {
-                    f.guards = below.with(false, Some(&then));
-                }
+                // In its place comes the `Running` left there.
                 if let Some(c) = self.conts.last_mut() {
-                    *c = then;
+                    std::mem::swap(c, &mut self.then);
                 }
-                match self.call_value(at, nargs, -1, Ret::Values)? {
+                match self.call_value(at, self.top - at - 1, -1, Ret::Values)? {
                     Called::Host => Ok(Called::Host),
-                    _ => Ok(Called::Lua),
+                    Called::Lua | Called::Done => Ok(Called::Lua),
                 }
             }
+            Flow::Request => Err(RtError::msg(
+                "moonlet: a continuation asked to switch threads".into(),
+            )),
         }
     }
 
@@ -2141,23 +2159,34 @@ impl Vm {
                 self.stack[base] = Value::Bool(true);
                 Ok(Flow::Return(n + 1))
             }
-            // Handled in `resume_cont` before they get here.
-            Cont::Handler { .. }
-            | Cont::Unwind
-            | Cont::Running
+            Cont::Handler { depth, .. } => {
+                // The message handler returned: now unwind to its xpcall,
+                // closing variables on the way.
+                let value = if n > 0 { self.stack[at] } else { Value::Nil };
+                self.error_slot = Value::Nil;
+                self.pop_for_unwind();
+                Err(RtError::handled(depth as usize, value))
+            }
+            Cont::Unwind => {
+                // A `__close` returned: the error it was called for goes on.
+                self.frames.pop();
+                self.conts.pop();
+                let e = self.unwinding.pop();
+                Err(e
+                    .unwrap_or_else(|| RtError::msg("moonlet: an unwinding lost its error".into())))
+            }
+            // The first three `resume_cont` handles; the others never run.
+            Cont::Lib(_)
             | Cont::HookCall { .. }
             | Cont::HookRet { .. }
+            | Cont::Running
             | Cont::Raised => Ok(Flow::Return(0)),
             Cont::Finalize => match self.next_finalizer() {
                 Some((f, o)) => {
                     self.ensure_stack(at + 2 + MIN_NATIVE_STACK)?;
                     self.stack[at] = f;
                     self.stack[at + 1] = o;
-                    Ok(self.ask(Request::Call {
-                        at,
-                        nargs: 1,
-                        then: Cont::Finalize,
-                    }))
+                    Ok(self.call_then(at, 1, Cont::Finalize))
                 }
                 None => Ok(Flow::Return(0)),
             },
@@ -2187,7 +2216,6 @@ impl Vm {
                 self.stack.copy_within(at + 1..at + 1 + k, base);
                 Ok(Flow::Return(k))
             }
-            Cont::Lib(lib) => crate::stdlib::resume(self, lib, base, at, n),
         }
     }
 
@@ -2539,6 +2567,12 @@ impl Vm {
     /// The counts a frame pushed now starts from: those of the top frame.
     fn guards(&self) -> Guards {
         self.frames.last().map_or(Guards::default(), |f| f.guards)
+    }
+
+    /// Those of the frame below the top one, for a check in tests.
+    fn guards_below(&self) -> Guards {
+        let below = self.frames.len().checked_sub(2);
+        below.map_or(Guards::default(), |i| self.frames[i].guards)
     }
 
     /// The next finalizer to run and its object: those whose metatable

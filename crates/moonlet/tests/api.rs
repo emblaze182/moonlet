@@ -124,6 +124,69 @@ fn a_host_function_can_call_back_into_lua() {
     assert_eq!(r, 41);
 }
 
+/// Each library function here calls a host function, goes on with what it
+/// returned (or with nothing) and calls it again.
+#[test]
+fn library_functions_call_host_functions_again_and_again() {
+    let lua = state();
+    let set = |name: &str, f: Function| lua.globals().set(name, f).unwrap();
+    let upper = |_: &Lua, s: String| Ok(s.to_uppercase());
+    set("upper", lua.create_function(upper).unwrap());
+    let nothing = |_: &Lua, _: Value| Ok(());
+    set("nothing", lua.create_function(nothing).unwrap());
+    let tens = |_: &Lua, (_, i): (Table, i64)| Ok((i <= 5).then_some(i * 10));
+    set("tens", lua.create_function(tens).unwrap());
+    let five = |_: &Lua, _: Table| Ok(5);
+    set("five", lua.create_function(five).unwrap());
+    let less = |_: &Lua, (a, b): (Table, Table)| Ok(a.get::<i64>(1)? < b.get::<i64>(1)?);
+    set("less", lua.create_function(less).unwrap());
+    for (code, expected) in [
+        ("(('a b c'):gsub('%a', upper))", "A B C"),
+        ("(('a b c'):gsub('%a', nothing))", "a b c"),
+        ("table.concat({table.unpack(list)}, ',')", "10,20,30,40,50"),
+        ("table.concat(list, '-')", "10-20-30-40-50"),
+        ("math.max(three, seven, five_)[1]", "7"),
+        ("math.min(seven, three, five_)[1]", "3"),
+        ("sum(ipairs(list))", "150"),
+        ("select('#', pcall(nothing))", "1"),
+        (
+            "select(2, pcall(upper, 'x')) .. select(2, pcall(upper, 'y'))",
+            "XY",
+        ),
+    ] {
+        let result: String = lua
+            .load(format!(
+                "local list = setmetatable({{}}, {{__index = tens, __len = five}})
+                 local mt = {{__lt = less}}
+                 local three, five_, seven = setmetatable({{3}}, mt),
+                   setmetatable({{5}}, mt), setmetatable({{7}}, mt)
+                 local function sum(f, t, i)
+                   local s = 0
+                   for _, v in f, t, i do s = s + v end
+                   return s
+                 end
+                 return tostring({code})"
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!(result, expected, "{code}");
+    }
+}
+
+/// `print` waits for one `__tostring`, goes on and waits for the next.
+#[test]
+fn print_calls_each_tostring_in_turn() {
+    let lua = state();
+    let lines = with_log(&lua);
+    lua.load(
+        "local mt = {__tostring = function(t) log(t[1]) return '<' .. t[1] .. '>' end}
+         print(setmetatable({'one'}, mt), 2, setmetatable({'three'}, mt))",
+    )
+    .exec()
+    .unwrap();
+    assert_eq!(*lines.borrow(), ["one", "three"]);
+}
+
 #[test]
 fn a_syntax_error_names_the_chunk_and_line() {
     let lua = state();

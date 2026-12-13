@@ -10,7 +10,7 @@ use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Event, Flow, Raised, Request, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Event, Flow, Raised, RtError, Vm};
 use std::borrow::Cow;
 
 /// `sort` for what is not plain. Errors carry no position of their own
@@ -231,14 +231,15 @@ fn to_int(vm: &Vm, v: Value) -> Option<i64> {
 
 /// Asks for a call from slot `at` on: of `call[0]`, with the rest of
 /// `call`; then the function goes on with `then`.
-fn ask(vm: &mut Vm, at: usize, call: &[Value], then: LibCont) -> Result<Flow, RtError> {
-    vm.ensure_stack(at + call.len())?;
-    vm.stack[at..at + call.len()].copy_from_slice(call);
-    Ok(vm.ask(Request::Call {
-        at,
-        nargs: call.len() - 1,
-        then: Cont::Lib(then),
-    }))
+fn ask<const N: usize>(
+    vm: &mut Vm,
+    at: usize,
+    call: &[Value; N],
+    then: LibCont,
+) -> Result<Flow, RtError> {
+    vm.ensure_stack(at + N)?;
+    vm.stack[at..at + N].copy_from_slice(call);
+    Ok(vm.call_then(at, N - 1, Cont::Lib(then)))
 }
 
 /// What `f` gives: out of memory, once more after a collection. The live
@@ -310,6 +311,7 @@ fn after_len(vm: &mut Vm, a: Args, len: i64, then: AfterLen) -> Result<Flow, RtE
 }
 
 /// `with_len` once the `__len` has given `v`.
+#[inline(never)]
 pub(super) fn len_resume(
     vm: &mut Vm,
     base: usize,
@@ -384,6 +386,7 @@ fn shift(vm: &mut Vm, a: &Args, slots: [Value; SLOTS], s: Shift) -> Result<Flow,
 /// Goes on with a `Shift`, to its end or to the next call. Its calls go
 /// from slot `at` on, where the value got last is too, whether a call gave
 /// it or not.
+#[inline(never)]
 pub(super) fn shift_from(
     vm: &mut Vm,
     base: usize,
@@ -702,6 +705,7 @@ impl Join {
 }
 
 /// `concat_from` once an `__index` has given `v`.
+#[inline(never)]
 pub(super) fn concat_resume(
     vm: &mut Vm,
     base: usize,
@@ -756,6 +760,7 @@ fn unpack_to(vm: &mut Vm, a: Args, i: i64, j: i64) -> Result<Flow, RtError> {
 /// `unpack` where a table has a metatable: element `next` of `n` and those
 /// after it, each to its place from slot `first` on, where a call for it
 /// leaves it too. Below those are the table and the first one's index.
+#[inline(never)]
 pub(super) fn unpack_from(
     vm: &mut Vm,
     base: usize,
@@ -817,11 +822,7 @@ fn to_lua(vm: &mut Vm, a: &Args) -> Result<Flow, RtError> {
     vm.ensure_stack(at + a.n + 2)?;
     vm.stack[at] = slow;
     vm.stack.copy_within(a.base..a.base + a.n, at + 1);
-    Ok(vm.ask(Request::Call {
-        at,
-        nargs: a.n,
-        then: Cont::Lib(LibCont::Pass),
-    }))
+    Ok(vm.call_then(at, a.n, Cont::Lib(LibCont::Pass)))
 }
 
 fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {

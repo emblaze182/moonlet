@@ -77,6 +77,10 @@ impl LibCont {
 }
 
 /// Goes on with a library function after the call it asked for.
+///
+/// Every call back from Lua comes through here, so it only dispatches: what
+/// it goes on with is out of line (`#[inline(never)]`), and it needs no
+/// stack frame of its own.
 pub(crate) fn resume(
     vm: &mut Vm,
     cont: LibCont,
@@ -114,21 +118,21 @@ pub(crate) fn resume(
             table::unpack_from(vm, base, first, next, total)
         }
         LibCont::Concat(state) => table::concat_resume(vm, base, vm.stack[at], state),
-        LibCont::Pass => {
-            vm.ensure_stack(base + n + 1)?;
-            vm.stack.copy_within(at..at + n, base);
-            Ok(Flow::Return(n))
-        }
-        LibCont::Pairs => resume(vm, LibCont::Truncate(3), base, at, n),
-        LibCont::Truncate(keep) => {
-            let k = n.min(keep);
-            vm.stack.copy_within(at..at + k, base);
-            for i in k..keep {
-                vm.stack[base + i] = Value::Nil;
-            }
-            Ok(Flow::Return(keep))
-        }
+        LibCont::Pass => truncate(vm, base, at, n, n),
+        LibCont::Pairs => truncate(vm, base, at, n, 3),
+        LibCont::Truncate(keep) => truncate(vm, base, at, n, keep),
     }
+}
+
+/// Returns `keep` values: the first of the `n` results at `at`, then nils.
+#[inline(never)]
+fn truncate(vm: &mut Vm, base: usize, at: usize, n: usize, keep: usize) -> Result<Flow, RtError> {
+    let k = n.min(keep);
+    vm.stack.copy_within(at..at + k, base);
+    for i in k..keep {
+        vm.stack[base + i] = Value::Nil;
+    }
+    Ok(Flow::Return(keep))
 }
 
 /// Opens the base library and those in `libs`.
