@@ -128,7 +128,7 @@ pub(crate) enum Cont {
     /// `coroutine.yield` waiting for the next resume.
     Yield,
     /// A library continuation with its own state.
-    Lib(Box<crate::stdlib::LibCont>),
+    Lib(crate::stdlib::LibCont),
     /// Stands in for a library function whose call hook runs: then it is
     /// called, with its `nargs` arguments.
     HookCall { nargs: usize },
@@ -345,8 +345,8 @@ impl Cont {
     fn lets_yield(&self) -> bool {
         match self {
             Cont::Pcall | Cont::Xpcall { .. } => true,
-            Cont::Lib(l) => matches!(**l, crate::stdlib::LibCont::Pairs),
-            Cont::Handler { .. } | Cont::Tostring | Cont::Finalize => false,
+            Cont::Lib(crate::stdlib::LibCont::Pairs) => true,
+            Cont::Lib(_) | Cont::Handler { .. } | Cont::Tostring | Cont::Finalize => false,
             Cont::HookCall { .. } | Cont::HookRet { .. } | Cont::Raised => false,
             // A `__close` while `pcall` unwinds an error may yield, as in
             // C Lua 5.4.
@@ -1005,16 +1005,40 @@ impl Vm {
     pub(crate) fn rt_msg(&self, msg: impl std::fmt::Display) -> RtError {
         #[cfg(feature = "coverage")]
         crate::cov::hit_message(&msg.to_string());
-        match self.position(1) {
+        let at = self
+            .caller()
+            .and_then(|fi| self.position(self.frames.len() - fi));
+        match at {
             Some(at) => RtError::msg(format!("{at} {msg}")),
             None => RtError::msg(msg.to_string()),
         }
     }
 
+    /// The error `msg`: raised by the Lua code that runs (`in_lua`), as
+    /// `rt_msg`; or inside a library function, which gives no position, as
+    /// C Lua's from inside a C function.
+    fn error_from(&self, in_lua: bool, msg: String) -> RtError {
+        if in_lua {
+            self.rt_msg(msg)
+        } else {
+            RtError::msg(msg)
+        }
+    }
+
+    /// The frame that runs, or that called the library function that does:
+    /// the top one. A library function that goes on after a call it asked
+    /// for has its own there (`Cont::Running`): its caller is below.
+    fn caller(&self) -> Option<usize> {
+        let top = self.frames.len().checked_sub(1)?;
+        let resumed = matches!(self.frames[top].kind, Kind::Cont { .. })
+            && matches!(self.conts.last(), Some(Cont::Running));
+        top.checked_sub(usize::from(resumed))
+    }
+
     /// The name the calling Lua code gave the function it is calling now,
-    /// if the innermost frame is Lua code at a call.
+    /// if `caller` is Lua code at a call.
     pub(crate) fn call_site_name(&self) -> Option<(NameKind, &[u8])> {
-        self.call_site_name_at(self.frames.len().checked_sub(1)?)
+        self.call_site_name_at(self.caller()?)
     }
 
     /// The name the Lua code of frame `fi` gave the function it is
@@ -1988,8 +2012,9 @@ impl Vm {
         let (at, base) = (*at as usize, *base);
         // Taken out while it runs, not copied: a continuation may hold a
         // buffer that grows with each call (`load`'s pieces, `gsub`'s
-        // result). Nothing in `run_cont` lets the collector run, and the
-        // next one is in place before any call is made.
+        // result). What in `run_cont` lets the collector run holds no
+        // values by then, and the next one is in place before any call is
+        // made.
         let Some(slot) = self.conts.last_mut() else {
             return Ok(Called::Done);
         };
@@ -2162,7 +2187,7 @@ impl Vm {
                 self.stack.copy_within(at + 1..at + 1 + k, base);
                 Ok(Flow::Return(k))
             }
-            Cont::Lib(lib) => crate::stdlib::resume(self, *lib, base, at, n),
+            Cont::Lib(lib) => crate::stdlib::resume(self, lib, base, at, n),
         }
     }
 
@@ -2214,9 +2239,7 @@ impl Vm {
                         // `load` catches its reader's errors first. (In
                         // C Lua the handler of an `xpcall` around it still
                         // sees them; here it does not.)
-                        Cont::Lib(l) if matches!(**l, crate::stdlib::LibCont::Load(_)) => {
-                            return None;
-                        }
+                        Cont::Lib(crate::stdlib::LibCont::Load(_)) => return None,
                         _ => {}
                     }
                 }
@@ -2349,8 +2372,8 @@ impl Vm {
                     }
                     // An error in `load`'s reader: `load` returns nil and
                     // the error, as in C Lua.
-                    (Kind::Cont { .. }, Some(Cont::Lib(l)))
-                        if catches && matches!(**l, crate::stdlib::LibCont::Load(_)) =>
+                    (Kind::Cont { .. }, Some(Cont::Lib(crate::stdlib::LibCont::Load(_))))
+                        if catches =>
                     {
                         let base = frame.base;
                         self.close_upvals(base);
@@ -2482,9 +2505,9 @@ impl Vm {
                                 | Cont::Xpcall { .. }
                                 | Cont::Finalize
                                 | Cont::Handler { .. }
+                                | Cont::Lib(crate::stdlib::LibCont::Load(_))
                         )
-                    ) || matches!(self.conts.get(c), Some(Cont::Lib(l)) if matches!(**l, crate::stdlib::LibCont::Load(_)))
-                    {
+                    ) {
                         return false;
                     }
                 }
@@ -2672,6 +2695,17 @@ impl Vm {
         let cost = self.heap.mem.total() / crate::stdlib::BYTES_PER_STEP;
         self.steps = self.steps.saturating_sub(cost as i64);
         self.steps >= -self.slack
+    }
+
+    /// The Lua instruction that called a library function is not run again
+    /// for the memory error the function is about to raise: it has changed
+    /// something already, and would again.
+    pub(crate) fn no_retry(&mut self) {
+        if let Some(frame) = self.frames.last()
+            && matches!(frame.kind, Kind::Lua { .. })
+        {
+            self.retried = Some((self.frames.len(), frame.pc));
+        }
     }
 
     /// After a memory error in a Lua instruction: collect and run the
@@ -4864,56 +4898,69 @@ impl Vm {
         key: Value,
         dst: usize,
     ) -> Result<Option<Called>, RtError> {
+        match self.index_or_handler(t, key, true)? {
+            Ok(v) => {
+                self.stack[dst] = v;
+                Ok(None)
+            }
+            Err((h, t)) => Ok(Some(self.call_meta(
+                "index",
+                h,
+                &[t, key],
+                Ret::Store(dst),
+            )?)),
+        }
+    }
+
+    /// `t[key]`: the value, or the `__index` function to call for it and
+    /// what to call it with before the key: the value indexed at its level
+    /// of the chain. `in_lua` as for `lt_or_handler`.
+    #[inline(always)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn index_or_handler(
+        &mut self,
+        t: Value,
+        key: Value,
+        in_lua: bool,
+    ) -> Result<Result<Value, (Value, Value)>, RtError> {
         let mut t = t;
         for depth in 0..MAX_META_CHAIN {
             // Each level past the first is a lookup of its own.
             if depth > 0 {
                 self.charge_steps(1)?;
             }
-            let h = if let Value::Table(tr) = t {
+            if let Value::Table(tr) = t {
                 let v = self.raw_get(tr, key);
                 if !v.is_nil() {
-                    self.stack[dst] = v;
-                    return Ok(None);
+                    return Ok(Ok(v));
                 }
-                let h = self.metamethod(t, self.event(Event::Index));
-                if h.is_nil() {
-                    self.stack[dst] = Value::Nil;
-                    return Ok(None);
-                }
-                h
-            } else {
-                let h = self.metamethod(t, self.event(Event::Index));
-                if h.is_nil() {
-                    // Past the first, the value indexed is no variable.
-                    return Err(if depth == 0 {
-                        self.index_error(t, key)
-                    } else {
-                        self.rt_msg(format!("attempt to index a {} value", self.type_name_of(t)))
-                    });
-                }
-                h
-            };
+            }
+            let h = self.metamethod(t, self.event(Event::Index));
+            if h.is_nil() {
+                return match t {
+                    Value::Table(_) => Ok(Ok(Value::Nil)),
+                    _ => Err(self.index_error(t, depth, in_lua)),
+                };
+            }
             if h.is_function() {
-                return Ok(Some(self.call_meta(
-                    "index",
-                    h,
-                    &[t, key],
-                    Ret::Store(dst),
-                )?));
+                return Ok(Err((h, t)));
             }
             t = h;
         }
-        Err(self.rt_msg("'__index' chain too long; possible loop"))
+        Err(self.error_from(in_lua, "'__index' chain too long; possible loop".into()))
     }
 
-    fn index_error(&self, t: Value, _key: Value) -> RtError {
-        let info = self.varinfo(0);
-        self.rt_msg(format!(
-            "attempt to index a {} value{}",
-            self.type_name_of(t),
-            info
-        ))
+    /// `t` cannot be indexed, `depth` levels down a chain: past the first,
+    /// it is no variable.
+    #[cold]
+    fn index_error(&self, t: Value, depth: usize, in_lua: bool) -> RtError {
+        let info = if in_lua && depth == 0 {
+            self.varinfo(0)
+        } else {
+            String::new()
+        };
+        let msg = format!("attempt to index a {} value{info}", self.type_name_of(t));
+        self.error_from(in_lua, msg)
     }
 
     /// `t[key] = val` with metamethods.
@@ -4923,46 +4970,85 @@ impl Vm {
         key: Value,
         val: Value,
     ) -> Result<Option<Called>, RtError> {
+        match self.newindex_or_handler(t, key, val, true)? {
+            None => Ok(None),
+            Some((h, t)) => Ok(Some(self.call_meta(
+                "newindex",
+                h,
+                &[t, key, val],
+                Ret::Discard,
+            )?)),
+        }
+    }
+
+    /// `t[key] = val`: done (`None`), or the `__newindex` function to call
+    /// for it and what to call it with before the key and the value, as
+    /// `index_or_handler` gives them.
+    #[inline]
+    pub(crate) fn newindex_or_handler(
+        &mut self,
+        t: Value,
+        key: Value,
+        val: Value,
+        in_lua: bool,
+    ) -> Result<Option<(Value, Value)>, RtError> {
         let mut t = t;
         for depth in 0..MAX_META_CHAIN {
             if depth > 0 {
                 self.charge_steps(1)?;
             }
-            let h = if let Value::Table(tr) = t {
-                let meta = self.heap.table(tr).meta;
-                if meta.is_none() {
-                    self.raw_set(tr, key, val)?;
-                    return Ok(None);
+            let h = match t {
+                // A key that is there is set there.
+                Value::Table(tr)
+                    if self.heap.table(tr).meta.is_none() || !self.raw_get(tr, key).is_nil() =>
+                {
+                    Value::Nil
                 }
-                let existing = self.raw_get(tr, key);
-                if !existing.is_nil() {
-                    self.raw_set(tr, key, val)?;
-                    return Ok(None);
-                }
-                let h = self.metamethod(t, self.event(Event::NewIndex));
-                if h.is_nil() {
-                    self.raw_set(tr, key, val)?;
-                    return Ok(None);
-                }
-                h
-            } else {
-                let h = self.metamethod(t, self.event(Event::NewIndex));
-                if h.is_nil() {
-                    return Err(self.index_error(t, key));
-                }
-                h
+                _ => self.metamethod(t, self.event(Event::NewIndex)),
             };
+            if h.is_nil() {
+                let Value::Table(tr) = t else {
+                    return Err(self.index_error(t, depth, in_lua));
+                };
+                self.raw_set(tr, key, val)?;
+                return Ok(None);
+            }
             if h.is_function() {
-                return Ok(Some(self.call_meta(
-                    "newindex",
-                    h,
-                    &[t, key, val],
-                    Ret::Discard,
-                )?));
+                return Ok(Some((h, t)));
             }
             t = h;
         }
-        Err(self.rt_msg("'__newindex' chain too long; possible loop"))
+        Err(self.error_from(in_lua, "'__newindex' chain too long; possible loop".into()))
+    }
+
+    /// `#x`: the length, or the `__len` to call with `x`, twice, for it.
+    /// `in_lua` as for `lt_or_handler`.
+    #[inline]
+    pub(crate) fn len_or_handler(
+        &self,
+        x: Value,
+        in_lua: bool,
+    ) -> Result<Result<i64, Value>, RtError> {
+        if let Value::Str(s) = x {
+            return Ok(Ok(self.heap.str(s).len() as i64));
+        }
+        let h = self.metamethod(x, self.event(Event::Len));
+        if !h.is_nil() {
+            return Ok(Err(h));
+        }
+        if let Value::Table(t) = x {
+            return Ok(Ok(self.raw_len(t)));
+        }
+        let info = if in_lua {
+            self.varinfo(1)
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "attempt to get length of a {} value{info}",
+            self.type_name_of(x)
+        );
+        Err(self.error_from(in_lua, msg))
     }
 
     // ---- arithmetic ----
@@ -5181,26 +5267,12 @@ impl Vm {
                 }
                 Ok(Some(self.call_meta("bnot", h, &[x, x], Ret::Store(dst))?))
             }
-            UnaryOp::Len => match x {
-                Value::Str(s) => {
-                    self.stack[dst] = Value::Int(self.heap.str(s).len() as i64);
+            UnaryOp::Len => match self.len_or_handler(x, true)? {
+                Ok(n) => {
+                    self.stack[dst] = Value::Int(n);
                     Ok(None)
                 }
-                _ => {
-                    let h = self.metamethod(x, self.event(Event::Len));
-                    if !h.is_nil() {
-                        return Ok(Some(self.call_meta("len", h, &[x, x], Ret::Store(dst))?));
-                    }
-                    if let Value::Table(t) = x {
-                        self.stack[dst] = Value::Int(self.raw_len(t));
-                        return Ok(None);
-                    }
-                    Err(self.rt_msg(format!(
-                        "attempt to get length of a {} value{}",
-                        self.type_name_of(x),
-                        self.varinfo(1)
-                    )))
-                }
+                Err(h) => Ok(Some(self.call_meta("len", h, &[x, x], Ret::Store(dst))?)),
             },
         }
     }
@@ -5290,20 +5362,29 @@ impl Vm {
 
     /// `x == y`; `Err(called)` when `__eq` was called (its result decides).
     fn equals(&mut self, x: Value, y: Value) -> Result<Result<bool, Called>, RtError> {
-        if self.heap.raw_eq(x, y) {
-            return Ok(Ok(true));
-        }
-        if let (Value::Table(_), Value::Table(_)) = (x, y) {
-            let mut h = self.metamethod(x, self.event(Event::Eq));
-            if h.is_nil() {
-                h = self.metamethod(y, self.event(Event::Eq));
-            }
-            if !h.is_nil() {
+        match self.eq_or_handler(x, y) {
+            Ok(r) => Ok(Ok(r)),
+            Err(h) => {
                 let k = self.pending_k();
-                return Ok(Err(self.call_meta("eq", h, &[x, y], Ret::Cond { k })?));
+                Ok(Err(self.call_meta("eq", h, &[x, y], Ret::Cond { k })?))
             }
         }
-        Ok(Ok(false))
+    }
+
+    /// `x == y`: the answer, or the `__eq` to call with them for it.
+    #[inline]
+    pub(crate) fn eq_or_handler(&self, x: Value, y: Value) -> Result<bool, Value> {
+        if self.heap.raw_eq(x, y) {
+            return Ok(true);
+        }
+        let (Value::Table(_), Value::Table(_)) = (x, y) else {
+            return Ok(false);
+        };
+        let mut h = self.metamethod(x, self.event(Event::Eq));
+        if h.is_nil() {
+            h = self.metamethod(y, self.event(Event::Eq));
+        }
+        if h.is_nil() { Ok(false) } else { Err(h) }
     }
 
     /// The `k` of the comparison instruction now running.
@@ -5391,11 +5472,7 @@ impl Vm {
             } else {
                 format!("attempt to compare {tx} with {ty}")
             };
-            return Err(if in_lua {
-                self.rt_msg(msg)
-            } else {
-                RtError::msg(msg)
-            });
+            return Err(self.error_from(in_lua, msg));
         }
         Ok(Err(h))
     }
@@ -5534,6 +5611,12 @@ impl Cont {
         }
     }
 }
+
+// A waiting library function's state lies in `Vm::conts` itself, so that
+// asking for a call allocates nothing: what is larger goes behind a box
+// the function makes once and hands along.
+const _: () = assert!(size_of::<crate::stdlib::LibCont>() <= 24);
+const _: () = assert!(size_of::<Cont>() <= 24);
 
 #[cfg(test)]
 mod frame_tests {

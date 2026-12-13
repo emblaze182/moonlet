@@ -315,7 +315,7 @@ fn best_from(vm: &mut Vm, base: usize, b: Best) -> Result<Flow, RtError> {
                 return Ok(vm.ask(Request::Call {
                     at,
                     nargs: 2,
-                    then: Cont::Lib(Box::new(LibCont::Best(b))),
+                    then: Cont::Lib(LibCont::Best(b)),
                 }));
             }
         }

@@ -192,64 +192,76 @@ fn write_out(out: &[u8]) {
     let _ = stdout.flush();
 }
 
-fn print(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    print_resume_from(vm, a.base, 0, a.n, Vec::new())
-}
-
-fn print_resume_from(
-    vm: &mut Vm,
-    base: usize,
+/// `print` while a `__tostring` runs: the next argument to write, of `n`,
+/// and the text so far.
+#[derive(Clone, Debug)]
+pub(crate) struct PrintState {
     next: usize,
     n: usize,
-    mut out: Vec<u8>,
-) -> Result<Flow, RtError> {
-    for i in next..n {
-        let v = vm.stack[base + i];
-        if i > 0 {
-            out.push(b'\t');
-        }
-        match plain_tostring(vm, v) {
-            Some(text) => out.extend_from_slice(&text),
-            None => {
-                let h = vm.metamethod(v, vm.event(Event::Tostring));
-                let at = base + n;
-                vm.ensure_stack(at + 3)?;
-                vm.stack[at] = h;
-                vm.stack[at + 1] = v;
-                return Ok(vm.ask(Request::Call {
-                    at,
-                    nargs: 1,
-                    then: Cont::Lib(Box::new(LibCont::Print {
-                        next: i + 1,
-                        n,
-                        out,
-                    })),
-                }));
-            }
-        }
+    out: Vec<u8>,
+}
+
+fn print(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let mut st = PrintState {
+        next: 0,
+        n: a.n,
+        out: Vec::new(),
+    };
+    if print_args(vm, a.base, &mut st)? {
+        return Ok(Flow::Return(0));
     }
-    out.push(b'\n');
-    write_out(&out);
-    Ok(Flow::Return(0))
+    Ok(vm.ask(Request::Call {
+        at: a.base + a.n,
+        nargs: 1,
+        then: Cont::Lib(LibCont::Print(Box::new(st))),
+    }))
+}
+
+/// Writes the arguments from `st.next` on; or, at one with a `__tostring`,
+/// puts the call of it above them all (`false`).
+fn print_args(vm: &mut Vm, base: usize, st: &mut PrintState) -> Result<bool, RtError> {
+    while st.next < st.n {
+        let v = vm.stack[base + st.next];
+        if st.next > 0 {
+            st.out.push(b'\t');
+        }
+        st.next += 1;
+        let Some(text) = plain_tostring(vm, v) else {
+            let at = base + st.n;
+            vm.ensure_stack(at + 3)?;
+            vm.stack[at] = vm.metamethod(v, vm.event(Event::Tostring));
+            vm.stack[at + 1] = v;
+            return Ok(false);
+        };
+        st.out.extend_from_slice(&text);
+    }
+    st.out.push(b'\n');
+    write_out(&st.out);
+    Ok(true)
 }
 
 pub(super) fn print_resume(
     vm: &mut Vm,
     base: usize,
     at: usize,
-    got: usize,
-    next: usize,
     n: usize,
-    mut out: Vec<u8>,
+    mut st: Box<PrintState>,
 ) -> Result<Flow, RtError> {
-    match if got > 0 { vm.stack[at] } else { Value::Nil } {
-        Value::Str(s) => out.extend_from_slice(vm.heap.bytes(s)),
-        v @ (Value::Int(_) | Value::Float(_)) => {
-            out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
-        }
+    match if n > 0 { vm.stack[at] } else { Value::Nil } {
+        Value::Str(s) => st.out.extend_from_slice(vm.heap.bytes(s)),
+        v @ (Value::Int(_) | Value::Float(_)) => st
+            .out
+            .extend_from_slice(&vm.tostring_basic(v).unwrap_or_default()),
         _ => return Err(vm.rt_msg("'__tostring' must return a string")),
     }
-    print_resume_from(vm, base, next, n, out)
+    if print_args(vm, base, &mut st)? {
+        return Ok(Flow::Return(0));
+    }
+    Ok(vm.ask(Request::Call {
+        at,
+        nargs: 1,
+        then: Cont::Lib(LibCont::Print(st)),
+    }))
 }
 
 fn type_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -308,41 +320,6 @@ fn tonumber(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     vm.ret(&a, &[result])
 }
 
-/// What indexing gives: a value, or a function to call for it.
-pub(crate) enum Lookup {
-    Value(Value),
-    Call(Value, Value),
-}
-
-/// `t[key]` with metamethods, for library functions.
-pub(crate) fn lookup(vm: &Vm, t: Value, key: Value) -> Result<Lookup, RtError> {
-    let mut t = t;
-    for _ in 0..2000 {
-        let h = if let Value::Table(tr) = t {
-            let v = vm.raw_get(tr, key);
-            if !v.is_nil() {
-                return Ok(Lookup::Value(v));
-            }
-            let h = vm.metamethod(t, vm.event(Event::Index));
-            if h.is_nil() {
-                return Ok(Lookup::Value(Value::Nil));
-            }
-            h
-        } else {
-            let h = vm.metamethod(t, vm.event(Event::Index));
-            if h.is_nil() {
-                return Err(vm.rt_msg(format!("attempt to index a {} value", vm.type_name_of(t))));
-            }
-            h
-        };
-        if h.is_function() {
-            return Ok(Lookup::Call(h, t));
-        }
-        t = h;
-    }
-    Err(vm.rt_msg("'__index' chain too long; possible loop"))
-}
-
 fn ipairs(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let t = vm.check_any(&a, 0)?;
     let iter = upval(vm, &a, 0);
@@ -352,10 +329,10 @@ fn ipairs(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn ipairs_iter(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let i = vm.check_int(&a, 1)?.wrapping_add(1);
     let t = vm.arg(&a, 0);
-    match lookup(vm, t, Value::Int(i))? {
-        Lookup::Value(Value::Nil) => vm.ret(&a, &[Value::Nil]),
-        Lookup::Value(v) => vm.ret(&a, &[Value::Int(i), v]),
-        Lookup::Call(h, obj) => {
+    match vm.index_or_handler(t, Value::Int(i), false)? {
+        Ok(Value::Nil) => vm.ret(&a, &[Value::Nil]),
+        Ok(v) => vm.ret(&a, &[Value::Int(i), v]),
+        Err((h, obj)) => {
             let at = a.base + a.n;
             vm.stack[at] = h;
             vm.stack[at + 1] = obj;
@@ -363,7 +340,7 @@ fn ipairs_iter(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             Ok(vm.ask(Request::Call {
                 at,
                 nargs: 2,
-                then: Cont::Lib(Box::new(LibCont::Ipairs { i })),
+                then: Cont::Lib(LibCont::Ipairs { i }),
             }))
         }
     }
@@ -382,7 +359,7 @@ fn pairs(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     Ok(vm.ask(Request::Call {
         at,
         nargs: 1,
-        then: Cont::Lib(Box::new(LibCont::Pairs)),
+        then: Cont::Lib(LibCont::Pairs),
     }))
 }
 
@@ -558,7 +535,7 @@ fn call_reader(vm: &mut Vm, at: usize, state: Box<LoadState>) -> Result<Flow, Rt
     Ok(vm.ask(Request::Call {
         at,
         nargs: 0,
-        then: Cont::Lib(Box::new(LibCont::Load(state))),
+        then: Cont::Lib(LibCont::Load(state)),
     }))
 }
 
@@ -602,7 +579,8 @@ pub(super) fn load_resume(
             )
         }
         _ => {
-            let msg = vm.new_string(b"reader function must return a string")?;
+            let e = vm.rt_msg("reader function must return a string");
+            let msg = vm.error_value(e);
             vm.stack[base] = Value::Nil;
             vm.stack[base + 1] = msg;
             Ok(Flow::Return(2))

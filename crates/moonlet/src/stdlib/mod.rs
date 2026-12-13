@@ -31,11 +31,12 @@ pub(crate) const SCAN_BYTES_PER_STEP: usize = 64;
 pub(crate) const FRAMES_PER_STEP: usize = 16;
 
 /// Continuations of library functions: their state while a call they
-/// asked for runs.
+/// asked for runs. At most 24 bytes (checked in `vm.rs`), so that asking
+/// allocates nothing; a larger state's box is made once and handed along.
 #[derive(Clone, Debug)]
 pub(crate) enum LibCont {
-    /// `print`: the next argument to write, of `n`, and the text so far.
-    Print { next: usize, n: usize, out: Vec<u8> },
+    /// `print` waiting for a `__tostring`.
+    Print(Box<base::PrintState>),
     /// `ipairs` iterating through `__index`: the index asked for.
     Ipairs { i: i64 },
     /// Keep at most this many results.
@@ -53,6 +54,16 @@ pub(crate) enum LibCont {
     Gsub(Box<strfind::Gsub>),
     /// `math.max` or `math.min` waiting for an `__lt`.
     Best(math::Best),
+    /// A table function waiting for a `__len`: its `n` arguments, and the
+    /// rest of it, which takes the length.
+    Len { n: u32, then: table::AfterLen },
+    /// `table.insert`, `remove` or `move` waiting for a metamethod.
+    Shift(table::Shift),
+    /// `table.unpack` waiting for an `__index`: the element after that
+    /// one, counted from 0, of `n`.
+    Unpack { next: u32, n: u32 },
+    /// `table.concat` waiting for an `__index`.
+    Concat(Box<table::Join>),
 }
 
 impl LibCont {
@@ -73,14 +84,14 @@ pub(crate) fn resume(
     at: usize,
     n: usize,
 ) -> Result<Flow, RtError> {
+    if n == 0 {
+        // Nothing returned is nil to whatever wants a value.
+        vm.stack[at] = Value::Nil;
+    }
     match cont {
-        LibCont::Print {
-            next,
-            n: total,
-            out,
-        } => base::print_resume(vm, base, at, n, next, total, out),
+        LibCont::Print(state) => base::print_resume(vm, base, at, n, state),
         LibCont::Ipairs { i } => {
-            let v = if n > 0 { vm.stack[at] } else { Value::Nil };
+            let v = vm.stack[at];
             if v.is_nil() {
                 vm.stack[base] = Value::Nil;
                 return Ok(Flow::Return(1));
@@ -90,9 +101,19 @@ pub(crate) fn resume(
             Ok(Flow::Return(2))
         }
         LibCont::Gsub(state) => strfind::gsub_resume(vm, base, at, n, state),
-        LibCont::Format(state) => string::format_resume(vm, at, n, *state),
+        LibCont::Format(state) => string::format_resume(vm, at, n, state),
         LibCont::Load(state) => base::load_resume(vm, base, at, n, state),
         LibCont::Best(best) => math::best_resume(vm, base, at, n, best),
+        LibCont::Len { n: nargs, then } => {
+            table::len_resume(vm, base, vm.stack[at], nargs as usize, then)
+        }
+        LibCont::Shift(shift) => table::shift_from(vm, base, at, shift),
+        LibCont::Unpack { next, n: total } => {
+            // The element got is the one before `next`.
+            let first = at + 1 - next as usize;
+            table::unpack_from(vm, base, first, next, total)
+        }
+        LibCont::Concat(state) => table::concat_resume(vm, base, vm.stack[at], state),
         LibCont::Pass => {
             vm.ensure_stack(base + n + 1)?;
             vm.stack.copy_within(at..at + n, base);

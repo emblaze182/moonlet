@@ -260,3 +260,35 @@ end
 for _, args in ipairs{{"x", 1}, {1, "y"}, {1.5}, {"x", 2.5}, {2.5, {}}, {nil, 1}, {7, nil}} do
   print(pcall(math.fmod, args[1], args[2]))
 end
+
+-- A library function's error after a callback returned: still the place of
+-- the call, when Lua code made it, and the name it used.
+do
+  local bad, good = setmetatable({}, {__tostring = function() return {} end}), setmetatable({}, {__tostring = function() return "x" end})
+  local s = string
+  for _, f in ipairs{
+    function() return tostring(bad) end, function() print(bad) end, function() print(good, 1, good) end,
+    function() return string.format("%s", bad) end, function() return string.format("%s %s", good, bad) end,
+    function() return string.format("%s %d", good, "y") end, function() return s.format("%s %d", good, {}) end,
+    function() return ("%s %d"):format(good, {}) end, function() return ("%s %d"):format(good) end, function() return string.format("%s %y", good) end,
+    function() return string.gsub("abc", "%w", function() return {} end) end, function() return string.gsub("abc", "%w", table.pack) end,
+    function() return ("abc"):gsub("%w", setmetatable({}, {__index = function() return {} end})) end,
+    function() return load(function() return {} end) end,
+  } do
+    print(pcall(f))
+  end
+  print(pcall(tostring, bad)) print(pcall(string.format, "%s %d", good, {})) print(pcall(string.gsub, "abc", "%w", table.pack)) print(pcall(load, function() return {} end))
+end
+-- `ipairs` and `gsub` through `__index`: an access that fails there has no place, and a chain without an end stops.
+do
+  local loop = {} setmetatable(loop, {__index = loop})
+  local deep = setmetatable({}, {__index = setmetatable({}, {__index = 5})})
+  for _, t in ipairs{setmetatable({}, {__index = 5}), loop, deep} do
+    print(pcall(function() for _ in ipairs(t) do end end)) print(pcall(ipairs(t), t, 0))
+    print(pcall(function() return (string.gsub("abc", "%w", t)) end)) print(pcall(string.gsub, "abc", "%w", t))
+  end
+  print(pcall(function() for _ in ipairs(5) do end end)) print(pcall(function() for _ in ipairs() do end end))
+  local chain = setmetatable({}, {__index = setmetatable({"one"}, {__index = function(_, k) if k < 4 then return "f" .. k end end})})
+  for i, v in ipairs(chain) do print(i, v) end
+  print((string.gsub("1 2 a", "%w", setmetatable({}, {__index = function(_, k) return k == "a" and "A" or false end}))))
+end

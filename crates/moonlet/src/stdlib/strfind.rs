@@ -1,7 +1,6 @@
 //! `string.find`, `match`, `gmatch` and `gsub` (manual §6.4.1).
 
 use super::LibCont;
-use super::base::{Lookup, lookup};
 use super::pattern::{Capture, Matcher, PatError, SPECIALS, first_byte};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::value::*;
@@ -380,9 +379,9 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                     }
                     Value::Table(t) => {
                         let key = capture_value(vm, &m, 0, s, e)?;
-                        match lookup(vm, Value::Table(t), key)? {
-                            Lookup::Value(v) => add_result(vm, &mut st, v, s, e)?,
-                            Lookup::Call(h, obj) => {
+                        match vm.index_or_handler(Value::Table(t), key, false)? {
+                            Ok(v) => add_result(vm, &mut st, v, s, e)?,
+                            Err((h, obj)) => {
                                 let at = st.at;
                                 vm.ensure_stack(at + 4)?;
                                 vm.stack[at] = h;
@@ -392,7 +391,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                                 return Ok(vm.ask(Request::Call {
                                     at,
                                     nargs: 2,
-                                    then: Cont::Lib(Box::new(LibCont::Gsub(st))),
+                                    then: Cont::Lib(LibCont::Gsub(st)),
                                 }));
                             }
                         }
@@ -407,7 +406,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                         return Ok(vm.ask(Request::Call {
                             at,
                             nargs: n,
-                            then: Cont::Lib(Box::new(LibCont::Gsub(st))),
+                            then: Cont::Lib(LibCont::Gsub(st)),
                         }));
                     }
                 }

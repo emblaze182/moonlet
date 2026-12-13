@@ -1,103 +1,24 @@
 //! The table library (manual §6.6).
 //!
-//! A plain table (one without a metatable) takes a native fast path,
-//! which is almost every call. Anything else goes to a Lua version of the
-//! same function, compiled once when the library opens: there, `__index`,
-//! `__newindex`, `__len` and comparison functions simply work.
+//! A plain table (one without a metatable) takes loops of raw accesses,
+//! which is almost every call. On any other, an access may find a
+//! metamethod to call: the function asks the VM for the call and goes on
+//! from its state (a `LibCont`) when it has returned. `sort` has a Lua
+//! version for those still, compiled once when the library opens.
 
 use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Event, Flow, Request, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Event, Flow, Raised, Request, RtError, Vm};
 use std::borrow::Cow;
 
-/// The Lua versions, for tables with metamethods. Errors carry no position
-/// of their own (the chunk is named `[C]`), as C Lua's do.
+/// `sort` for what is not plain. Errors carry no position of their own
+/// (the chunk is named `[C]`), as C Lua's do.
 const IN_LUA: &str = r##"
 local H = ...
-local error, select = error, select
+local error = error
 local function fail(msg) error(H.where() .. msg, 0) end
-local function len(t)
-  local n = H.toint(#t)
-  if n == nil then fail("object length is not an integer") end
-  return n
-end
-local function argint(v, i)
-  local n = H.toint(v)
-  if n == nil then fail(H.argmsg(v, i)) end
-  return n
-end
-local T = {}
-function T.insert(t, ...)
-  local n = select("#", ...)
-  local e = len(t) + 1
-  if n == 1 then
-    t[e] = ...
-    return
-  end
-  if n ~= 2 then fail("wrong number of arguments to 'insert'") end
-  local pos, v = ...
-  pos = argint(pos, 2)
-  if not H.ult(pos - 1, e) then fail(H.argerr(2, "position out of bounds")) end
-  for i = e, pos + 1, -1 do t[i] = t[i - 1] end
-  t[pos] = v
-end
-function T.remove(t, ...)
-  local size = len(t)
-  local pos = size
-  if select("#", ...) > 0 and (...) ~= nil then
-    pos = argint((...), 2)
-    if pos ~= size and not H.ult(pos - 1, size + 1) then
-      fail(H.argerr(2, "position out of bounds"))
-    end
-  end
-  local v = t[pos]
-  while pos < size do
-    t[pos] = t[pos + 1]
-    pos = pos + 1
-  end
-  if pos <= size or select("#", ...) == 0 or (...) == nil then t[pos] = nil end
-  return v
-end
-function T.move(a1, f, e, t, a2)
-  if a2 == nil then a2 = a1 end
-  f, e, t = argint(f, 2), argint(e, 3), argint(t, 4)
-  if e >= f then
-    if not (f > 0 or e < H.maxint + f) then fail(H.argerr(3, "too many elements to move")) end
-    if t > H.maxint - (e - f) then fail(H.argerr(4, "destination wrap around")) end
-    if t > e or t <= f or (a1 ~= a2) then
-      for i = 0, e - f do a2[t + i] = a1[f + i] end
-    else
-      for i = e - f, 0, -1 do a2[t + i] = a1[f + i] end
-    end
-  end
-  return a2
-end
-function T.concat(t, sep, i, j)
-  sep = sep or ""
-  i = i == nil and 1 or argint(i, 3)
-  j = j == nil and len(t) or argint(j, 4)
-  local parts = {}
-  for k = i, j do
-    local v = t[k]
-    if not H.isstringlike(v) then
-      fail("invalid value (" .. H.typename(v) .. ") at index " .. k .. " in table for 'concat'")
-    end
-    parts[#parts + 1] = v
-  end
-  return H.join(parts, sep)
-end
-function T.unpack(t, i, j)
-  i = i == nil and 1 or argint(i, 2)
-  j = j == nil and len(t) or argint(j, 3)
-  if i > j then return end
-  -- Counted unsigned, as C Lua does: j - i may wrap around.
-  if not H.ult(j - i, 1000000) then fail("too many results to unpack") end
-  local list = {}
-  for k = i, j do list[k - i + 1] = t[k] end
-  return H.unpack_list(list, j - i + 1)
-end
 local function less(a, b) return a < b end
 local function auxsort(a, lo, up, lt)
   while lo < up do
@@ -137,8 +58,9 @@ local function auxsort(a, lo, up, lt)
     end
   end
 end
-function T.sort(t, lt)
-  local n = len(t)
+return function(t, lt)
+  local n = H.toint(#t)
+  if n == nil then fail("object length is not an integer") end
   if n > 1 then
     if n >= 2147483647 then fail(H.argerr(1, "array too big")) end
     -- As C Lua: the order function is checked only for two or more items.
@@ -148,84 +70,60 @@ function T.sort(t, lt)
     auxsort(t, 1, n, lt or less)
   end
 end
-return T
 "##;
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
-    // Helpers the Lua versions use.
-    let helpers = vm.heap.new_table(0, 10)?;
-    let h: [(&'static str, Builtin); 10] = [
+    // Helpers the Lua version uses.
+    let helpers = vm.heap.new_table(0, 5)?;
+    let h: [(&'static str, Builtin); 5] = [
         ("toint", h_toint),
-        ("ult", h_ult),
         ("where", h_where),
-        ("argmsg", h_argmsg),
         ("argerr", h_argerr),
         ("isfunction", h_isfunction),
-        ("isstringlike", h_isstringlike),
-        ("join", h_join),
-        ("unpack_list", h_unpack_list),
         ("typename", h_typename),
     ];
     for (name, f) in h {
         let v = vm.builtin(name, f)?;
         set_field(vm, helpers, name, v)?;
     }
-    set_field(vm, helpers, "maxint", Value::Int(i64::MAX))?;
     let chunk = super::load_chunk(vm, IN_LUA.as_bytes(), "=[C]", None).map_err(|e| match e {
         LoadError::Syntax(m, _) => RtError::msg(m),
         LoadError::Memory => RtError::memory(),
     })?;
-    // Run the chunk now, with the helpers, to get the Lua versions.
-    let impls = vm.run_now(chunk, &[Value::Table(helpers)])?;
-    let Some(Value::Table(impls)) = impls.first().copied() else {
-        return Err(RtError::msg("table library did not load".into()));
-    };
-    vm.registry.push(Value::Table(impls));
+    // Run the chunk now, with the helpers, to get the Lua version.
+    let slow = vm.run_now(chunk, &[Value::Table(helpers)])?;
 
     let lib = vm.heap.new_table(0, 8)?;
-    let funcs: [(&'static str, Builtin); 6] = [
+    let funcs: [(&'static str, Builtin); 7] = [
         ("insert", insert),
         ("remove", remove),
         ("move", move_),
         ("concat", concat),
         ("unpack", unpack),
         ("sort", sort),
+        ("pack", pack),
     ];
     for (name, f) in funcs {
-        let key = vm.new_string(name.as_bytes())?;
-        let slow = vm.raw_get(impls, key);
+        let slow = if name == "sort" { &slow[..] } else { &[] };
         let n = vm.heap.new_native(Native {
             kind: NativeKind::Builtin(f),
-            upvals: Box::new([slow]),
+            upvals: Box::from(slow),
             shown: 0,
             name: Cow::Owned(format!("table.{name}")),
         })?;
-        vm.raw_set(lib, key, Value::Native(n))?;
+        set_field(vm, lib, name, Value::Native(n))?;
     }
-    let pack = vm.builtin_named(Cow::Borrowed("table.pack"), pack)?;
-    set_field(vm, lib, "pack", pack)?;
     super::register_lib(vm, "table", lib)?;
     Ok(())
 }
 
-// ---- helpers for the Lua versions ----
+// ---- helpers for the Lua version ----
 
 fn h_toint(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let v = match vm.to_number(vm.arg(&a, 0)) {
-        Some(Value::Int(i)) => Value::Int(i),
-        Some(Value::Float(f)) => float_to_int(f).map_or(Value::Nil, Value::Int),
-        _ => Value::Nil,
-    };
+    let v = to_int(vm, vm.arg(&a, 0)).map_or(Value::Nil, Value::Int);
     vm.ret(&a, &[v])
 }
 
-fn h_ult(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let (x, y) = (vm.check_int(&a, 0)?, vm.check_int(&a, 1)?);
-    vm.ret(&a, &[Value::Bool((x as u64) < (y as u64))])
-}
-
-/// The position of the code that called the table function: the first
-/// Lua frame below the library's own.
 /// "chunk:line: " for an error raised in the Lua part, as C Lua's
 /// `luaL_where(L, 1)` from the library function: the position of the code
 /// that called it, if that is Lua code; nothing if `pcall` (say) did.
@@ -271,29 +169,6 @@ fn h_argerr(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     vm.ret(&a, &[s])
 }
 
-/// `H.argmsg(v, i)`: "bad argument #i to 'name' (number expected, got X)".
-fn h_argmsg(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let v = vm.arg(&a, 0);
-    let i = vm.check_int(&a, 1)?;
-    let detail = match v {
-        Value::Float(_) => "number has no integer representation".to_string(),
-        Value::Str(_) if vm.to_number(v).is_some() => {
-            "number has no integer representation".to_string()
-        }
-        other => format!(
-            "number expected, got {}",
-            if other.is_nil() {
-                "nil".to_string()
-            } else {
-                vm.type_name_of(other)
-            }
-        ),
-    };
-    let text = lib_arg_message(vm, i, &detail);
-    let s = vm.new_string(&crate::text::to_bytes(&text))?;
-    vm.ret(&a, &[s])
-}
-
 fn h_typename(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let t = vm.type_name_of(vm.arg(&a, 0));
     let s = vm.new_string(t.as_bytes())?;
@@ -303,33 +178,6 @@ fn h_typename(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn h_isfunction(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let ok = vm.arg(&a, 0).is_function();
     vm.ret(&a, &[Value::Bool(ok)])
-}
-
-fn h_isstringlike(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let ok = matches!(
-        vm.arg(&a, 0),
-        Value::Str(_) | Value::Int(_) | Value::Float(_)
-    );
-    vm.ret(&a, &[Value::Bool(ok)])
-}
-
-/// Joins the strings and numbers of a plain list with `sep`.
-fn h_join(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let t = vm.check_table(&a, 0)?;
-    let sep = vm.check_str(&a, 1)?;
-    let n = vm.raw_len(t);
-    join(vm, &a, t, &sep, 1, n)
-}
-
-/// The first `n` values of a plain list.
-fn h_unpack_list(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let t = vm.check_table(&a, 0)?;
-    let n = vm.check_int(&a, 1)?.max(0) as usize;
-    vm.ensure_stack(a.base + n + 1)?;
-    for k in 0..n {
-        vm.stack[a.base + k] = vm.raw_get(t, Value::Int(k as i64 + 1));
-    }
-    Ok(Flow::Return(n))
 }
 
 // ---- the library ----
@@ -348,8 +196,8 @@ const TAB_W: u8 = 2;
 const TAB_L: u8 = 4;
 
 /// C Lua's `checktab`: argument `i` is a table, or a value whose metatable
-/// has (raw) the metamethods for what the function does with it, which the
-/// Lua version then uses; "table expected" otherwise.
+/// has (raw) the metamethods for what the function does with it; "table
+/// expected" otherwise.
 fn check_tab(vm: &Vm, a: &Args, i: usize, what: u8) -> Result<(), RtError> {
     let v = vm.arg(a, i);
     if matches!(v, Value::Table(_)) {
@@ -372,84 +220,351 @@ fn check_tab(vm: &Vm, a: &Args, i: usize, what: u8) -> Result<(), RtError> {
     Err(vm.type_error(a, i, "table"))
 }
 
-/// Hands the call to the Lua version of the function.
-fn to_lua(vm: &mut Vm, a: &Args) -> Result<Flow, RtError> {
-    let slow = vm
-        .heap
-        .native(a.func)
-        .upvals
-        .first()
-        .copied()
-        .unwrap_or(Value::Nil);
-    let at = a.base + a.n;
-    vm.ensure_stack(at + a.n + 2)?;
-    vm.stack[at] = slow;
-    vm.stack.copy_within(a.base..a.base + a.n, at + 1);
+/// `v` as an integer, if it is one or converts to one.
+fn to_int(vm: &Vm, v: Value) -> Option<i64> {
+    match vm.to_number(v)? {
+        Value::Int(i) => Some(i),
+        Value::Float(f) => float_to_int(f),
+        _ => None,
+    }
+}
+
+/// Asks for a call from slot `at` on: of `call[0]`, with the rest of
+/// `call`; then the function goes on with `then`.
+fn ask(vm: &mut Vm, at: usize, call: &[Value], then: LibCont) -> Result<Flow, RtError> {
+    vm.ensure_stack(at + call.len())?;
+    vm.stack[at..at + call.len()].copy_from_slice(call);
     Ok(vm.ask(Request::Call {
         at,
-        nargs: a.n,
-        then: Cont::Lib(Box::new(LibCont::Pass)),
+        nargs: call.len() - 1,
+        then: Cont::Lib(then),
     }))
+}
+
+/// What `f` gives: out of memory, once more after a collection. The live
+/// slots end at `end`. A function that moves elements takes this for each
+/// one it sets: started again from its beginning, it would move those
+/// before it twice.
+#[inline(always)]
+fn or_collect<T>(
+    vm: &mut Vm,
+    end: usize,
+    f: impl Fn(&mut Vm) -> Result<T, RtError>,
+) -> Result<T, RtError> {
+    match f(vm) {
+        Err(e) if matches!(*e.0, Raised::Memory) => {
+            if vm.pay_for_emergency_collection() {
+                vm.collect_from(Some(end));
+                let again = f(vm);
+                if !matches!(&again, Err(e) if matches!(*e.0, Raised::Memory)) {
+                    return again;
+                }
+            }
+            vm.no_retry();
+            Err(e)
+        }
+        r => r,
+    }
+}
+
+/// The function that goes on once it has the length of its table. (Four
+/// bytes: with one, every call that leaves a `Cont` costs more.)
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub(crate) enum AfterLen {
+    Insert,
+    Remove,
+    Concat,
+    Unpack,
+}
+
+/// Goes on with `then` and the length of the first argument, which a
+/// `__len` may give.
+#[inline(always)]
+fn with_len(vm: &mut Vm, a: Args, then: AfterLen) -> Result<Flow, RtError> {
+    let t = vm.arg(&a, 0);
+    let len = match plain(vm, t) {
+        Some(t) => vm.raw_len(t),
+        None => match vm.len_or_handler(t, false)? {
+            Ok(len) => len,
+            Err(h) => {
+                let n = a.n as u32;
+                return ask(vm, a.base + a.n, &[h, t, t], LibCont::Len { n, then });
+            }
+        },
+    };
+    after_len(vm, a, len, then)
+}
+
+#[inline(always)]
+fn after_len(vm: &mut Vm, a: Args, len: i64, then: AfterLen) -> Result<Flow, RtError> {
+    match then {
+        AfterLen::Insert => insert_into(vm, a, len),
+        AfterLen::Remove => remove_from(vm, a, len),
+        AfterLen::Concat => concat_to(vm, a, len),
+        AfterLen::Unpack => {
+            let i = vm.opt_int(&a, 1, 1)?;
+            unpack_to(vm, a, i, len)
+        }
+    }
+}
+
+/// `with_len` once the `__len` has given `v`.
+pub(super) fn len_resume(
+    vm: &mut Vm,
+    base: usize,
+    v: Value,
+    n: usize,
+    then: AfterLen,
+) -> Result<Flow, RtError> {
+    // The function itself is below its arguments, as at its call.
+    let (Some(len), Value::Native(func)) = (to_int(vm, v), vm.stack[base - 1]) else {
+        return Err(vm.rt_msg("object length is not an integer"));
+    };
+    let a = Args { base, n, func };
+    match then {
+        AfterLen::Insert | AfterLen::Remove => after_len(vm, a, len, then),
+        // These change nothing, so they can start again.
+        AfterLen::Concat | AfterLen::Unpack => {
+            or_collect(vm, base + n, |vm| after_len(vm, a, len, then))
+        }
+    }
+}
+
+/// `insert`, `remove` or `move` where a table has a metatable. Each does
+/// `dst[i + by] = src[i]` for every `i` from one to `to`, up or down, and
+/// then its own end. The rest of its state is in the `SLOTS` slots below
+/// its calls, above the arguments: those stay as they were, as a function
+/// out of memory before its first call is called again with them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shift {
+    i: i64,
+    of: Shifter,
+    /// What it does next.
+    step: Step,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shifter {
+    Insert,
+    Remove,
+    Move,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// `move` asks whether its tables are equal, so the ranges overlap,
+    /// then goes the way that answer says.
+    Compare,
+    Equal,
+    /// `remove` gets the element it returns, then keeps it.
+    First,
+    Keep,
+    Get,
+    Set,
+    /// All are moved: `insert` and `remove` set the one at `to`.
+    Last,
+    Return,
+}
+
+/// `src`, `dst`, `to`, `by`, and the value `insert` sets last or `remove`
+/// returns.
+const SLOTS: usize = 5;
+/// Two of them that change, counted down from the calls.
+const TO: usize = 3;
+const KEPT: usize = 1;
+
+/// Starts a `Shift`.
+fn shift(vm: &mut Vm, a: &Args, slots: [Value; SLOTS], s: Shift) -> Result<Flow, RtError> {
+    let at = a.base + a.n + SLOTS;
+    vm.stack[at - SLOTS..at].copy_from_slice(&slots);
+    shift_from(vm, a.base, at, s)
+}
+
+/// Goes on with a `Shift`, to its end or to the next call. Its calls go
+/// from slot `at` on, where the value got last is too, whether a call gave
+/// it or not.
+pub(super) fn shift_from(
+    vm: &mut Vm,
+    base: usize,
+    at: usize,
+    mut s: Shift,
+) -> Result<Flow, RtError> {
+    let &[src, dst, Value::Int(mut to), Value::Int(by), mut kept] = &vm.stack[at - SLOTS..at]
+    else {
+        return Ok(Flow::Return(0));
+    };
+    loop {
+        match s.step {
+            Step::Compare => {
+                s.step = Step::Equal;
+                match vm.eq_or_handler(src, dst) {
+                    Ok(equal) => vm.stack[at] = Value::Bool(equal),
+                    Err(h) => return ask(vm, at, &[h, src, dst], LibCont::Shift(s)),
+                }
+            }
+            Step::Equal => {
+                if vm.stack[at].truthy() {
+                    // Downwards: no element is overwritten before it moves.
+                    (s.i, to) = (to, s.i);
+                    vm.stack[at - TO] = Value::Int(to);
+                }
+                s.step = Step::Get;
+            }
+            Step::First | Step::Get => {
+                vm.charge_steps(1)?;
+                s.step = match s.step {
+                    Step::First => Step::Keep,
+                    _ => Step::Set,
+                };
+                let key = Value::Int(s.i);
+                match vm.index_or_handler(src, key, false)? {
+                    Ok(v) => vm.stack[at] = v,
+                    Err((h, t)) => return ask(vm, at, &[h, t, key], LibCont::Shift(s)),
+                }
+            }
+            Step::Keep => {
+                kept = vm.stack[at];
+                vm.stack[at - KEPT] = kept;
+                s.step = if s.i < to { Step::Get } else { Step::Last };
+                s.i = s.i.wrapping_add(1);
+            }
+            Step::Set => {
+                vm.charge_steps(1)?;
+                let (key, v) = (Value::Int(s.i.wrapping_add(by)), vm.stack[at]);
+                if s.i == to {
+                    s.step = Step::Last;
+                } else {
+                    s.step = Step::Get;
+                    s.i += if s.i < to { 1 } else { -1 };
+                }
+                let set = or_collect(vm, at + 1, |vm| vm.newindex_or_handler(dst, key, v, false));
+                if let Some((h, t)) = set? {
+                    return ask(vm, at, &[h, t, key, v], LibCont::Shift(s));
+                }
+            }
+            Step::Last => {
+                let v = match s.of {
+                    Shifter::Insert => kept,
+                    Shifter::Remove => Value::Nil,
+                    Shifter::Move => {
+                        vm.stack[base] = dst;
+                        return Ok(Flow::Return(1));
+                    }
+                };
+                vm.charge_steps(1)?;
+                s.step = Step::Return;
+                let key = Value::Int(to);
+                let set = or_collect(vm, at + 1, |vm| vm.newindex_or_handler(dst, key, v, false));
+                if let Some((h, t)) = set? {
+                    return ask(vm, at, &[h, t, key, v], LibCont::Shift(s));
+                }
+            }
+            Step::Return => {
+                vm.stack[base] = kept;
+                let returns_it = matches!(s.of, Shifter::Remove);
+                return Ok(Flow::Return(usize::from(returns_it)));
+            }
+        }
+    }
+}
+
+/// `Shift`'s loop between plain tables (or within one). The arguments end
+/// at `end`.
+fn raw_shift(
+    vm: &mut Vm,
+    end: usize,
+    src: TableRef,
+    dst: TableRef,
+    from: i64,
+    to: i64,
+    by: i64,
+) -> Result<(), RtError> {
+    vm.charge_steps(from.abs_diff(to) as usize / 16)?;
+    let up = if from < to { 1 } else { -1 };
+    let mut i = from;
+    loop {
+        let v = vm.raw_get(src, Value::Int(i));
+        let key = Value::Int(i.wrapping_add(by));
+        or_collect(vm, end, |vm| vm.raw_set(dst, key, v))?;
+        if i == to {
+            return Ok(());
+        }
+        i += up;
+    }
 }
 
 fn insert(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     check_tab(vm, &a, 0, TAB_R | TAB_W | TAB_L)?;
-    let Some(t) = plain(vm, vm.arg(&a, 0)) else {
-        return to_lua(vm, &a);
-    };
-    let n = vm.raw_len(t);
-    match a.n {
-        2 => {
-            let v = vm.arg(&a, 1);
-            vm.raw_set(t, Value::Int(n.wrapping_add(1)), v)?;
-        }
+    with_len(vm, a, AfterLen::Insert)
+}
+
+#[inline(always)]
+fn insert_into(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
+    let end = len.wrapping_add(1);
+    let pos = match a.n {
+        2 => end,
         3 => {
             let pos = vm.check_int(&a, 1)?;
-            // 1 <= pos <= n + 1
-            if (pos as u64).wrapping_sub(1) >= (n as u64).wrapping_add(1) {
+            // 1 <= pos <= end, counted unsigned as C Lua does: `end` may
+            // be the smallest integer.
+            if (pos as u64).wrapping_sub(1) >= end as u64 {
                 return Err(vm.arg_error(&a, 1, "position out of bounds"));
             }
-            let v = vm.arg(&a, 2);
-            // Grow first, so a memory error leaves the table as it was.
-            let last = vm.raw_get(t, Value::Int(n));
-            vm.raw_set(t, Value::Int(n + 1), last)?;
-            vm.charge_steps((n - pos).max(0) as usize / 16)?;
-            let mut i = n;
-            while i > pos {
-                let prev = vm.raw_get(t, Value::Int(i - 1));
-                vm.raw_set(t, Value::Int(i), prev)?;
-                i -= 1;
-            }
-            vm.raw_set(t, Value::Int(pos), v)?;
+            pos
         }
         _ => return Err(vm.rt_msg("wrong number of arguments to 'insert'")),
+    };
+    let (t, v) = (vm.arg(&a, 0), vm.arg(&a, a.n - 1));
+    let Some(p) = plain(vm, t) else {
+        let s = Shift {
+            i: len,
+            of: Shifter::Insert,
+            step: if end > pos { Step::Get } else { Step::Last },
+        };
+        let slots = [t, t, Value::Int(pos), Value::Int(1), v];
+        return shift(vm, &a, slots, s);
+    };
+    let args_end = a.base + a.n;
+    if end > pos {
+        raw_shift(vm, args_end, p, p, len, pos, 1)?;
     }
+    or_collect(vm, args_end, |vm| vm.raw_set(p, Value::Int(pos), v))?;
     Ok(Flow::Return(0))
 }
 
 fn remove(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     check_tab(vm, &a, 0, TAB_R | TAB_W | TAB_L)?;
-    let Some(t) = plain(vm, vm.arg(&a, 0)) else {
-        return to_lua(vm, &a);
-    };
-    let size = vm.raw_len(t);
-    let given = a.n >= 2 && !vm.arg(&a, 1).is_nil();
-    let pos = if given { vm.check_int(&a, 1)? } else { size };
-    if given && pos != size && (pos as u64).wrapping_sub(1) > size as u64 {
+    with_len(vm, a, AfterLen::Remove)
+}
+
+#[inline(always)]
+fn remove_from(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
+    let pos = vm.opt_int(&a, 1, len)?;
+    // 1 <= pos <= len + 1, counted unsigned as C Lua does.
+    if pos != len && (pos as u64).wrapping_sub(1) > len as u64 {
         return Err(vm.arg_error(&a, 1, "position out of bounds"));
     }
-    let removed = vm.raw_get(t, Value::Int(pos));
-    vm.charge_steps((size - pos).max(0) as usize / 16)?;
-    let mut i = pos;
-    while i < size {
-        let next = vm.raw_get(t, Value::Int(i + 1));
-        vm.raw_set(t, Value::Int(i), next)?;
-        i += 1;
+    let t = vm.arg(&a, 0);
+    let to = pos.max(len);
+    let Some(p) = plain(vm, t) else {
+        let s = Shift {
+            i: pos,
+            of: Shifter::Remove,
+            step: Step::First,
+        };
+        let slots = [t, t, Value::Int(to), Value::Int(-1), Value::Nil];
+        return shift(vm, &a, slots, s);
+    };
+    // In a slot: once the next one is in its place, nothing else holds it.
+    let kept = a.base + a.n;
+    vm.stack[kept] = vm.raw_get(p, Value::Int(pos));
+    if pos < len {
+        raw_shift(vm, kept + 1, p, p, pos + 1, len, -1)?;
     }
-    if i <= size || !given {
-        vm.raw_set(t, Value::Int(i), Value::Nil)?;
-    }
-    vm.ret(&a, &[removed])
+    vm.raw_set(p, Value::Int(to), Value::Nil)?;
+    vm.stack[a.base] = vm.stack[kept];
+    Ok(Flow::Return(1))
 }
 
 fn move_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -460,118 +575,211 @@ fn move_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let tt = if vm.arg(&a, 4).is_nil() { 0 } else { 4 };
     check_tab(vm, &a, 0, TAB_R)?;
     check_tab(vm, &a, tt, TAB_W)?;
-    let dest = vm.arg(&a, tt);
-    let (Some(src), Some(dst)) = (plain(vm, vm.arg(&a, 0)), plain(vm, dest)) else {
-        return to_lua(vm, &a);
-    };
-    if e >= f {
-        if !(f > 0 || e < i64::MAX.wrapping_add(f)) {
-            return Err(vm.arg_error(&a, 2, "too many elements to move"));
-        }
-        if t > i64::MAX - (e - f) {
-            return Err(vm.arg_error(&a, 3, "destination wrap around"));
-        }
-        let count = (e - f) as u64 + 1;
-        vm.charge_steps((count / 16) as usize)?;
-        if t > e || t <= f || src != dst {
-            for i in 0..count as i64 {
-                let v = vm.raw_get(src, Value::Int(f + i));
-                vm.raw_set(dst, Value::Int(t + i), v)?;
-            }
-        } else {
-            for i in (0..count as i64).rev() {
-                let v = vm.raw_get(src, Value::Int(f + i));
-                vm.raw_set(dst, Value::Int(t + i), v)?;
-            }
-        }
+    let (src, dst) = (vm.arg(&a, 0), vm.arg(&a, tt));
+    if e < f {
+        return vm.ret(&a, &[dst]);
     }
-    vm.ret(&a, &[Value::Table(dst)])
+    if !(f > 0 || e < i64::MAX.wrapping_add(f)) {
+        return Err(vm.arg_error(&a, 2, "too many elements to move"));
+    }
+    if t > i64::MAX - (e - f) {
+        return Err(vm.arg_error(&a, 3, "destination wrap around"));
+    }
+    let by = t.wrapping_sub(f);
+    // Upwards, but where that overwrites elements before they are moved.
+    let overlaps = t > f && t <= e;
+    if let (Some(p), Some(q)) = (plain(vm, src), plain(vm, dst)) {
+        let (from, to) = if overlaps && p == q { (e, f) } else { (f, e) };
+        raw_shift(vm, a.base + a.n, p, q, from, to, by)?;
+        return vm.ret(&a, &[dst]);
+    }
+    let s = Shift {
+        i: f,
+        of: Shifter::Move,
+        step: if overlaps { Step::Compare } else { Step::Get },
+    };
+    let slots = [src, dst, Value::Int(e), Value::Int(by), Value::Nil];
+    shift(vm, &a, slots, s)
 }
 
-fn join(vm: &mut Vm, a: &Args, t: TableRef, sep: &[u8], i: i64, j: i64) -> Result<Flow, RtError> {
-    let mut out = Vec::new();
-    let mut k = i;
-    while k <= j {
-        let v = vm.raw_get(t, Value::Int(k));
-        match v {
-            Value::Str(s) => out.extend_from_slice(vm.heap.bytes(s)),
-            Value::Int(_) | Value::Float(_) => {
-                out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
-            }
-            other => {
-                let t = vm.type_name_of(other);
-                return Err(vm.rt_msg(format!(
-                    "invalid value ({t}) at index {k} in table for 'concat'"
-                )));
-            }
+/// `concat` on its way: the text so far, and the elements `i` to `j` left.
+#[derive(Clone, Debug)]
+pub(crate) struct Join {
+    out: Vec<u8>,
+    sep: HeldStr,
+    i: i64,
+    j: i64,
+}
+
+/// Adds element `i`, which is `v`, to the text.
+#[inline(always)]
+fn add_element(vm: &Vm, out: &mut Vec<u8>, v: Value, i: i64) -> Result<(), RtError> {
+    match v {
+        Value::Str(s) => out.extend_from_slice(vm.heap.bytes(s)),
+        Value::Int(_) | Value::Float(_) => {
+            out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
         }
-        if k != j {
-            out.extend_from_slice(sep);
+        _ => {
+            return Err(vm.rt_msg(format!(
+                "invalid value ({}) at index {i} in table for 'concat'",
+                v.type_name()
+            )));
         }
-        vm.check_room(out.capacity())?;
-        if k == i64::MAX {
-            break;
-        }
-        k += 1;
     }
+    Ok(())
+}
+
+/// Returns the text.
+fn finish_concat(vm: &mut Vm, base: usize, out: Vec<u8>) -> Result<Flow, RtError> {
     vm.charge_bytes(out.len())?;
-    // Saturated: an empty range from one end of the integers to the other
-    // (`maxinteger` to `mininteger`) has a difference no integer holds.
-    vm.charge_steps(j.saturating_sub(i).max(0) as usize / 64)?;
-    let s = Value::Str(vm.heap.new_str_vec(out)?);
-    vm.ret(a, &[s])
+    vm.stack[base] = Value::Str(vm.heap.new_str_vec(out)?);
+    Ok(Flow::Return(1))
 }
 
 fn concat(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     check_tab(vm, &a, 0, TAB_R | TAB_L)?;
+    with_len(vm, a, AfterLen::Concat)
+}
+
+fn concat_to(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     let sep = vm.opt_str(&a, 1)?.unwrap_or_else(|| HeldStr::new(b""));
     let i = vm.opt_int(&a, 2, 1)?;
-    if !vm.arg(&a, 3).is_nil() {
-        vm.check_int(&a, 3)?;
+    let j = vm.opt_int(&a, 3, len)?;
+    let mut out = Vec::new();
+    if i > j {
+        return finish_concat(vm, a.base, out);
     }
     let Some(t) = plain(vm, vm.arg(&a, 0)) else {
-        return to_lua(vm, &a);
+        let st = Join { out, sep, i, j };
+        return concat_from(vm, a.base, Box::new(st));
     };
-    let j = if vm.arg(&a, 3).is_nil() {
-        vm.raw_len(t)
-    } else {
-        vm.check_int(&a, 3)?
-    };
-    join(vm, &a, t, &sep, i, j)
+    // Read through once: the loop adds it after every element.
+    let sep: &[u8] = &sep;
+    let mut k = i;
+    loop {
+        let v = vm.raw_get(t, Value::Int(k));
+        add_element(vm, &mut out, v, k)?;
+        vm.check_room(out.capacity())?;
+        if k == j {
+            break;
+        }
+        out.extend_from_slice(sep);
+        k += 1;
+    }
+    vm.charge_steps(j.abs_diff(i) as usize / 64)?;
+    finish_concat(vm, a.base, out)
+}
+
+/// `concat` where the table has a metatable: element `st.i` and those
+/// after it.
+fn concat_from(vm: &mut Vm, base: usize, mut st: Box<Join>) -> Result<Flow, RtError> {
+    loop {
+        vm.charge_steps(1)?;
+        let key = Value::Int(st.i);
+        match vm.index_or_handler(vm.stack[base], key, false)? {
+            Ok(v) => {
+                if st.add(vm, v)? {
+                    return finish_concat(vm, base, st.out);
+                }
+            }
+            Err((h, t)) => return ask(vm, base + 1, &[h, t, key], LibCont::Concat(st)),
+        }
+    }
+}
+
+impl Join {
+    /// Adds element `i`, which is `v`; whether it was the last.
+    fn add(&mut self, vm: &Vm, v: Value) -> Result<bool, RtError> {
+        add_element(vm, &mut self.out, v, self.i)?;
+        let last = self.i == self.j;
+        if !last {
+            self.out.extend_from_slice(&self.sep);
+            self.i += 1;
+        }
+        vm.check_room(self.out.capacity())?;
+        Ok(last)
+    }
+}
+
+/// `concat_from` once an `__index` has given `v`.
+pub(super) fn concat_resume(
+    vm: &mut Vm,
+    base: usize,
+    v: Value,
+    mut st: Box<Join>,
+) -> Result<Flow, RtError> {
+    if st.add(vm, v)? {
+        return finish_concat(vm, base, st.out);
+    }
+    concat_from(vm, base, st)
 }
 
 fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     // As C Lua: no check of the first argument, only of the positions.
     let i = vm.opt_int(&a, 1, 1)?;
-    if !vm.arg(&a, 2).is_nil() {
-        vm.check_int(&a, 2)?;
+    if vm.arg(&a, 2).is_nil() {
+        return with_len(vm, a, AfterLen::Unpack);
     }
-    let Some(t) = plain(vm, vm.arg(&a, 0)) else {
-        if vm.arg(&a, 0).is_nil() && vm.arg(&a, 2).is_nil() {
-            // Raised inside a library function: no position, as in C Lua.
-            return Err(RtError::msg("attempt to get length of a nil value".into()));
-        }
-        return to_lua(vm, &a);
-    };
-    let j = if vm.arg(&a, 2).is_nil() {
-        vm.raw_len(t)
-    } else {
-        vm.check_int(&a, 2)?
-    };
+    let j = vm.check_int(&a, 2)?;
+    unpack_to(vm, a, i, j)
+}
+
+#[inline(always)]
+fn unpack_to(vm: &mut Vm, a: Args, i: i64, j: i64) -> Result<Flow, RtError> {
     if i > j {
         return Ok(Flow::Return(0));
     }
-    let n = (j as i128 - i as i128 + 1) as u128;
+    // Counted unsigned: `j - i` may be no integer.
+    let n = (j.wrapping_sub(i) as u64).saturating_add(1);
     if n >= 1_000_000 {
         return Err(vm.rt_msg("too many results to unpack"));
     }
     let n = n as usize;
+    let t = vm.arg(&a, 0);
+    let Some(t) = plain(vm, t) else {
+        // Above the arguments, as for `Shift`.
+        let first = a.base + a.n + 2;
+        vm.stack[first - 2] = t;
+        vm.stack[first - 1] = Value::Int(i);
+        return unpack_from(vm, a.base, first, 0, n as u32);
+    };
     vm.ensure_stack(a.base + n + 1)?;
-    vm.charge_steps(n / 16)?;
+    if n >= 16 {
+        vm.charge_steps(n / 16)?;
+    }
     for k in 0..n {
         vm.stack[a.base + k] = vm.raw_get(t, Value::Int(i + k as i64));
     }
     Ok(Flow::Return(n))
+}
+
+/// `unpack` where a table has a metatable: element `next` of `n` and those
+/// after it, each to its place from slot `first` on, where a call for it
+/// leaves it too. Below those are the table and the first one's index.
+pub(super) fn unpack_from(
+    vm: &mut Vm,
+    base: usize,
+    first: usize,
+    mut next: u32,
+    n: u32,
+) -> Result<Flow, RtError> {
+    let end = first + n as usize;
+    vm.ensure_stack(end)?;
+    let (t, Value::Int(i)) = (vm.stack[first - 2], vm.stack[first - 1]) else {
+        return Ok(Flow::Return(0));
+    };
+    while next < n {
+        vm.charge_steps(1)?;
+        let at = first + next as usize;
+        let key = Value::Int(i + i64::from(next));
+        next += 1;
+        match vm.index_or_handler(t, key, false)? {
+            Ok(v) => vm.stack[at] = v,
+            Err((h, t)) => return ask(vm, at, &[h, t, key], LibCont::Unpack { next, n }),
+        }
+    }
+    vm.stack.copy_within(first..end, base);
+    Ok(Flow::Return(n as usize))
 }
 
 fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -594,6 +802,26 @@ fn num_lt(a: Value, b: Value) -> bool {
         (Value::Float(p), Value::Int(q)) => lt_float_int(p, q),
         _ => false,
     }
+}
+
+/// Hands the call to the Lua version of the function.
+fn to_lua(vm: &mut Vm, a: &Args) -> Result<Flow, RtError> {
+    let slow = vm
+        .heap
+        .native(a.func)
+        .upvals
+        .first()
+        .copied()
+        .unwrap_or(Value::Nil);
+    let at = a.base + a.n;
+    vm.ensure_stack(at + a.n + 2)?;
+    vm.stack[at] = slow;
+    vm.stack.copy_within(a.base..a.base + a.n, at + 1);
+    Ok(vm.ask(Request::Call {
+        at,
+        nargs: a.n,
+        then: Cont::Lib(LibCont::Pass),
+    }))
 }
 
 fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -653,4 +881,103 @@ fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         }
     }
     to_lua(vm, &a)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Out of memory, a function is called again once garbage is
+    /// collected: with its arguments as they were, and its table too.
+    #[test]
+    fn out_of_memory_a_function_starts_again() {
+        let script = r##"
+            local meta, n = {__len = ... and function(t) return rawlen(t) end or nil}, 200
+            local list = setmetatable({}, meta)
+            for k = 1, n do
+              local garbage
+              for i = 1, 40 do garbage = {garbage, {}, {}, {}} end
+              local ok, e = pcall(function() table.insert(list, 1, k) end)
+              if not ok then return e end
+            end
+            local first, count
+            local ok, e = pcall(function() first, count = table.unpack(list), select("#", table.unpack(list)) end)
+            if not ok then return e end
+            for k = 1, n do assert(list[k] == n + 1 - k) end
+            assert(first == n and count == n and table.concat(list, ","):sub(-6) == ",3,2,1")
+            return "done"
+        "##;
+        let mut done = 0;
+        for limit in (2..120).step_by(2).map(|k| k * 1024) {
+            for len in [false, true] {
+                let lua = crate::Lua::new();
+                let f = lua.load(script).into_function().unwrap();
+                lua.set_memory_limit(lua.used_memory() + limit).unwrap();
+                let r = f.call::<String>(len).unwrap_or_else(|e| e.to_string());
+                done += usize::from(r == "done");
+                assert!(r == "done" || r.contains("not enough memory"), "{r}");
+            }
+        }
+        assert!(done > 20, "{done}");
+    }
+
+    /// A table with holes, whose elements move by one, and whose hash part
+    /// must grow after some have moved. Out of memory there, a function
+    /// goes on from that element once garbage is collected. Where that
+    /// frees nothing yet, as garbage with finalizers, it fails, and is not
+    /// started again: either way no element moves twice. What `remove`
+    /// returns, which nothing else holds by then, is still there.
+    #[test]
+    fn out_of_memory_no_element_moves_twice() {
+        let script = r##"
+            local name, meta, finalizers = ...
+            meta = ({empty = {}, len = {__len = function() return 72 end}})[meta]
+            -- The first new key takes the last free node, for `remove` none.
+            local t = {[8] = {8}, [9] = {9}, [18] = {18}, [36] = {36}, [71] = {71}, [72] = {72},
+              x = 0, y = name == "remove" and 0 or nil}
+            for i = 1, 5 do t[i] = {i} end
+            t[2], t[3] = nil, nil
+            setmetatable(t, meta)
+            assert(#t == 72)
+            local by = name == "remove" and -1 or 1
+            local want = {[1] = name == "insert" and 0 or name == "move" and 1 or nil}
+            for i = 1, 72 do if t[i] and i + by > 0 then want[i + by] = i end end
+            local new = {0}
+            local calls = {
+              insert = function() table.insert(t, 1, new) end,
+              remove = function() assert(table.remove(t, 1)[1] == 1) end,
+              move = function() table.move(t, 1, 72, 2) end,
+            }
+            -- So that the calls below need no more stack.
+            local function deep(n) return n == 0 or not deep(n - 1) end
+            deep(30)
+            collectgarbage() collectgarbage("stop")
+            local garbage = {__gc = finalizers and function() end or nil}
+            for i = 1, 300 do setmetatable({i, {}}, garbage) end
+            return function()
+              local ok, e = pcall(calls[name])
+              for i = 1, 74 do
+                local v = t[i] and t[i][1]
+                assert(v == want[i] or not ok and (not v or v == i or v == i - by), i)
+              end
+              return ok and "moved" or e
+            end
+        "##;
+        for name in ["insert", "remove", "move"] {
+            for meta in ["none", "empty", "len"] {
+                let mut failed = 0;
+                // Each state hashes in its own way.
+                for n in 0..40 {
+                    let finalizers = n % 2 == 1;
+                    let lua = crate::Lua::new();
+                    let f = lua.load(script).into_function().unwrap();
+                    let f: crate::Function = f.call((name, meta, finalizers)).unwrap();
+                    lua.set_memory_limit(lua.used_memory() + 100).unwrap();
+                    let r = f.call::<String>(()).unwrap_or_else(|e| e.to_string());
+                    let fails = finalizers && r == "not enough memory";
+                    assert!(fails || r == "moved", "{name} {meta} {finalizers}: {r}");
+                    failed += usize::from(fails);
+                }
+                assert!(failed > 0, "{name} {meta}");
+            }
+        }
+    }
 }

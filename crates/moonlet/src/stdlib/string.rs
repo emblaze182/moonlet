@@ -82,7 +82,7 @@ fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, R
             return Ok(vm.ask(Request::Call {
                 at,
                 nargs: 2,
-                then: Cont::Lib(Box::new(super::LibCont::Truncate(1))),
+                then: Cont::Lib(super::LibCont::Truncate(1)),
             }));
         }
     }
@@ -401,7 +401,7 @@ pub(crate) struct FormatState {
 }
 
 fn format(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    format_from(vm, a, 0, 0, Vec::new())
+    format_from(vm, a, 0, 0, Vec::new(), &mut None)
 }
 
 /// Appends a `%s` result with its width and precision.
@@ -427,33 +427,28 @@ pub(crate) fn format_resume(
     vm: &mut Vm,
     at: usize,
     n: usize,
-    st: FormatState,
+    mut st: Box<FormatState>,
 ) -> Result<Flow, RtError> {
-    let FormatState {
-        a,
-        i,
-        arg,
-        mut out,
-        left,
-        width,
-        precision,
-    } = st;
     let v = if n > 0 { vm.stack[at] } else { Value::Nil };
     let text = match v {
         Value::Str(s) => vm.heap.bytes(s).to_vec(),
         Value::Int(_) | Value::Float(_) => vm.tostring_basic(v).unwrap_or_default(),
         _ => return Err(vm.rt_msg("'__tostring' must return a string")),
     };
-    put_s(&mut out, &text, left, width, precision);
-    format_from(vm, a, i, arg, out)
+    put_s(&mut st.out, &text, st.left, st.width, st.precision);
+    let out = std::mem::take(&mut st.out);
+    format_from(vm, st.a, st.i, st.arg, out, &mut Some(st))
 }
 
+/// Formats from `fmt[i]` on, the arguments up to `arg` used and `out`
+/// written. `held`: the box its state waited in, to use again.
 fn format_from(
     vm: &mut Vm,
     a: Args,
     mut i: usize,
     mut arg: usize,
     mut out: Vec<u8>,
+    held: &mut Option<Box<FormatState>>,
 ) -> Result<Flow, RtError> {
     let fmt = vm.check_str(&a, 0)?;
     // Read through once: the loop indexes it at every byte.
@@ -681,10 +676,17 @@ fn format_from(
                             width: spec.width,
                             precision: spec.precision,
                         };
+                        let state = match held.take() {
+                            Some(mut held) => {
+                                *held = state;
+                                held
+                            }
+                            None => Box::new(state),
+                        };
                         return Ok(vm.ask(Request::Call {
                             at,
                             nargs: 1,
-                            then: Cont::Lib(Box::new(super::LibCont::Format(Box::new(state)))),
+                            then: Cont::Lib(super::LibCont::Format(state)),
                         }));
                     }
                 }
