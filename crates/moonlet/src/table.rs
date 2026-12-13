@@ -449,8 +449,33 @@ impl Table {
         }
     }
 
-    /// `t[key] = val` without metamethods.
+    /// `t[key] = val` without metamethods. The store into the array part
+    /// is first and inline, where it needs no saved registers: saving and
+    /// reloading one whose value comes late, as `#t` does after a search,
+    /// costs far more than the store.
+    #[inline]
     pub(crate) fn set(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &Arena<LuaStr>,
+        seed: u64,
+        mem: &mut Mem,
+    ) -> Result<(), KeyError> {
+        if let Value::Int(i) = key
+            && i >= 1
+            && (i as u64) <= self.arr.len() as u64
+        {
+            self.arr[(i - 1) as usize] = val;
+            return Ok(());
+        }
+        self.set_rest(key, val, strings, seed, mem)
+    }
+
+    /// The rest of `set`; a float key may still name a slot of the array
+    /// part.
+    #[inline(never)]
+    fn set_rest(
         &mut self,
         key: Value,
         val: Value,
@@ -1003,6 +1028,22 @@ mod tests {
         assert!(matches!(get(&heap, t, Value::Float(50.0)), Value::Int(500)));
         assert!(get(&heap, t, Value::Float(50.5)).is_nil());
         assert_eq!(len(&heap, t), 100);
+    }
+
+    /// A float key with an integer value is the integer key, whether the
+    /// key is in the array part, is appended to it or is in the hash part.
+    #[test]
+    fn float_keys_store_at_the_integer() {
+        let (mut heap, t) = setup();
+        for i in 1..=3 {
+            set(&mut heap, t, Value::Int(i), Value::Int(i));
+        }
+        for i in [2, 4, 100] {
+            set(&mut heap, t, Value::Float(i as f64), Value::Int(i * 10));
+            assert!(matches!(get(&heap, t, Value::Int(i)), Value::Int(v) if v == i * 10));
+        }
+        assert_eq!(heap.table(t).entries().count(), 5);
+        assert_eq!(heap.table(t).arr.len(), 4);
     }
 
     #[test]

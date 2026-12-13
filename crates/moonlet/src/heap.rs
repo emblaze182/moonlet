@@ -658,6 +658,24 @@ impl Gc {
         self.phase == Phase::Mark && is_set(&self.tables, t.idx)
     }
 
+    /// `t[k] = v` with no call (`Table::set_hot`); false, with nothing
+    /// done, when it needs more (`__newindex`, a new slot, a barrier while
+    /// the collector marks): the slow path. It takes the heap's parts, as
+    /// the interpreter holds others, and the seed by reference: only a
+    /// string key reads it.
+    #[inline(always)]
+    pub(crate) fn store_hot(
+        &self,
+        tables: &mut Arena<Table>,
+        seed: &u64,
+        t: TableRef,
+        k: Value,
+        v: Value,
+    ) -> bool {
+        !self.table_store_needs_barrier(t)
+            && tables.get_mut(t.idx, t.generation).set_hot(k, v, *seed)
+    }
+
     /// Whether a store into closed upvalue `u` needs the barrier now.
     #[inline(always)]
     pub(crate) fn upval_store_needs_barrier(&self, u: UpvalRef) -> bool {

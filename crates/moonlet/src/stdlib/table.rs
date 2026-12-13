@@ -532,7 +532,11 @@ fn insert_into(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     if end > pos {
         raw_shift(vm, args_end, p, p, len, pos, 1)?;
     }
-    or_collect(vm, args_end, |vm| vm.raw_set(p, Value::Int(pos), v))?;
+    let key = Value::Int(pos);
+    let (tables, seed) = (&mut vm.heap.tables, &vm.heap.seed);
+    if !vm.heap.gc.store_hot(tables, seed, p, key, v) {
+        or_collect(vm, args_end, |vm| vm.raw_set(p, key, v))?;
+    }
     Ok(Flow::Return(0))
 }
 
@@ -565,7 +569,11 @@ fn remove_from(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     if pos < len {
         raw_shift(vm, kept + 1, p, p, pos + 1, len, -1)?;
     }
-    vm.raw_set(p, Value::Int(to), Value::Nil)?;
+    let to = Value::Int(to);
+    let (tables, seed) = (&mut vm.heap.tables, &vm.heap.seed);
+    if !vm.heap.gc.store_hot(tables, seed, p, to, Value::Nil) {
+        vm.raw_set(p, to, Value::Nil)?;
+    }
     vm.stack[a.base] = vm.stack[kept];
     Ok(Flow::Return(1))
 }

@@ -3041,17 +3041,11 @@ impl Vm {
                         }
                     }};
                 }
-                // `t[k] = v` with no call (`Table::set_hot`); false, with
-                // nothing done, when it needs more (`__newindex`, a new slot,
-                // a barrier while the collector marks): the slow path.
+                // `t[k] = v` with no call, or false (`Gc::store_hot`).
                 macro_rules! set_fast {
                     ($tr:expr, $k:expr, $v:expr) => {{
-                        !self.heap.gc.table_store_needs_barrier($tr)
-                            && self.heap.tables.get_mut($tr.idx, $tr.generation).set_hot(
-                                $k,
-                                $v,
-                                self.heap.seed,
-                            )
+                        let (tables, seed) = (&mut self.heap.tables, &self.heap.seed);
+                        self.heap.gc.store_hot(tables, seed, $tr, $k, $v)
                     }};
                 }
                 macro_rules! arith {
