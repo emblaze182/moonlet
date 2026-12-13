@@ -6,3 +6,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: ./run check
+  armv7:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./run armv7

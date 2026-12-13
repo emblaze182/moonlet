@@ -66,4 +66,13 @@ RUN set -eu; \
     mkdir -p /opt/lua-tests && tar -xzf /tmp/tests.tar.gz -C /opt/lua-tests --strip-components=1; \
     rm /tmp/tests.tar.gz
 
+# armv7 (32-bit ARM): its standard library, a linker for it, and qemu-user,
+# which runs its test binaries on this machine (`./run armv7`).
+RUN rustup target add armv7-unknown-linux-gnueabihf \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
+    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf"
+
 WORKDIR /work

@@ -310,6 +310,8 @@ enum Bytes {
     Inline(u8, [u8; 7]),
     Shared(Rc<[u8]>),
 }
+// The sizes with 64-bit pointers; with 32-bit ones they are smaller.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<String>() == 16 && size_of::<Value>() == 24);
 
 impl String {

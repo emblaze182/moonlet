@@ -5552,7 +5552,7 @@ mod frame_tests {
     /// through memory: the error is one pointer.
     #[test]
     fn an_error_is_one_pointer() {
-        assert_eq!(size_of::<super::RtError>(), 8);
+        assert_eq!(size_of::<super::RtError>(), size_of::<usize>());
         // And what it points to is small: one allocation of a few words.
         assert!(
             size_of::<super::Raised>() <= 32,

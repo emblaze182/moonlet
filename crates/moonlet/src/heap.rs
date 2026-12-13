@@ -294,6 +294,8 @@ pub(crate) enum LuaStr {
     /// large string never used as a key is never read through.
     Shared { word: Cell<u32>, rc: Rc<[u8]> },
 }
+// The size with 64-bit pointers; with 32-bit ones it is smaller.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Slot<LuaStr>>() == 32);
 
 impl LuaStr {

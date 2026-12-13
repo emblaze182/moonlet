@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One command for everything. It all runs inside Docker, so builds and tests
 # are the same on any machine and in CI.
-#   ./run test | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | jsondiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
+#   ./run test | armv7 | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | jsondiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,6 +23,8 @@ in_docker() {
 
 case "${1:-help}" in
   test)  in_docker cargo test --workspace --all-features --locked ;;
+  # The same tests built for armv7 (32-bit ARM), run under qemu-user.
+  armv7) in_docker cargo test --workspace --all-features --locked --target armv7-unknown-linux-gnueabihf ;;
   # The API docs too, as docs.rs builds them: a broken link or tag fails.
   lint)  in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo deny --log-level error --offline check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p moonlet -p moonlet-json --locked -q' ;;
   fmt)   docker compose run --rm edit cargo fmt --all ;;

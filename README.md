@@ -104,7 +104,7 @@ The aim is C Lua's own speed everywhere. The slowest now are calls (`fib`, closu
 
 ## Building and testing
 
-Everything runs in Docker: `./run test`, `./run lint`, `./run suite` (the official suite), `./run diff` (output compared with C Lua 5.4.7), `./run gendiff` (generated programs compared), `./run fuzz parse|run|api|pause`, `./run speed` (against C Lua), `./run ab <benchmarks>` (the last commit against the working tree).
+Everything runs in Docker: `./run test`, `./run armv7` (the tests built for 32-bit ARM, run under emulation), `./run lint`, `./run suite` (the official suite), `./run diff` (output compared with C Lua 5.4.7), `./run gendiff` (generated programs compared), `./run fuzz parse|run|api|pause`, `./run speed` (against C Lua), `./run ab <benchmarks>` (the last commit against the working tree).
 
 ## Authorship
 

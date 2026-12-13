@@ -4,6 +4,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Fixed:** moonlet did not build for 32-bit targets, such as armv7: two checks of internal sizes assumed 64-bit pointers. CI now builds it for armv7 and runs the tests there under emulation (`./run armv7`).
 - **Changed:** a function its caller gives no name, called through `pcall` say, is named as C Lua names it: where it is found among the loaded modules, in a bad argument's message and in a traceback. Host functions were `'?'` and are now named as the engine's own: `'json.decode'`. A library function moved or copied elsewhere is named where it now is, and a host function's error shows its frame in a traceback. The search runs only when such a message is made, and its work counts against the step limit.
 - **Added:** `Lua::loaded()`, the table of loaded modules, C Lua's `package.loaded`. A host puts its modules there to have their functions named; moonlet's runner gives it to scripts as `package.loaded`.
 - **Changed:** floats are written with one exact conversion instead of two and a few temporary strings: `tostring` of floats is a third faster, and so are `%g` and `%e` in `string.format`.
