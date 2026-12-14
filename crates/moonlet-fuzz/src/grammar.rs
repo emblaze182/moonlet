@@ -380,7 +380,7 @@ impl<'a> Gen<'a> {
     pub fn deterministic(mut self, lines: usize) -> String {
         self.out.push_str(SHOW);
         for _ in 0..lines {
-            let e = match self.rng.below(21) {
+            let e = match self.rng.below(22) {
                 0..=4 => {
                     let d = 1 + self.rng.below(3) as u32;
                     self.arith(d)
@@ -396,12 +396,82 @@ impl<'a> Gen<'a> {
                 16 => self.traceback(),
                 17 => self.closing(),
                 18 => self.line_hook(),
+                19 => self.finalizing(),
                 _ => self.syntax(),
             };
             self.out
                 .push_str(&format!("try(function() return {e} end)\n"));
         }
         self.out
+    }
+
+    /// Objects with `__gc` left as garbage just before calls whose results
+    /// run up to the top of the stack, with the collector set to run
+    /// often: finalizers start between a list of values and what takes
+    /// it. The finalizers allocate, fail, yield, collect or keep their
+    /// object, and change nothing compared; what the takers count is
+    /// compared, round by round.
+    fn finalizing(&mut self) -> String {
+        let make = *self.rng.pick(&[
+            "table.unpack(T, 1, m)",
+            "string.byte(S, 1, m)",
+            "lua_unpack(T, 1, m)",
+            "tail(m)",
+            "pass(table.unpack(T, 1, m))",
+            "select(2, table.unpack(T, 1, m))",
+            "coroutine.resume(coroutine.create(lua_unpack), T, 1, m)",
+            "coroutine.wrap(lua_unpack)(T, 1, m)",
+            "pcall(table.unpack, T, 1, m)",
+            "string.unpack(string.rep('b', m), S)",
+        ]);
+        let take = *self.rng.pick(&[
+            "select('#', {make})",
+            "#{{make}}",
+            "count({make})",
+            "table.pack({make}).n",
+            "select(2, pcall(count, {make}))",
+            "count(pass({make}))",
+        ]);
+        let take = take.replace("{make}", make);
+        let fin = *self.rng.pick(&[
+            "local x = {} for i = 1, 8 do x[i] = {} end",
+            "error('in gc')",
+            "keep[#keep + 1] = o",
+            "collectgarbage('step', 0)",
+            "coroutine.yield()",
+            "setmetatable({}, getmetatable(o))",
+            "local s = string.rep('x', 100) .. tostring(#keep)",
+        ]);
+        let gc = *self.rng.pick(&[
+            "collectgarbage('incremental', 10, 400, 0)",
+            "collectgarbage('incremental', 50, 100, 1)",
+            "collectgarbage('incremental', 100, 200, 2)",
+            "collectgarbage('generational')",
+        ]);
+        let size = *self
+            .rng
+            .pick(&["r", "r * 7 % 300 + 1", "r * 37 % 1500 + 1"]);
+        let rounds = *self.rng.pick(&["30", "100", "300"]);
+        let run = *self.rng.pick(&["body", "coroutine.wrap(body)"]);
+        format!(
+            "(function() local keep = {{}} \
+             local gcmt = {{__gc = function(o) {fin} end}} \
+             local T = {{}} for i = 1, 1500 do T[i] = i end local S = string.rep('a', 1500) \
+             local function count(...) return select('#', ...) end \
+             local function pass(...) return ... end \
+             local function lua_unpack(t, i, j) return table.unpack(t, i, j) end \
+             local function tail(m) return lua_unpack(T, 1, m) end \
+             local got = {{}} \
+             local function body() for r = 1, {rounds} do local m = {size} \
+               for i = 1, r % 4 + 1 do setmetatable({{}}, gcmt) end \
+               for i = 1, r % 11 do local _ = {{}} end \
+               got[r] = {take} end end \
+             {gc} \
+             local ok, e = pcall({run}) \
+             collectgarbage('incremental', 200, 100, 13) \
+             local sum = 0 for r = 1, #got do sum = sum + got[r] * r end \
+             return ok, e, #got, sum end)()"
+        )
     }
 
     /// To-be-closed variables in nested blocks, loops and a wrapped
