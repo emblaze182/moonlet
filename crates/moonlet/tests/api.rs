@@ -2725,6 +2725,168 @@ fn memory_running_out_never_changes_a_result() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A state with `due()`: the next library function runs a whole cycle of
+/// the collector, stopped until then.
+fn collection_when_due() -> Lua {
+    let lua = Lua::new();
+    lua.load("collectgarbage('stop')").exec().unwrap();
+    let due = lua.create_function(|lua, ()| {
+        lua.load("collectgarbage('restart')").exec()?;
+        for _ in 0..8 {
+            lua.create_string("g".repeat(1 << 20))?;
+        }
+        Ok(())
+    });
+    lua.globals().set("due", due.unwrap()).unwrap();
+    lua.set_step_limit(Some(50_000_000));
+    lua
+}
+
+/// Calls whose values run up to the top when the finalizers start that the
+/// collection in them found. `take()` is a list of `N` new tables, held by
+/// nothing else; `is` says whether it gets just those.
+const OPEN: &[(&str, &str)] = &[
+    ("a library function", "due() return is(unpack(take()))"),
+    (
+        "a constructor",
+        "local t = {due() or 1, unpack(take())} return after(1, is, unpack(t))",
+    ),
+    (
+        "a Lua function's return",
+        "local function f() due() return 1, unpack(take()) end return after(1, is, f())",
+    ),
+    (
+        "a tail call",
+        "local function f() due() return unpack(take()) end return is(f())",
+    ),
+    (
+        "a Lua function's tail call",
+        "local function f() due() return is(unpack(take())) end return f()",
+    ),
+    (
+        "a vararg function",
+        "local function f(a, ...) return is(a, ...) end due() return f(unpack(take()))",
+    ),
+    ("select", "due() return is(select(2, 0, unpack(take())))"),
+    (
+        "select's results",
+        "local function f(...) due() return select(2, 0, ...) end return is(f(unpack(take())))",
+    ),
+    (
+        "pcall",
+        "due() return after(true, is, pcall(unpack, take()))",
+    ),
+    (
+        "pcall's arguments",
+        "local function f(...) due() return pcall(is, ...) end return select(2, f(unpack(take())))",
+    ),
+    (
+        "xpcall",
+        "due() return after(true, is, xpcall(unpack, print, take()))",
+    ),
+    (
+        "one result of pcall",
+        "local function f(...) return select('#', ...) == 2 and 'right' or select('#', ...) end due() return f(pcall(rawlen, {}))",
+    ),
+    (
+        "a coroutine's results",
+        "local co = create(unpack) due() return after(true, is, resume(co, take()))",
+    ),
+    (
+        "a yield's values",
+        "local co = create(function(...) due() yield(...) end) return after(true, is, resume(co, unpack(take())))",
+    ),
+    (
+        "a coroutine's arguments",
+        "local co = create(is) local function f(...) due() return resume(co, ...) end return select(2, f(unpack(take())))",
+    ),
+    (
+        "a yield's results",
+        "local co = create(function() return is(yield()) end) resume(co) local function f(...) due() return resume(co, ...) end return select(2, f(unpack(take())))",
+    ),
+    (
+        "a wrap function's results",
+        "local f = wrap(unpack) due() return is(f(take()))",
+    ),
+];
+
+#[test]
+fn a_finalizer_leaves_the_values_that_wait_as_they_are() {
+    let mut wrong = Vec::new();
+    let runs = [2, 3, 5, 40, 300]
+        .iter()
+        .flat_map(|n| [(n, ""), (n, "error('it fails')")]);
+    for (n, end) in runs {
+        for (what, script) in OPEN {
+            let script = format!(
+                "local unpack, select, rawlen, due, N = table.unpack, select, rawlen, due, {n}
+                 local pcall, xpcall, print = pcall, xpcall, print
+                 local create, resume, wrap, yield = coroutine.create, coroutine.resume, coroutine.wrap, coroutine.yield
+                 local ran, V = 0, {{}}
+                 for i = 1, N do V[i] = {{i}} end
+                 local function take() local v = V V = nil return v end
+                 local function is(...)
+                     if select('#', ...) ~= N then return select('#', ...) .. ' values' end
+                     for i = 1, N do
+                         local v = select(i, ...)
+                         if type(v) ~= 'table' or v[1] ~= i then return 'value ' .. i .. ': ' .. tostring(v) end
+                     end
+                     return 'right'
+                 end
+                 local function after(want, f, got, ...)
+                     if got ~= want then return 'first: ' .. tostring(got) end
+                     return f(...)
+                 end
+                 -- Two that take stack and memory, and collect.
+                 local mt = {{__gc = function()
+                     local t = {{}}
+                     for i = 1, 50 do t[i] = {{i}} end
+                     ran = ran + #{{unpack(t)}}
+                     collectgarbage()
+                     {end}
+                 end}}
+                 setmetatable({{}}, mt)
+                 setmetatable({{}}, mt)
+                 local function case() {script} end
+                 local r = case()
+                 return (ran == 100 and '' or 'finalizers ran: ' .. ran .. ', ') .. tostring(r)"
+            );
+            let lua = collection_when_due();
+            let got = lua
+                .load(&script)
+                .eval::<String>()
+                .unwrap_or_else(|e| e.to_string());
+            if got != "right" {
+                wrong.push(format!(
+                    "{what}, {n} {end}: {}",
+                    got.lines().next().unwrap_or("")
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_finalizer_runs_though_only_plain_instructions_follow() {
+    // As in C Lua: a script may wait in a loop for a finalizer to have
+    // run, whatever took the values that waited when it was found.
+    for call in ["f()", "g(f())", "g(pcall(f))", "local a = f()"] {
+        let lua = collection_when_due();
+        let r = lua
+            .load(format!(
+                "local unpack, pcall, done, t = table.unpack, pcall, false, {{1, 2, 3}}
+                 local function f() due() return unpack(t) end
+                 local function g(a) return a end
+                 setmetatable({{}}, {{__gc = function() done = true end}})
+                 {call}
+                 while not done do end"
+            ))
+            .exec();
+        assert!(r.is_ok(), "{call}: {r:?}");
+    }
+}
+
 #[test]
 fn a_call_from_the_host_that_found_no_memory_leaves_no_mark() {
     let lua = Lua::new();

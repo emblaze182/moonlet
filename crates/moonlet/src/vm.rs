@@ -233,6 +233,8 @@ pub(crate) enum Ret {
     Cond { k: bool },
     /// `__newindex`, `__close`: nothing.
     Discard,
+    /// A finalizer: nothing, the top as it was.
+    Finalizer { top: u32 },
     /// A `__close` called by a `Close` or `Return`: nothing, and the caller
     /// does that instruction again (for the next variable, or to go on),
     /// with the top as it was (a `return f()` counts its results up to
@@ -2001,6 +2003,7 @@ impl Vm {
                 }
             }
             Ret::Discard => {}
+            Ret::Finalizer { top } => self.top = top as usize,
             Ret::Again { top } => {
                 if let Some(f) = self.frames.last_mut() {
                     f.pc = f.pc.saturating_sub(1);
@@ -2627,7 +2630,9 @@ impl Vm {
     }
 
     /// Starts the finalizers waiting, one after another, on top of the
-    /// frame that runs; unless one is running already.
+    /// frame that runs; unless one is running already. Above the values
+    /// that run up to the top, for an instruction or a library function to
+    /// count them, and with the top put back after it, as for a hook.
     fn start_finalizers(&mut self) -> Result<(), RtError> {
         crate::cov::hit_str("gc: finalizers");
         if self.in_finalizer() {
@@ -2635,14 +2640,17 @@ impl Vm {
         }
         // It collects for itself: the instruction before is done. And
         // before a finalizer leaves its list, or it would never run.
-        let at = self.meta_slot();
+        let at = self.live_top(None);
         self.or_collect(None, move |vm| vm.ensure_stack(at + 3 + MIN_NATIVE_STACK))?;
         let Some((f, o)) = self.next_finalizer() else {
             return Ok(());
         };
         self.stack[at + 1] = f;
         self.stack[at + 2] = o;
-        self.push_cont(at, 0, Ret::Discard, Cont::Finalize, at + 1)?;
+        let ret = Ret::Finalizer {
+            top: self.top as u32,
+        };
+        self.push_cont(at, 0, ret, Cont::Finalize, at + 1)?;
         self.call_or_collect(at + 3, move |vm| vm.call_value(at + 1, 1, -1, Ret::Values))?;
         Ok(())
     }
