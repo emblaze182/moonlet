@@ -1,0 +1,44 @@
+name: fuzz
+# The fuzzer on GitHub's machines: on a push to a fuzz/ branch, 1800 s for
+# each target the engine's run and pause paths go through; or by hand,
+# with any targets and time. A runner starts from the repository's seeds
+# alone, with none of the inputs kept by earlier runs, hence the longer
+# default. Findings are kept with the run.
+on:
+  push:
+    branches: ['fuzz/**']
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: targets, as a JSON list
+        default: '["run", "api", "pause"]'
+      seconds:
+        description: seconds for each target
+        default: '1800'
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets || '["run", "api", "pause"]') }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ inputs.seconds || '1800' }}
+        run: ./run fuzz "$TARGET" "$FUZZ_SECONDS"
+      - name: collect the findings
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+        run: docker compose run --rm -T dev sh -c "mkdir -p /target/fuzz/$TARGET/findings && tar -C /target/fuzz/$TARGET -cf - findings" > findings.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: findings-${{ matrix.target }}
+          path: findings.tar
