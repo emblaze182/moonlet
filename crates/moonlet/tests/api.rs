@@ -1485,6 +1485,23 @@ fn catastrophic_pattern_backtracking_stops_at_the_step_limit() {
 }
 
 #[test]
+fn pattern_matching_counts_against_the_step_limit_over_many_calls() {
+    // 10,000 places to try in each call, none of them a match.
+    for search in ["s:find(p)", "s:match(p)", "s:gmatch(p)()", "s:gsub(p, '')"] {
+        let lua = Lua::new();
+        lua.set_step_limit(Some(500_000));
+        let err = lua
+            .load(format!(
+                "local s, p = string.rep('a', 10000), '[b]'
+                 for i = 1, 100 do local _ = {search} end"
+            ))
+            .exec()
+            .unwrap_err();
+        assert!(matches!(err, Error::StepLimit), "{search}: {err:?}");
+    }
+}
+
+#[test]
 fn too_many_results_for_the_resumer_are_an_error_resume_returns() {
     // A coroutine's results that its resumer's stack cannot take: as C
     // Lua, `resume` returns false and a message, and a `wrap` function
@@ -1994,4 +2011,773 @@ fn a_load_that_runs_out_of_memory_pays_for_its_collection() {
     assert!(matches!(e, Error::StepLimit), "{e:?}");
     let n: i64 = lua.globals().get("n").unwrap();
     assert!(n > 0 && n < 20, "{n} loads");
+}
+
+/// A script whose `f(n)` must give `right` for every `n`, though memory
+/// runs out on the way. It calls `tight()` where that is to begin: 100 KB
+/// of garbage, the collector stopped, and the limit `room` bytes above
+/// what the state holds then. So the next thing that takes more runs out,
+/// and a collection makes the room for it: all of it, or with `tight(need)`
+/// for `need` and `room` bytes. After `full()` there is no garbage, and no
+/// room for more than 1000 bytes.
+struct Tight {
+    what: &'static str,
+    right: &'static str,
+    room: usize,
+    ns: std::ops::Range<i64>,
+    script: &'static str,
+}
+
+/// What every `Tight` script starts with. `down(n, g)` calls `g` from `n`
+/// calls deep: so over a few `n` the place where the stack has to grow
+/// moves through `g` and what it calls, a few slots at a time. `place(n,
+/// g)` moves it one slot at a time, for a `g` with `...`.
+const DOWN: &str = "local tight, full, loose, tostring = tight, full, loose, tostring
+    local function down(n, g)
+        if n == 0 then local r = g() return r end
+        local r = down(n - 1, g)
+        return r
+    end
+    local function place(n, g)
+        return down(n // 3, function() return g(table.unpack({1, 2}, 1, n % 3)) end)
+    end
+    local function last(...) return select(-2, ...) end
+    local closed = 0
+    local C = setmetatable({}, {__close = function() closed = closed + 1 end})
+";
+
+impl Tight {
+    /// The results that are not `right`, each with its `n`.
+    fn wrong(&self) -> Vec<String> {
+        let names = |p: &str, n: usize| (1..=n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+        // Registers that nothing uses; sixty arguments; and as many as the
+        // compiler takes, so that a call after them has the last registers.
+        let script = format!("{DOWN}{}", self.script)
+            .replace("PAD", &format!("local {}", names("r", 30).join(",")))
+            .replace("SIXTY", &format!("'{}'", names("q", 60).join("','")))
+            .replace("MOST", &format!("local {}", names("m", 180).join(",")));
+        let script = (1..80)
+            .rev()
+            .map(|n| script.replace("REST", &vec!["0"; n].join(",")))
+            .find(|s| Lua::new().load(s).into_function().is_ok())
+            .unwrap();
+        let mut wrong = Vec::new();
+        for n in self.ns.clone() {
+            let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+            let room = self.room;
+            let tight = lua.create_function(move |lua, need: Option<usize>| {
+                if need.is_some() {
+                    lua.gc_collect()?;
+                }
+                let before = lua.used_memory();
+                for i in 0..100 {
+                    lua.create_string("g".repeat(1000 + i))?;
+                }
+                // Making this one lets go of the last string.
+                lua.create_table()?;
+                let held = need.map_or(lua.used_memory(), |need| before + need);
+                lua.set_memory_limit(held + room)
+            });
+            lua.globals().set("tight", tight.unwrap()).unwrap();
+            let full = lua.create_function(|lua, ()| {
+                lua.gc_collect()?;
+                lua.set_memory_limit(lua.used_memory() + 1000)
+            });
+            lua.globals().set("full", full.unwrap()).unwrap();
+            let loose = lua.create_function(|lua, ()| lua.set_memory_limit(0));
+            lua.globals().set("loose", loose.unwrap()).unwrap();
+            lua.set_step_limit(Some(2_000_000));
+            lua.load("collectgarbage('stop')").exec().unwrap();
+            let f: Function = lua.load(&script).eval().unwrap();
+            let got = match f.call::<String>(n) {
+                Ok(s) if s == self.right => continue,
+                Ok(s) => s,
+                Err(e) => format!("{e}"),
+            };
+            let got = got.lines().next().unwrap_or("").to_string();
+            wrong.push(format!("{}, n {n}: {got}", self.what));
+        }
+        wrong
+    }
+}
+
+const TIGHT: &[Tight] = &[
+    Tight {
+        what: "an error that closed a variable goes on",
+        right: "false not enough memory 1",
+        room: 3000,
+        ns: 0..1,
+        // (Made ten calls deep: no register here still holds it.)
+        script: "local held = {}
+            down(10, function() held[1] = string.rep('x', 400000) end)
+            local function g()
+                local a <close> = setmetatable({}, {__close = function()
+                    closed = closed + 1
+                    held[1] = nil
+                end})
+                tight()
+                local s = string.rep('y', 150000)
+                return 'ran on'
+            end
+            return function()
+                local ok, e = pcall(g)
+                loose()
+                return tostring(ok) .. ' ' .. e .. ' ' .. closed
+            end",
+    },
+    Tight {
+        what: "a concatenation goes on after __concat",
+        right: "20001aR",
+        room: 3000,
+        ns: 0..1,
+        script: "local x = string.rep('a', 20000)
+            local o = setmetatable({}, {__concat = function() tight() return 'R' end})
+            return function() local r = x .. o .. 'y' return #r .. r:sub(-2) end",
+    },
+    Tight {
+        what: "a concatenation calls __concat",
+        right: "20003aRbc",
+        room: 3000,
+        ns: 60..100,
+        script: "local x = string.rep('a', 20000)
+            local o = setmetatable({}, {__concat = function(a, b)
+                if a == x then return a .. b end
+                return 'R' .. b
+            end})
+            local function g()
+                PAD
+                tight()
+                local r = x .. o .. 'b' .. 'c'
+                return #r .. r:sub(-4)
+            end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a return closes its variables",
+        right: "v 1",
+        room: 3000,
+        ns: 60..100,
+        script: "local function g() PAD local a <close> = C tight() return 'v' end
+            return function(n) local r = down(n, g) return r .. ' ' .. closed end",
+    },
+    Tight {
+        what: "a block closes its variables",
+        right: "v 1",
+        room: 3000,
+        ns: 60..100,
+        script: "local function g() PAD do local a <close> = C tight() end return 'v' end
+            return function(n) local r = down(n, g) return r .. ' ' .. closed end",
+    },
+    Tight {
+        what: "a library function as __close fails",
+        right: "false not enough memory",
+        room: 3000,
+        ns: 0..1,
+        script: "getmetatable('').__close = string.upper
+            local s = string.rep('s', 200000)
+            local function g() local a <close> = s tight() return 'went on' end
+            return function()
+                local ok, e = pcall(g)
+                loose()
+                return tostring(ok) .. ' ' .. e
+            end",
+    },
+    Tight {
+        what: "an error closes a variable",
+        right: "false mine 1",
+        room: 3000,
+        ns: 60..100,
+        script: "local function g() PAD local a <close> = C tight() error({'mine'}) end
+            return function(n)
+                local ok, e = pcall(down, n, g)
+                return tostring(ok) .. ' ' .. e[1] .. ' ' .. closed
+            end",
+    },
+    Tight {
+        what: "a wrap function's result arrives on a stack given back",
+        right: "right",
+        room: 500,
+        ns: 0..1,
+        script: "return function()
+                local co = coroutine.wrap(function()
+                    collectgarbage()
+                    local r = {'right'}
+                    tight()
+                    return r
+                end)
+                return co()[1]
+            end",
+    },
+    Tight {
+        what: "a coroutine goes on with a value, on a stack given back",
+        right: "right",
+        room: 3000,
+        ns: 0..1,
+        script: "return function()
+                local co = coroutine.wrap(function()
+                    local v = coroutine.yield()
+                    return type(v) == 'table' and v[1] or 'other'
+                end)
+                co()
+                collectgarbage()
+                local r = {'right'}
+                tight()
+                return co(r)
+            end",
+    },
+    Tight {
+        what: "coroutine.close gives a close's error, on a stack given back",
+        right: "false attempt to index a nil value (local 'x')",
+        room: 500,
+        ns: 0..1,
+        script: "local failing = setmetatable({}, {__close = function()
+                down(20, function()
+                    collectgarbage()
+                    tight()
+                        local x
+                    x.y = 1
+                end)
+            end})
+            return function()
+                local co = coroutine.create(function()
+                    local a <close> = failing
+                    coroutine.yield()
+                end)
+                coroutine.resume(co)
+                local ok, e = coroutine.close(co)
+                return tostring(ok) .. ' ' .. e:match('attempt.*')
+            end",
+    },
+    Tight {
+        what: "the same instruction runs out again and again",
+        right: "8 rounds",
+        room: 3000,
+        ns: 0..1,
+        script: "return function()
+                local n = 0
+                tight()
+                for i = 1, 8 do
+                    local s = string.rep('z', 40000)
+                    n = i
+                end
+                return n .. ' rounds'
+            end",
+    },
+    Tight {
+        what: "match with two captures",
+        right: "20000 20000",
+        room: 30000,
+        ns: 0..1,
+        script: "local s = string.rep('a', 20000) .. ' ' .. string.rep('b', 20000)
+            return function()
+                tight()
+                local a, b = s:match('^(a+) (b+)$')
+                return #(a or '') .. ' ' .. #(b or '')
+            end",
+    },
+    Tight {
+        what: "find with a capture",
+        right: "1 20000 20000",
+        room: 3000,
+        ns: 0..1,
+        script: "local s = string.rep('a', 20000) .. ' '
+            return function()
+                tight()
+                local i, j, a = s:find('^(a+)')
+                return tostring(i) .. ' ' .. tostring(j) .. ' ' .. #(a or '')
+            end",
+    },
+    Tight {
+        what: "gmatch gives every match",
+        right: "8 words",
+        room: 3000,
+        ns: 0..8,
+        script: "local s = string.rep(string.rep('w', 3000) .. ' ', 8)
+            return function(n)
+                local words = 0
+                if n == 0 then tight() end
+                for w in s:gmatch('%w+') do
+                    words = words + 1
+                    if words == n then tight() end
+                end
+                return words .. ' words'
+            end",
+    },
+    Tight {
+        what: "a call through __call",
+        right: "1 2 3",
+        room: 3000,
+        ns: 60..100,
+        script: "local o = setmetatable({}, {__call = function(_, a, b, c)
+                return tostring(a) .. ' ' .. tostring(b) .. ' ' .. tostring(c)
+            end})
+            local function g() tight() PAD local r = o(1, 2, 3) return r end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a call through two __call",
+        right: "1 2 3",
+        room: 3000,
+        ns: 60..100,
+        script: "local p = setmetatable({}, {__call = function(_, _, a, b, c)
+                return tostring(a) .. ' ' .. tostring(b) .. ' ' .. tostring(c)
+            end})
+            local o = setmetatable({}, {__call = p})
+            local function g() tight() PAD local r = o(1, 2, 3) return r end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a call through thirty __call above a function's last registers",
+        right: "31 1",
+        room: 3000,
+        ns: 200..300,
+        script: "local o = function(...) return select('#', ...), (select(-1, ...)) end
+            for i = 1, 30 do o = setmetatable({}, {__call = o}) end
+            local function g(...)
+                MOST
+                tight()
+                local n, v = last(REST, o(1))
+                return n .. ' ' .. v
+            end
+            return function(n) return place(n, g) end",
+    },
+    Tight {
+        what: "a library function as __call",
+        right: "40000",
+        room: 3000,
+        ns: 0..1,
+        script: "getmetatable('').__call = string.rep
+            return function() tight() return tostring(#('ab')(20000)) end",
+    },
+    Tight {
+        what: "a vararg function's arguments",
+        right: "q1 q60 60",
+        room: 3000,
+        ns: 60..100,
+        script: "local function v(...)
+                return (...) .. ' ' .. select(60, ...) .. ' ' .. select('#', ...)
+            end
+            local function g() tight() local r = v(SIXTY) return r end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a vararg function with few registers",
+        right: "q60",
+        room: 3000,
+        ns: 200..300,
+        script: "local select = select
+            local function v(...) return select(60, ...) end
+            local function g(...) tight() local r = v(SIXTY) return r end
+            return function(n) return place(n, g) end",
+    },
+    Tight {
+        what: "a vararg function's arguments, five of them named",
+        right: "q1 q60 55",
+        room: 3000,
+        ns: 60..100,
+        script: "local function v(a, b, c, d, e, ...)
+                return a .. ' ' .. select(55, ...) .. ' ' .. select('#', ...)
+            end
+            local function g() tight() local r = v(SIXTY) return r end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a return hook",
+        right: "3 values",
+        room: 3000,
+        ns: 60..100,
+        script: "local function three(...) PAD return ... end
+            local function g()
+                tight()
+                debug.sethook(function() end, 'r')
+                local n = select('#', three(1, 2, 3))
+                debug.sethook()
+                return n .. ' values'
+            end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a call hook is called once",
+        right: "1 40000",
+        room: 3000,
+        ns: 0..1,
+        script: "local rep = string.rep
+            return function()
+                local calls = 0
+                debug.sethook(function()
+                    if debug.getinfo(2, 'f').func == rep then
+                        calls = calls + 1
+                        if calls == 1 then tight() end
+                    end
+                end, 'c')
+                local s = rep('ab', 20000)
+                debug.sethook()
+                return calls .. ' ' .. #s
+            end",
+    },
+    Tight {
+        what: "a plain call",
+        right: "7",
+        room: 3000,
+        ns: 60..100,
+        script: "local function seven() return 7 end
+            local function g() tight() PAD local r = seven() return r end
+            return function(n) return '' .. down(n, g) end",
+    },
+    Tight {
+        what: "an xpcall handler",
+        right: "false h mine",
+        room: 3000,
+        ns: 60..100,
+        script: "local function h(e) return 'h ' .. e[1] end
+            local function bad() tight() PAD error({'mine'}) end
+            local function g()
+                local ok, e = xpcall(bad, h)
+                return tostring(ok) .. ' ' .. tostring(e)
+            end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "a coroutine's error arrives on a stack given back",
+        right: "true false mine",
+        room: 3000,
+        ns: 60..100,
+        script: "local function g()
+                local co = coroutine.create(function()
+                    collectgarbage()
+                    tight()
+                    error({'mine'})
+                end)
+                local ok, e = coroutine.resume(co)
+                return tostring(ok) .. ' ' .. e[1]
+            end
+            return function(n)
+                local ok, r = pcall(down, n, g)
+                return tostring(ok) .. ' ' .. tostring(r)
+            end",
+    },
+    Tight {
+        what: "a pcall's results under a return hook",
+        right: "true false mine",
+        room: 3000,
+        ns: 60..100,
+        script: "local function g()
+                debug.sethook(function() end, 'r')
+                tight()
+                PAD
+                local ok, e = pcall(error, {'mine'})
+                debug.sethook()
+                return tostring(ok) .. ' ' .. e[1]
+            end
+            return function(n)
+                local ok, r = pcall(down, n, g)
+                debug.sethook()
+                return tostring(ok) .. ' ' .. tostring(r)
+            end",
+    },
+    Tight {
+        what: "coroutine.close from a function's last registers",
+        right: "false mine",
+        room: 3000,
+        ns: 200..300,
+        script: "local co = coroutine.create(function() error({'mine'}) end)
+            coroutine.resume(co)
+            local close = coroutine.close
+            local function g(...)
+                MOST
+                tight()
+                local ok, e = last(REST, close(co))
+                return tostring(ok) .. ' ' .. e[1]
+            end
+            return function(n) return place(n, g) end",
+    },
+    Tight {
+        what: "an xpcall handler above a function's last registers",
+        right: "false h mine",
+        room: 3000,
+        ns: 200..300,
+        script: "local function h(e) return 'h ' .. e[1] end
+            local function bad(...) MOST tight() last(REST, error({'mine'})) end
+            local function g(...)
+                local ok, e = xpcall(bad, h, ...)
+                return tostring(ok) .. ' ' .. tostring(e)
+            end
+            return function(n) return place(n, g) end",
+    },
+    Tight {
+        what: "an error closes a variable above a function's last registers",
+        right: "false mine 1",
+        room: 3000,
+        ns: 200..300,
+        script: "local function g(...)
+                local a <close> = C
+                MOST
+                tight()
+                last(REST, error({'mine'}))
+            end
+            return function(n)
+                local ok, e = pcall(place, n, g)
+                return tostring(ok) .. ' ' .. e[1] .. ' ' .. closed
+            end",
+    },
+    Tight {
+        what: "gmatch with 32 captures above a function's last registers",
+        right: "true 97",
+        room: 3000,
+        ns: 200..300,
+        script: "local s, p = ('w'):rep(32 * 8), '()' .. ('(w)'):rep(31) .. 'w'
+            local select = select
+            local function g(...)
+                MOST
+                local it = s:gmatch(p)
+                it() it()
+                tight()
+                last(REST, it())
+                return (it())
+            end
+            return function(n)
+                local ok, i = pcall(place, n, g)
+                return tostring(ok) .. ' ' .. i
+            end",
+    },
+    Tight {
+        what: "the same under a return hook",
+        right: "true 97",
+        room: 3000,
+        ns: 200..300,
+        script: "local s, p = ('w'):rep(32 * 8), '()' .. ('(w)'):rep(31) .. 'w'
+            local select = select
+            local function g(...)
+                MOST
+                local it = s:gmatch(p)
+                it() it()
+                debug.sethook(type, 'r')
+                tight()
+                last(REST, it())
+                debug.sethook()
+                return (it())
+            end
+            return function(n)
+                local ok, i = pcall(place, n, g)
+                return tostring(ok) .. ' ' .. i
+            end",
+    },
+    Tight {
+        what: "match with 32 captures, called by pcall",
+        right: "true 32000",
+        room: 30000,
+        ns: 0..10,
+        script: "local s, p = ('w'):rep(32000), ('(' .. ('w'):rep(1000) .. ')'):rep(32)
+            return function(n)
+                tight()
+                local held = ('h'):rep(n * 1000)
+                local t = {pcall(string.match, s, p)}
+                loose()
+                return tostring(t[1]) .. ' ' .. #table.concat(t, '', 2)
+            end",
+    },
+    Tight {
+        what: "a coroutine's error finds no room in its resumer",
+        right: "false not enough memory",
+        room: 0,
+        ns: 250..252,
+        script: "local function g()
+                return coroutine.resume(coroutine.create(function() full() error('mine', 0) end))
+            end
+            return function(n)
+                local ok, e = pcall(down, n, g)
+                loose()
+                return tostring(ok) .. ' ' .. tostring(e)
+            end",
+    },
+    Tight {
+        what: "a closed coroutine's error finds no room in its resumer",
+        right: "false not enough memory 1",
+        room: 0,
+        ns: 250..252,
+        script: "local filling = setmetatable({}, {__close = function()
+                closed = closed + 1
+                full()
+            end})
+            local function g()
+                return coroutine.wrap(function()
+                    local a <close> = filling
+                    error('mine', 0)
+                end)()
+            end
+            return function(n)
+                local ok, e = pcall(down, n, g)
+                loose()
+                return tostring(ok) .. ' ' .. tostring(e) .. ' ' .. closed
+            end",
+    },
+    Tight {
+        what: "a return hook finds no room for pcall's results",
+        right: "as it should",
+        room: 0,
+        ns: 60..100,
+        script: "local function g()
+                debug.sethook(function() end, 'r')
+                full()
+                PAD
+                local ok, e = pcall(error, 'mine', 0)
+                debug.sethook()
+                return tostring(ok) .. ' ' .. tostring(e)
+            end
+            return function(n)
+                local ok, r = pcall(down, n, g)
+                debug.sethook()
+                loose()
+                r = tostring(ok) .. ' ' .. tostring(r)
+                return (r == 'true false mine' or r == 'false not enough memory')
+                    and 'as it should' or r
+            end",
+    },
+    Tight {
+        what: "a finished instruction does not run again for a finalizer",
+        right: "8193",
+        room: 2000,
+        ns: 200..300,
+        script: "local insert = table.insert
+            local t = {}
+            for i = 1, 8192 do t[i] = i end
+            local function g(...)
+                MOST
+                local o = setmetatable({}, {__gc = function() end})
+                tight(131072)
+                o = nil
+                insert(t, 1)
+                last(REST, 1, 1, 1)
+            end
+            return function(n)
+                pcall(place, n, g)
+                loose()
+                return tostring(#t)
+            end",
+    },
+    Tight {
+        what: "a finalizer starts before its cycle's sweep",
+        right: "1 ran",
+        room: 3000,
+        ns: 60..100,
+        script: "local ran = 0
+            local function g()
+                setmetatable({}, {__gc = function() ran = ran + 1 end})
+                tight()
+                collectgarbage('incremental', 100, 1, 1)
+                repeat until collectgarbage('step', 0)
+                loose()
+                collectgarbage()
+                return ran .. ' ran'
+            end
+            return function(n) return down(n, g) end",
+    },
+    Tight {
+        what: "concatenations run out again and again",
+        right: "8 rounds",
+        room: 3000,
+        ns: 0..1,
+        script: "local x = string.rep('x', 40000)
+            return function()
+                local n = 0
+                tight()
+                for i = 1, 8 do
+                    local s = x .. i
+                    n = i
+                end
+                return n .. ' rounds'
+            end",
+    },
+    Tight {
+        what: "a concatenation finds no room",
+        right: "false not enough memory",
+        room: 3000,
+        ns: 0..1,
+        script: "local x = string.rep('x', 200000)
+            return function()
+                tight()
+                local ok, e = pcall(function() return x .. 'y' end)
+                loose()
+                return tostring(ok) .. ' ' .. tostring(e)
+            end",
+    },
+    Tight {
+        what: "a library function that ran again is not in a later traceback",
+        right: "false clean",
+        room: 3000,
+        ns: 0..1,
+        script: "local rep = string.rep
+            local function g()
+                tight()
+                local s = rep('z', 40000)
+                return s.x.y
+            end
+            return function()
+                local ok, e = xpcall(g, debug.traceback)
+                return tostring(ok) .. ' ' .. (e:find('rep') and e or 'clean')
+            end",
+    },
+];
+
+#[test]
+fn memory_running_out_never_changes_a_result() {
+    let wrong: Vec<String> = TIGHT.iter().flat_map(Tight::wrong).collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_call_from_the_host_that_found_no_memory_leaves_no_mark() {
+    let lua = Lua::new();
+    lua.load("collectgarbage('stop')").exec().unwrap();
+    let t = lua.create_table().unwrap();
+    let insert: Function = lua.load("return table.insert").eval().unwrap();
+    let rep: Function = lua
+        .load("return #string.rep('y', 90000)")
+        .into_function()
+        .unwrap();
+    lua.set_memory_limit(lua.used_memory() + 1000).unwrap();
+    while insert.call::<()>((&t, 1)).is_ok() {}
+    lua.set_memory_limit(0).unwrap();
+    lua.create_string("x".repeat(200_000)).unwrap();
+    lua.create_table().unwrap();
+    // (Room for the call's registers.)
+    lua.set_memory_limit(lua.used_memory() + 10_000).unwrap();
+    assert_eq!(rep.call::<i64>(()).unwrap(), 90_000);
+}
+
+#[test]
+fn a_deep_recursion_that_closes_ends_when_memory_runs_out() {
+    let lua = Lua::new();
+    lua.set_memory_limit(1 << 20).unwrap();
+    lua.set_step_limit(Some(1_000_000));
+    let e = lua
+        .load(
+            "local C = setmetatable({}, {__close = function() end})
+             local function f(n)
+                 local a <close> = C
+                 if n > 0 then f(n - 1) end
+             end
+             f(10000)",
+        )
+        .exec()
+        .unwrap_err();
+    assert!(matches!(e, Error::MemoryError(_)), "{e:?}");
+}
+
+#[test]
+fn a_host_function_keeps_its_place_when_an_inner_one_returns_too_much() {
+    let lua = Lua::new();
+    let many = lua.create_function(|_, ()| Ok(moonlet::Variadic(vec![1; 2_000_000])));
+    lua.globals().set("many", many.unwrap()).unwrap();
+    let outer = lua.create_function(|lua, f: Function| {
+        assert!(f.call::<()>(()).is_err());
+        Ok(lua.error_with_position("here").to_string())
+    });
+    lua.globals().set("outer", outer.unwrap()).unwrap();
+    let place: String = lua
+        .load("local e = outer(function() local n = select('#', many()) end) return e")
+        .set_name("=f")
+        .eval()
+        .unwrap();
+    assert!(place.contains("f:1: here"), "{place}");
 }

@@ -10,7 +10,7 @@ use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
 use crate::value::*;
-use crate::vm::{Args, Builtin, Cont, Event, Flow, Raised, RtError, Vm};
+use crate::vm::{Args, Builtin, Cont, Event, Flow, RtError, Vm};
 use std::borrow::Cow;
 
 /// `sort` for what is not plain. Errors carry no position of their own
@@ -242,32 +242,6 @@ fn ask<const N: usize>(
     Ok(vm.call_then(at, N - 1, Cont::Lib(then)))
 }
 
-/// What `f` gives: out of memory, once more after a collection. The live
-/// slots end at `end`. A function that moves elements takes this for each
-/// one it sets: started again from its beginning, it would move those
-/// before it twice.
-#[inline(always)]
-fn or_collect<T>(
-    vm: &mut Vm,
-    end: usize,
-    f: impl Fn(&mut Vm) -> Result<T, RtError>,
-) -> Result<T, RtError> {
-    match f(vm) {
-        Err(e) if matches!(*e.0, Raised::Memory) => {
-            if vm.pay_for_emergency_collection() {
-                vm.collect_from(Some(end));
-                let again = f(vm);
-                if !matches!(&again, Err(e) if matches!(*e.0, Raised::Memory)) {
-                    return again;
-                }
-            }
-            vm.no_retry();
-            Err(e)
-        }
-        r => r,
-    }
-}
-
 /// The function that goes on once it has the length of its table. (Four
 /// bytes: with one, every call that leaves a `Cont` costs more.)
 #[derive(Clone, Copy, Debug)]
@@ -328,7 +302,7 @@ pub(super) fn len_resume(
         AfterLen::Insert | AfterLen::Remove => after_len(vm, a, len, then),
         // These change nothing, so they can start again.
         AfterLen::Concat | AfterLen::Unpack => {
-            or_collect(vm, base + n, |vm| after_len(vm, a, len, then))
+            vm.or_collect(Some(base + n), move |vm| after_len(vm, a, len, then))
         }
     }
 }
@@ -441,7 +415,9 @@ pub(super) fn shift_from(
                     s.step = Step::Get;
                     s.i += if s.i < to { 1 } else { -1 };
                 }
-                let set = or_collect(vm, at + 1, |vm| vm.newindex_or_handler(dst, key, v, false));
+                let set = vm.or_collect(Some(at + 1), move |vm| {
+                    vm.newindex_or_handler(dst, key, v, false)
+                });
                 if let Some((h, t)) = set? {
                     return ask(vm, at, &[h, t, key, v], LibCont::Shift(s));
                 }
@@ -458,7 +434,9 @@ pub(super) fn shift_from(
                 vm.charge_steps(1)?;
                 s.step = Step::Return;
                 let key = Value::Int(to);
-                let set = or_collect(vm, at + 1, |vm| vm.newindex_or_handler(dst, key, v, false));
+                let set = vm.or_collect(Some(at + 1), move |vm| {
+                    vm.newindex_or_handler(dst, key, v, false)
+                });
                 if let Some((h, t)) = set? {
                     return ask(vm, at, &[h, t, key, v], LibCont::Shift(s));
                 }
@@ -489,7 +467,7 @@ fn raw_shift(
     loop {
         let v = vm.raw_get(src, Value::Int(i));
         let key = Value::Int(i.wrapping_add(by));
-        or_collect(vm, end, |vm| vm.raw_set(dst, key, v))?;
+        vm.or_collect(Some(end), move |vm| vm.raw_set(dst, key, v))?;
         if i == to {
             return Ok(());
         }
@@ -535,7 +513,7 @@ fn insert_into(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     let key = Value::Int(pos);
     let (tables, seed) = (&mut vm.heap.tables, &vm.heap.seed);
     if !vm.heap.gc.store_hot(tables, seed, p, key, v) {
-        or_collect(vm, args_end, |vm| vm.raw_set(p, key, v))?;
+        vm.or_collect(Some(args_end), move |vm| vm.raw_set(p, key, v))?;
     }
     Ok(Flow::Return(0))
 }

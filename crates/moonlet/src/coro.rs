@@ -378,7 +378,9 @@ impl Vm {
     fn room_for_results(&mut self, at: usize, n: usize) -> Result<bool, RtError> {
         let needed = at + n + 1 + crate::vm::MIN_NATIVE_STACK;
         if self.stack_fits(needed) {
-            self.ensure_stack(needed)?;
+            // The results are safe from the collector meanwhile: on the
+            // stack of the thread they come from, or in its `Info::error`.
+            self.or_collect(None, move |vm| vm.ensure_stack(needed))?;
             return Ok(true);
         }
         const MSG: &str = "too many results to resume";
@@ -489,13 +491,15 @@ impl Vm {
             let info = &mut self.info[me as usize];
             info.closing = None;
             info.status = Status::Dead;
-            info.error = None;
+            // The collector finds it there until the resumer has it.
+            info.error = Some(value);
             self.close_all_upvals();
             self.unwinding.clear();
             let values: &[Value] = if ok { &[] } else { &[value] };
-            self.back_to_resumer(Value::Bool(ok), values)?;
+            let given = self.back_to_resumer(Value::Bool(ok), values);
+            self.info[me as usize].error = None;
             self.release_thread_stack(me);
-            return Ok(self.wrap_error(value));
+            return given.map(|()| self.wrap_error(value));
         }
         // An error nothing in it caught: it dies as it is, its frames kept
         // as C Lua keeps them, to look at (`debug.traceback(co)`) and for
@@ -739,6 +743,9 @@ impl Vm {
             Status::Normal => return Err(self.rt_msg("cannot close a normal coroutine")),
             _ => {}
         }
+        // Room for both results first: once the coroutine has given up its
+        // error, nothing may fail.
+        self.ensure_stack(func + 3 + crate::vm::MIN_NATIVE_STACK)?;
         let pending = self.saved(id).is_some_and(|s| !s.tbc.is_empty());
         let results: Vec<Value> = if !pending {
             match self.close_coroutine(co)? {
@@ -766,7 +773,6 @@ impl Vm {
                 RtError::closing()
             });
         };
-        self.ensure_stack(func + 1 + results.len() + crate::vm::MIN_NATIVE_STACK)?;
         for (i, v) in results.iter().enumerate() {
             self.stack[func + 1 + i] = *v;
         }

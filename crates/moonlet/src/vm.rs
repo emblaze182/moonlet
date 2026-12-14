@@ -449,12 +449,19 @@ const EVENTS: [&str; 15] = [
     "__pairs",
 ];
 
+/// The state of the engine. In memory in this order (`repr(C)`), so that
+/// no field added or taken away moves those the hot loop reads or those a
+/// switch between threads exchanges, the first ten: ARM loads 16 bytes at
+/// once only from an offset that is a multiple of 16, and a pair of
+/// registers only from one up to 504.
+#[repr(C)]
 pub(crate) struct Vm {
-    pub heap: Heap,
     pub stack: Vec<Value>,
-    pub frames: Vec<Frame>,
     /// The first free slot after a multiple-value result.
     pub top: usize,
+    pub frames: Vec<Frame>,
+    /// Steps left for the current call from the host.
+    pub steps: i64,
     /// The state of each continuation frame, in the same order.
     pub(crate) conts: Vec<Cont>,
     /// Open upvalues by stack slot, ascending.
@@ -464,8 +471,13 @@ pub(crate) struct Vm {
     /// Errors waiting while a `__close` runs for them (one per
     /// `Cont::Unwind` frame).
     pub(crate) unwinding: Vec<RtError>,
+    /// A concatenation waiting for its `__concat` result: (a, b, total).
+    pub(crate) concat_pending: Option<(usize, usize, usize)>,
+    /// The running thread's hook (see `hook.rs`).
+    pub hook: crate::hook::Hook,
     /// The running thread's id (0: the main thread).
     pub(crate) current: u32,
+    pub heap: Heap,
     /// The state of each thread that is not running, at its `Info::home`;
     /// the running thread's place there is empty. A switch exchanges the
     /// state in the VM with the next thread's and the two places, no more.
@@ -490,27 +502,22 @@ pub(crate) struct Vm {
     /// The registry as `debug.getregistry` gives it, as C Lua's: the main
     /// thread at 1, the globals at 2, and `_LOADED`, the libraries by name.
     pub registry_table: Option<TableRef>,
-    /// The running thread's hook (see `hook.rs`).
-    pub hook: crate::hook::Hook,
     events: Vec<StrRef>,
     arith_events: Vec<StrRef>,
     memory_message: StrRef,
-    /// Steps left for the current call from the host.
-    pub steps: i64,
     pub step_limit: Option<u64>,
     pub pending: Option<Pending>,
     /// For each host call in progress: the slots below belong to it.
     host_floors: Vec<usize>,
-    /// A concatenation waiting for its `__concat` result: (a, b, total).
-    pub(crate) concat_pending: Option<(usize, usize, usize)>,
     pub host_depth: u32,
     /// An error being handled (for `xpcall`), kept alive.
     pub error_slot: Value,
     /// A message handler is being started (its frame is not there yet):
     /// it may use the room past the limits.
     starting_handler: bool,
-    /// The instruction a memory error was retried at, to retry once.
-    retried: Option<(usize, usize)>,
+    /// The memory error on its way has had its second try (`or_collect`):
+    /// what it goes through on its way out gives it no other.
+    no_retry: bool,
     pub guard: Option<crate::stack::StackGuard>,
     /// Lua functions the embedding API keeps for itself.
     pub helpers: Vec<Option<Value>>,
@@ -550,6 +557,11 @@ pub(crate) struct Vm {
     /// taken at once, as `request` is, and `Running` otherwise.
     then: Cont,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(Vm, stack) % 16 == 0);
+    assert!(std::mem::offset_of!(Vm, frames) % 16 == 0);
+};
 
 /// The metamethod event an instruction calls, when it calls one.
 pub(crate) fn meta_event(op: &Op) -> Option<&'static str> {
@@ -675,7 +687,7 @@ impl Vm {
             host_depth: 0,
             error_slot: Value::Nil,
             starting_handler: false,
-            retried: None,
+            no_retry: false,
             guard: None,
             helpers: Vec::new(),
             random: [0; 4],
@@ -1354,7 +1366,10 @@ impl Vm {
                 let below = self.extent(rest, 0, len).min(last.base);
                 top.max(below).max(end).min(len)
             }
-            _ => self.extent(&self.frames, top.max(self.top), len),
+            _ => {
+                let top = top.max(self.top).max(call_end.unwrap_or(0));
+                self.extent(&self.frames, top, len)
+            }
         }
     }
 
@@ -1364,8 +1379,14 @@ impl Vm {
         let mut top = top;
         for (i, f) in frames.iter().enumerate() {
             let own = match &f.kind {
-                Kind::Lua { closure, .. } => {
-                    f.base + self.heap.closure(*closure).proto.max_stack as usize + EXTRA
+                Kind::Lua {
+                    closure, nvarargs, ..
+                } => {
+                    // Before its first instruction a vararg function's
+                    // arguments may go past its registers.
+                    let args = if f.pc == 0 { *nvarargs as usize } else { 0 };
+                    let registers = self.heap.closure(*closure).proto.max_stack as usize;
+                    f.base + args.max(registers + EXTRA)
                 }
                 Kind::Cont { at } => (*at as usize).max(f.base) + MIN_NATIVE_STACK,
                 Kind::Boundary => f.base + MIN_NATIVE_STACK,
@@ -1598,50 +1619,45 @@ impl Vm {
         nres: i32,
         ret: Ret,
     ) -> Result<Called, RtError> {
-        let mut nargs = nargs;
-        // `__call` may make a value callable; follow it a few times.
-        for _ in 0..MAX_META_CHAIN {
-            match self.stack[func] {
-                Value::Closure(c) => {
-                    return self.push_lua(c, func, nargs, nres, ret, false);
-                }
-                Value::Native(n) => {
-                    let native = self.heap.native(n);
-                    return match native.kind.clone() {
-                        NativeKind::Builtin(f) => {
-                            self.call_builtin(f, n, func, nargs, nres, ret, false)
-                        }
-                        NativeKind::Host(_) => {
-                            if self.hook.mask & crate::hook::MASK_CALL != 0
-                                && let Some(c) = self.hook_native_call(func, nargs, nres, ret)?
-                            {
-                                return Ok(c);
-                            }
-                            self.pending = Some(Pending {
-                                func,
-                                nargs,
-                                nres,
-                                ret,
-                                native: n,
-                            });
-                            Ok(Called::Host)
-                        }
-                    };
-                }
-                v => {
-                    let h = self.metamethod(v, self.event(Event::Call));
-                    if h.is_nil() {
-                        return Err(self.call_error(v));
+        if let Value::Native(n) = self.stack[func] {
+            return match self.heap.native(n).kind.clone() {
+                NativeKind::Builtin(f) => self.call_builtin(f, n, func, nargs, nres, ret, false),
+                NativeKind::Host(_) => {
+                    if self.hook.mask & crate::hook::MASK_CALL != 0
+                        && let Some(c) = self.hook_native_call(func, nargs, nres, ret)?
+                    {
+                        return Ok(c);
                     }
-                    // Insert the handler before the arguments: a step, and
-                    // the arguments moved up.
-                    self.charge_steps(1 + nargs / VALUES_PER_STEP)?;
-                    self.ensure_stack(func + nargs + 2)?;
-                    self.stack.copy_within(func..func + nargs + 1, func + 1);
-                    self.stack[func] = h;
-                    nargs += 1;
+                    self.pending = Some(Pending {
+                        func,
+                        nargs,
+                        nres,
+                        ret,
+                        native: n,
+                    });
+                    Ok(Called::Host)
                 }
+            };
+        }
+        // `__call` may make a value callable; follow it a few times. Each
+        // time the arguments move, so the instruction cannot run again:
+        // what may run out of memory collects for itself.
+        for nargs in (nargs..).take(MAX_META_CHAIN) {
+            let v = self.stack[func];
+            let end = func + 1 + nargs;
+            if v.is_function() {
+                return self.call_or_collect(end, move |vm| vm.call_value(func, nargs, nres, ret));
             }
+            let h = self.metamethod(v, self.event(Event::Call));
+            if h.is_nil() {
+                return Err(self.call_error(v));
+            }
+            // Insert the handler before the arguments: a step, and the
+            // arguments moved up.
+            self.charge_steps(1 + nargs / VALUES_PER_STEP)?;
+            self.or_collect(Some(end), move |vm| vm.ensure_stack(end + 1))?;
+            self.stack.copy_within(func..end, func + 1);
+            self.stack[func] = h;
         }
         Err(self.rt_msg("'__call' chain too long; possible loop"))
     }
@@ -2124,9 +2140,10 @@ impl Vm {
                     ));
                 };
                 match self.heap.native(n).kind.clone() {
-                    NativeKind::Builtin(f) => {
-                        self.call_builtin_now(f, n, func, nargs, nres, ret, false)
-                    }
+                    // Its hook has run, so it alone is called again.
+                    NativeKind::Builtin(f) => self.call_or_collect(func + 1 + nargs, move |vm| {
+                        vm.call_builtin_now(f, n, func, nargs, nres, ret, false)
+                    }),
                     NativeKind::Host(_) => {
                         self.pending = Some(Pending {
                             func,
@@ -2316,8 +2333,10 @@ impl Vm {
         };
         let mut raised_by = self.raised_by.take();
         // Again from here after an error leaves a coroutine through `wrap`:
-        // the resumer may have an `xpcall` of its own.
+        // the resumer may have an `xpcall` of its own. And with a new error
+        // raised on the way.
         'threads: loop {
+            self.no_retry = false;
             let catchable = !matches!(*e.0, Raised::Steps);
             // A new error, not one on its way to an `xpcall` or a close.
             let fresh = catchable && !matches!(*e.0, Raised::Handled { .. } | Raised::Closing);
@@ -2330,16 +2349,21 @@ impl Vm {
                     self.error_slot = v;
                     let at = self.live_top(None);
                     self.starting_handler = true;
-                    let started = self.ensure_stack(at + 2 + MIN_NATIVE_STACK).and_then(|()| {
-                        self.stack[at] = handler;
-                        self.stack[at + 1] = v;
-                        let handler_cont = Cont::Handler {
-                            depth: depth as u32,
-                            raised_by,
-                        };
-                        self.push_cont(at, -1, Ret::Values, handler_cont, at)?;
-                        self.call_value(at, 1, -1, Ret::Values)
-                    });
+                    let room = at + 2 + MIN_NATIVE_STACK;
+                    let started = self
+                        .or_collect(None, move |vm| vm.ensure_stack(room))
+                        .and_then(|()| {
+                            self.stack[at] = handler;
+                            self.stack[at + 1] = v;
+                            let handler_cont = Cont::Handler {
+                                depth: depth as u32,
+                                raised_by,
+                            };
+                            self.push_cont(at, -1, Ret::Values, handler_cont, at)?;
+                            self.call_or_collect(at + 2, move |vm| {
+                                vm.call_value(at, 1, -1, Ret::Values)
+                            })
+                        });
                     self.starting_handler = false;
                     match started {
                         Ok(_) => return Ok(()),
@@ -2359,9 +2383,9 @@ impl Vm {
                 // it is, without unwinding: its to-be-closed variables wait
                 // for `coroutine.close`.
                 if floor.is_none() && self.current != 0 && self.uncaught_in_coroutine() {
-                    match self.coroutine_failed(e, raised_by)? {
-                        None => return Ok(()),
-                        Some(again) => {
+                    match self.coroutine_failed(e, raised_by) {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(again)) | Err(again) => {
                             // Raised again in the resumer, by the `wrap`
                             // function that is in its frames already.
                             raised_by = None;
@@ -2379,24 +2403,20 @@ impl Vm {
                 let catches = fresh && !floor.is_some_and(|f| fi < f);
                 let is_cont = matches!(frame.kind, Kind::Cont { .. });
                 let cont = if is_cont { self.conts.last() } else { None };
-                match (&frame.kind, cont) {
+                let caught = match (&frame.kind, cont) {
                     (Kind::Boundary, _) => return Err(e),
-                    (Kind::CoBase, _) => match self.coroutine_failed(e, None)? {
-                        None => return Ok(()),
-                        Some(again) => {
-                            // Raised again in the resumer, by the `wrap`
-                            // function that is in its frames already.
-                            raised_by = None;
-                            e = again;
-                            continue 'threads;
-                        }
+                    (Kind::CoBase, _) => match self.coroutine_failed(e, None) {
+                        Ok(None) => Ok(()),
+                        // Raised again in the resumer, by the `wrap`
+                        // function that is in its frames already.
+                        Ok(Some(again)) | Err(again) => Err(again),
                     },
                     (Kind::Cont { .. }, Some(Cont::Pcall)) if catches => {
                         let base = frame.base;
                         self.close_upvals(base);
                         self.tbc.retain(|&s| s < base);
                         let v = self.error_value(e);
-                        return self.deliver_failure(v);
+                        self.deliver_failure(v)
                     }
                     // An error in `load`'s reader: `load` returns nil and
                     // the error, as in C Lua.
@@ -2407,7 +2427,7 @@ impl Vm {
                         self.close_upvals(base);
                         self.tbc.retain(|&s| s < base);
                         let v = self.error_value(e);
-                        return self.deliver_results(Value::Nil, v);
+                        self.deliver_results(Value::Nil, v)
                     }
                     (Kind::Cont { .. }, Some(Cont::Xpcall { .. })) if matches!(*e.0, Raised::Handled { depth, .. } if depth == fi) =>
                     {
@@ -2415,7 +2435,7 @@ impl Vm {
                         self.close_upvals(base);
                         self.tbc.retain(|&s| s < base);
                         let v = self.error_value(e);
-                        return self.deliver_failure(v);
+                        self.deliver_failure(v)
                     }
                     (Kind::Cont { at }, Some(Cont::Finalize)) if catches => {
                         // An error in a finalizer is a warning; then as if
@@ -2426,7 +2446,7 @@ impl Vm {
                         let v = self.error_value(e);
                         self.warn_error("__gc", v);
                         self.top = at;
-                        return Ok(());
+                        Ok(())
                     }
                     (Kind::Cont { .. }, Some(Cont::Handler { depth, .. })) if catches => {
                         // The message handler failed itself.
@@ -2436,34 +2456,36 @@ impl Vm {
                             .new_string(b"error in error handling")
                             .unwrap_or(self.memory_value());
                         self.pop_for_unwind();
-                        e = RtError::handled(depth, value);
-                        continue 'threads;
+                        Err(RtError::handled(depth, value))
                     }
                     _ => {
                         // Before a frame goes, its to-be-closed variables
                         // are closed, each with the error.
                         let low = frame.func.min(frame.base);
                         if catchable && self.tbc.last().is_some_and(|&s| s >= low) {
-                            match self.close_for_unwind(e) {
-                                Ok(()) => return Ok(()),
-                                // The close could not even be called (its
-                                // value is no function): that error replaces
-                                // this one, from the close's continuation,
-                                // which the next round takes away. A loop,
-                                // not a recursion: a chain of these does
-                                // not deepen the Rust stack.
-                                Err(again) => {
-                                    e = again;
-                                    raised_by = None;
-                                    continue 'threads;
-                                }
+                            self.close_for_unwind(e)
+                        } else {
+                            self.pop_for_unwind();
+                            if floor.is_some_and(|f| self.frames.len() < f) {
+                                floor = Some(self.frames.len());
+                                self.set_closing_floor(floor);
                             }
+                            continue;
                         }
-                        self.pop_for_unwind();
-                        if floor.is_some_and(|f| self.frames.len() < f) {
-                            floor = Some(self.frames.len());
-                            self.set_closing_floor(floor);
-                        }
+                    }
+                };
+                // An error raised on the way (a close that is no function,
+                // no memory for what catches it) replaces this one, and
+                // goes on from where it was raised: its continuation, if it
+                // left one, the next round takes away. A loop, not a
+                // recursion: a chain of these does not deepen the Rust
+                // stack.
+                match caught {
+                    Ok(()) => return Ok(()),
+                    Err(again) => {
+                        e = again;
+                        raised_by = None;
+                        continue 'threads;
                     }
                 }
             }
@@ -2503,17 +2525,20 @@ impl Vm {
             return Err(e);
         };
         self.close_upvals(slot);
-        let v = self.stack[slot];
-        let err = self.error_value_of(&e);
-        let h = self.metamethod(v, self.event(Event::Close));
         let at = self.meta_slot();
-        self.ensure_stack(at + 4 + MIN_NATIVE_STACK)?;
-        self.stack[at + 1] = h;
-        self.stack[at + 2] = v;
-        self.stack[at + 3] = err;
         self.push_cont(at, 0, Ret::Discard, Cont::Unwind, at + 1)?;
+        // The collector finds the error there.
         self.unwinding.push(e);
-        self.call_value(at + 1, 2, -1, Ret::Values)?;
+        self.or_collect(None, move |vm| vm.ensure_stack(at + 4 + MIN_NATIVE_STACK))?;
+        let Some(e) = self.unwinding.pop() else {
+            return Ok(());
+        };
+        let v = self.stack[slot];
+        self.stack[at + 1] = self.metamethod(v, self.event(Event::Close));
+        self.stack[at + 2] = v;
+        self.stack[at + 3] = self.error_value_of(&e);
+        self.unwinding.push(e);
+        self.call_or_collect(at + 4, move |vm| vm.call_value(at + 1, 2, -1, Ret::Values))?;
         Ok(())
     }
 
@@ -2608,15 +2633,17 @@ impl Vm {
         if self.in_finalizer() {
             return Ok(());
         }
+        // It collects for itself: the instruction before is done. And
+        // before a finalizer leaves its list, or it would never run.
+        let at = self.meta_slot();
+        self.or_collect(None, move |vm| vm.ensure_stack(at + 3 + MIN_NATIVE_STACK))?;
         let Some((f, o)) = self.next_finalizer() else {
             return Ok(());
         };
-        let at = self.meta_slot();
-        self.ensure_stack(at + 3 + MIN_NATIVE_STACK)?;
         self.stack[at + 1] = f;
         self.stack[at + 2] = o;
         self.push_cont(at, 0, Ret::Discard, Cont::Finalize, at + 1)?;
-        self.call_value(at + 1, 1, -1, Ret::Values)?;
+        self.call_or_collect(at + 3, move |vm| vm.call_value(at + 1, 1, -1, Ret::Values))?;
         Ok(())
     }
 
@@ -2677,9 +2704,6 @@ impl Vm {
         loop {
             match self.run_frames() {
                 Ok(exit) => return Ok(exit),
-                Err(e) if matches!(*e.0, Raised::Memory) && self.retry_after_memory_error() => {
-                    continue;
-                }
                 Err(e) => {
                     self.unwind(e)?;
                     if self.pending.is_some() {
@@ -2731,45 +2755,102 @@ impl Vm {
         self.steps >= -self.slack
     }
 
-    /// The Lua instruction that called a library function is not run again
-    /// for the memory error the function is about to raise: it has changed
-    /// something already, and would again.
-    pub(crate) fn no_retry(&mut self) {
-        if let Some(frame) = self.frames.last()
-            && matches!(frame.kind, Kind::Lua { .. })
-        {
-            self.retried = Some((self.frames.len(), frame.pc));
+    /// What `f` gives; out of memory, once more after a collection. For
+    /// what an instruction does after it changed something: run again from
+    /// its beginning (`again`), it would read what it changed. `f` makes no
+    /// call; the live slots end at `end`, as for `collect_from`.
+    ///
+    /// `f` takes its values by `move` and is `Copy`: borrowed, they would be
+    /// written to memory each time, for a second try that hardly ever comes.
+    #[inline(always)]
+    pub(crate) fn or_collect<T>(
+        &mut self,
+        end: Option<usize>,
+        f: impl Fn(&mut Vm) -> Result<T, RtError> + Copy,
+    ) -> Result<T, RtError> {
+        match f(self) {
+            Ok(v) => Ok(v),
+            // Taken apart here, or the result above would go through memory.
+            Err(e) => {
+                let v = self.second_try(e, end, f)?;
+                Ok(v)
+            }
         }
     }
 
-    /// After a memory error in a Lua instruction: collect and run the
-    /// instruction again, once.
-    fn retry_after_memory_error(&mut self) -> bool {
-        let depth = self.frames.len();
-        let Some(frame) = self.frames.last_mut() else {
-            return false;
+    /// `or_collect` for an `f` that makes a call: it is made once more if
+    /// it could not begin, or was a library function that failed, but not
+    /// for the error of something called from there, which has left a frame.
+    pub(crate) fn call_or_collect(
+        &mut self,
+        end: usize,
+        f: impl Fn(&mut Vm) -> Result<Called, RtError> + Copy,
+    ) -> Result<Called, RtError> {
+        let place = (self.current, self.frames.len());
+        match f(self) {
+            Err(e) if place == (self.current, self.frames.len()) => {
+                self.second_try(e, Some(end), f)
+            }
+            r => r,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn second_try<T>(
+        &mut self,
+        e: RtError,
+        end: Option<usize>,
+        f: impl Fn(&mut Vm) -> Result<T, RtError> + Copy,
+    ) -> Result<T, RtError> {
+        let r = if self.collected_for(&e, end) {
+            f(self)
+        } else {
+            Err(e)
         };
-        if !matches!(frame.kind, Kind::Lua { .. }) || frame.pc == 0 {
+        self.no_retry = r.is_err();
+        r
+    }
+
+    /// Whether what failed with `e` may be tried again: `e` is a memory
+    /// error that had no second try yet, and a collection, paid for, has
+    /// made what room there is. A second try that succeeds takes `no_retry`
+    /// back.
+    fn collected_for(&mut self, e: &RtError, end: Option<usize>) -> bool {
+        if !matches!(*e.0, Raised::Memory)
+            || std::mem::replace(&mut self.no_retry, true)
+            || !self.pay_for_emergency_collection()
+        {
             return false;
         }
-        let at = (depth, frame.pc);
-        if self.retried == Some(at) {
-            self.retried = None;
-            return false;
-        }
-        if !self.pay_for_emergency_collection() {
-            return false;
-        }
-        let Some(frame) = self.frames.last_mut() else {
-            return false;
-        };
-        self.retried = Some(at);
-        frame.pc -= 1;
-        if self.hook.mask != 0 {
-            self.hook_redo();
-        }
-        self.collect();
+        self.raised_by = None;
+        self.collect_from(end);
         true
+    }
+
+    /// `run_lua` stopped with `e`. Out of memory, the instruction that
+    /// failed runs once more after a collection, if it failed itself: then
+    /// its frame is on top, as it was. A call it made has left a frame of
+    /// its own there, or has had its second try already; so has a switch to
+    /// another thread. So whatever an instruction changes before it can run
+    /// out of memory, its second run must not read, and the script not see;
+    /// anything else goes through `or_collect`.
+    #[cold]
+    #[inline(never)]
+    fn again(&mut self, e: RtError) -> Result<Next, RtError> {
+        let (fi, base, pc, op) = match self.frames.last() {
+            Some(Frame {
+                kind: Kind::Lua { closure, .. },
+                base,
+                pc: pc @ 1..,
+                ..
+            }) => {
+                let code = &self.heap.closure(*closure).proto.code;
+                (self.frames.len() - 1, *base, *pc, code[*pc - 1])
+            }
+            _ => return Err(e),
+        };
+        self.second_try(e, None, move |vm| vm.slow_step(op, base, fi, pc))
     }
 
     fn run_frames(&mut self) -> Result<Exit, RtError> {
@@ -2814,7 +2895,10 @@ impl Vm {
             };
             self.stack = stack;
             match next {
-                Err(e) => return Err(e),
+                Err(e) => match self.again(e)? {
+                    Next::Host => return Ok(Exit::HostCall),
+                    _ => continue 'frames,
+                },
                 Ok(Some(exit)) => return Ok(exit),
                 Ok(None) => continue 'frames,
             }
@@ -2861,7 +2945,7 @@ impl Vm {
                 *vec = std::mem::take(&mut self.stack);
                 if let Err(e) = grown {
                     self.steps = steps;
-                    return Err(e);
+                    return self.grow_again(e, vec, base + WINDOW);
                 }
             }
             // Borrowed from the closure arena, which the hot loop never
@@ -3963,6 +4047,23 @@ impl Vm {
         }
     }
 
+    /// No room for the registers of the frame `run_lua` was to go on with:
+    /// once more after a collection, and it starts on that frame again. The
+    /// call is made, or has returned; there is no instruction to run again.
+    #[cold]
+    #[inline(never)]
+    fn grow_again(
+        &mut self,
+        e: RtError,
+        vec: &mut Vec<Value>,
+        needed: usize,
+    ) -> Result<Option<Exit>, RtError> {
+        self.stack = std::mem::take(vec);
+        let grown = self.second_try(e, None, move |vm| vm.ensure_stack(needed));
+        *vec = std::mem::take(&mut self.stack);
+        grown.map(|()| None)
+    }
+
     /// A library function (or the host's) at `func`, called by the hot
     /// loop (`lib_call!`, never in its traced copy) with `nargs` arguments,
     /// `nres` results wanted: what `slow_step` does for it, and what the
@@ -4570,7 +4671,9 @@ impl Vm {
                 if extra > 0 {
                     let new_base = base + nargs;
                     let room = WINDOW.max(proto.max_stack as usize + EXTRA);
-                    self.ensure_stack(new_base + room)?;
+                    // The arguments go past the registers: `again` would
+                    // not keep them.
+                    self.or_collect(Some(new_base), move |vm| vm.ensure_stack(new_base + room))?;
                     self.stack.copy_within(base..base + nparams, new_base);
                     self.frames[fi].base = new_base;
                 }
@@ -4763,21 +4866,19 @@ impl Vm {
                 self.type_name_of(h)
             )));
         }
+        // The variable is off the list, so the instruction run again would
+        // pass it over: this collects for itself.
         let at = top.max(floor);
-        self.ensure_stack(at + 3 + EXTRA)?;
+        self.or_collect(Some(at), move |vm| vm.ensure_stack(at + 3 + EXTRA))?;
         self.stack[at] = h;
         self.stack[at + 1] = v;
         self.stack[at + 2] = Value::Nil;
         let saved_top = self.top;
         let me = self.current;
-        let r = self.call_value(
-            at,
-            2,
-            0,
-            Ret::Again {
-                top: saved_top as u32,
-            },
-        );
+        let ret = Ret::Again {
+            top: saved_top as u32,
+        };
+        let r = self.call_or_collect(at + 3, move |vm| vm.call_value(at, 2, 0, ret));
         // Unless the call switched threads (`__close = coroutine.yield`):
         // then the top is the resumer's, not this one's.
         if self.current == me {
@@ -5307,8 +5408,36 @@ impl Vm {
 
     // ---- concatenation ----
 
+    /// The strings and numbers in the slots from `first` up to `top`, as
+    /// one string.
+    fn join(&mut self, first: usize, top: usize) -> Result<Value, RtError> {
+        let mut len = 0usize;
+        for i in first..top {
+            len += match self.stack[i] {
+                Value::Str(s) => self.heap.str(s).len(),
+                _ => 24,
+            };
+        }
+        // The limit is checked before the bytes are gathered.
+        self.check_room(len)?;
+        let mut out = Vec::with_capacity(len);
+        for i in first..top {
+            match self.stack[i] {
+                Value::Str(s) => out.extend_from_slice(self.heap.bytes(s)),
+                v => {
+                    if let Some(t) = self.tostring_basic(v) {
+                        out.extend_from_slice(&t);
+                    }
+                }
+            }
+        }
+        Ok(Value::Str(self.heap.new_str_vec(out)?))
+    }
+
     /// Concatenates `R[b..b+total]` into `R[a]`, right to left as Lua does,
-    /// calling `__concat` where a pair is not strings or numbers.
+    /// calling `__concat` where a pair is not strings or numbers. Each join
+    /// and each call collects for itself: what was joined before it is
+    /// joined.
     fn concat(&mut self, a: usize, b: usize, total: usize) -> Result<Called, RtError> {
         let joinable = |v: Value| matches!(v, Value::Str(_) | Value::Int(_) | Value::Float(_));
         let mut total = total;
@@ -5321,31 +5450,16 @@ impl Vm {
                 while first > b && joinable(self.stack[first - 1]) {
                     first -= 1;
                 }
-                let mut len = 0usize;
-                for i in first..top {
-                    len += match self.stack[i] {
-                        Value::Str(s) => self.heap.str(s).len(),
-                        _ => 24,
-                    };
-                }
-                // The limit is checked before the bytes are gathered.
-                if self.heap.mem.total().saturating_add(len) > self.heap.mem.limit {
-                    return Err(RtError::memory());
-                }
-                let mut out = Vec::with_capacity(len);
-                for i in first..top {
-                    match self.stack[i] {
-                        Value::Str(s) => out.extend_from_slice(self.heap.bytes(s)),
-                        v => {
-                            if let Some(t) = self.tostring_basic(v) {
-                                out.extend_from_slice(&t);
-                            }
-                        }
+                match self.join(first, top) {
+                    Ok(s) => {
+                        self.no_retry = false;
+                        self.stack[first] = s;
+                        total -= top - first - 1;
                     }
+                    // This round once more.
+                    Err(e) if self.collected_for(&e, Some(top)) => {}
+                    Err(e) => return Err(e),
                 }
-                let s = self.heap.new_str_vec(out)?;
-                self.stack[first] = Value::Str(s);
-                total -= top - first - 1;
             } else {
                 let mut h = self.metamethod(x, self.event(Event::Concat));
                 if h.is_nil() {
@@ -5363,16 +5477,14 @@ impl Vm {
                         self.varinfo(slot.min(255) as u8)
                     )));
                 }
-                match self.call_meta(
-                    "concat",
-                    h,
-                    &[x, y],
-                    Ret::Concat {
-                        a: a as u32,
-                        b: b as u32,
-                        total: total as u32,
-                    },
-                )? {
+                let ret = Ret::Concat {
+                    a: a as u32,
+                    b: b as u32,
+                    total: total as u32,
+                };
+                match self
+                    .call_or_collect(top, move |vm| vm.call_meta("concat", h, &[x, y], ret))?
+                {
                     // A native metamethod is done already: go on here.
                     Called::Done => match self.concat_pending.take() {
                         Some((_, _, t)) => total = t,
@@ -5531,6 +5643,7 @@ impl Vm {
             Ok(_) => Ok(func),
             Err(e) => {
                 self.frames.pop();
+                self.no_retry = false;
                 Err(e)
             }
         }
@@ -5569,15 +5682,16 @@ impl Vm {
         Some((p, f, args))
     }
 
-    /// Puts the host function's results in place and goes on.
+    /// Puts the host function's results in place and goes on. If it cannot,
+    /// the host function failed (`host_failed`), whose slots are still kept.
     pub(crate) fn host_results(&mut self, p: Pending, results: &[Value]) -> Result<(), RtError> {
-        self.host_floors.pop();
         let src = p.func + 1;
         self.ensure_stack(src + results.len() + MIN_NATIVE_STACK)?;
         for (i, v) in results.iter().enumerate() {
             self.stack[src + i] = *v;
         }
         self.native_return(p.func, src, results.len(), p.nres, p.ret)?;
+        self.host_floors.pop();
         Ok(())
     }
 

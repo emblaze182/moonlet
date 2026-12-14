@@ -37,7 +37,8 @@ fn capture_value(vm: &mut Vm, m: &Matcher, i: usize, s: usize, e: usize) -> Resu
 }
 
 /// Puts the captures of a match from slot `at`: the whole match when there
-/// are none and `whole` says so. Returns how many.
+/// are none and `whole` says so. Returns how many. They take the place of
+/// the arguments they were found in, so each collects for itself.
 fn put_captures(
     vm: &mut Vm,
     m: &Matcher,
@@ -47,9 +48,9 @@ fn put_captures(
     whole: bool,
 ) -> Result<usize, RtError> {
     let n = if m.level == 0 && whole { 1 } else { m.level };
-    vm.ensure_stack(at + n + 1)?;
+    vm.or_collect(Some(at), move |vm| vm.ensure_stack(at + n + 1))?;
     for i in 0..n {
-        let v = capture_value(vm, m, i, s, e)?;
+        let v = vm.or_collect(Some(at + i), move |vm| capture_value(vm, m, i, s, e))?;
         vm.stack[at + i] = v;
     }
     Ok(n)
@@ -184,27 +185,28 @@ fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let mut m = Matcher::new(src, pat, vm.step_budget());
     let first = first_byte(pat, 0);
     let mut s1 = pos as usize;
+    let mut found = Ok(None);
     while s1 <= src.len() {
         if let Some(b) = first {
             s1 = m.skip_to(s1, b);
             if s1 >= src.len() {
-                vm.set_step_budget(m.budget);
                 break;
             }
         }
         m.reset();
-        let r = m.do_match(s1, 0);
-        vm.set_step_budget(m.budget);
-        if let Some(e) = r.map_err(|err| pattern_error(vm, err))?
-            && e as i64 != last
-        {
-            let upvals = &mut vm.heap.native_mut(a.func).upvals;
-            upvals[2] = Value::Int(e as i64);
-            upvals[3] = Value::Int(e as i64);
-            let n = put_captures(vm, &m, s1, e, a.base, true)?;
-            return Ok(Flow::Return(n));
+        found = m.do_match(s1, 0).map(|e| e.filter(|&e| e as i64 != last));
+        if !matches!(found, Ok(None)) {
+            break;
         }
         s1 += 1;
+    }
+    vm.set_step_budget(m.budget);
+    if let Some(e) = found.map_err(|err| pattern_error(vm, err))? {
+        let upvals = &mut vm.heap.native_mut(a.func).upvals;
+        upvals[2] = Value::Int(e as i64);
+        upvals[3] = Value::Int(e as i64);
+        let n = put_captures(vm, &m, s1, e, a.base, true)?;
+        return Ok(Flow::Return(n));
     }
     vm.heap.native_mut(a.func).upvals[2] = Value::Int(src.len() as i64 + 1);
     vm.ret(&a, &[Value::Nil])

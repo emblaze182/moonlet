@@ -527,7 +527,7 @@ mod inspect {
             }
             (func, mask, count)
         };
-        let table = match vm.hook_table()? {
+        let table = match vm.hook_table() {
             Some(t) => t,
             None => {
                 let Some(registry) = vm.registry_table else {
@@ -565,7 +565,7 @@ mod inspect {
             return vm.ret(&a, &[Value::Nil]);
         }
         let thread = thread_object(vm, co);
-        let func = match vm.hook_table()? {
+        let func = match vm.hook_table() {
             Some(t) if !thread.is_nil() => vm.raw_get(t, thread),
             _ => Value::Nil,
         };

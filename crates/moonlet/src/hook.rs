@@ -150,28 +150,22 @@ impl Vm {
     }
 
     /// The table of hook functions by thread, `_HOOKKEY` in the registry.
-    pub(crate) fn hook_table(&mut self) -> Result<Option<crate::value::TableRef>, RtError> {
-        let Some(registry) = self.registry_table else {
-            return Ok(None);
-        };
-        let key = self.new_string(b"_HOOKKEY")?;
-        Ok(match self.raw_get(registry, key) {
+    pub(crate) fn hook_table(&self) -> Option<crate::value::TableRef> {
+        let key = self.heap.str_ref(b"_HOOKKEY")?;
+        match self.raw_get(self.registry_table?, Value::Str(key)) {
             Value::Table(t) => Some(t),
             _ => None,
-        })
+        }
     }
 
     /// The running thread's hook function, as C Lua's `hookf` finds it:
     /// nil if there is none.
-    fn hook_function(&mut self) -> Result<Value, RtError> {
-        let Some(t) = self.hook_table()? else {
-            return Ok(Value::Nil);
-        };
-        let thread = match self.info.get(self.current as usize).and_then(|i| i.object) {
-            Some(o) => Value::Thread(o),
-            None => return Ok(Value::Nil),
-        };
-        Ok(self.raw_get(t, thread))
+    fn hook_function(&self) -> Value {
+        let thread = self.info.get(self.current as usize).and_then(|i| i.object);
+        match (self.hook_table(), thread) {
+            (Some(t), Some(o)) => self.raw_get(t, Value::Thread(o)),
+            _ => Value::Nil,
+        }
     }
 
     /// Calls the hook function `f` for `event` on top of the frame it is
@@ -195,10 +189,15 @@ impl Vm {
             }) => top.max(base + self.heap.closure(*closure).proto.max_stack as usize),
             _ => top,
         };
-        self.ensure_stack(at + 3 + MIN_NATIVE_STACK)?;
-        self.stack[at] = f;
+        // What is run again counts from the top, or has called a hook
+        // before: so this collects for itself.
         let name = NAMES.get(event as usize).copied().unwrap_or(b"?");
-        self.stack[at + 1] = self.new_string(name)?;
+        let name = self.or_collect(None, move |vm| {
+            vm.ensure_stack(at + 3 + MIN_NATIVE_STACK)?;
+            vm.new_string(name)
+        })?;
+        self.stack[at] = f;
+        self.stack[at + 1] = name;
         self.stack[at + 2] = line.map_or(Value::Nil, |l| Value::Int(i64::from(l)));
         self.top = at + 3;
         if let Some(frame) = self.frames.last_mut() {
@@ -211,7 +210,7 @@ impl Vm {
             ftransfer: ftransfer as u32,
             ntransfer: ntransfer as u32,
         };
-        self.call_value(at, 2, 0, ret)
+        self.call_or_collect(at + 3, move |vm| vm.call_value(at, 2, 0, ret))
     }
 
     /// The hook for `event` returned (`Ret::Hook`), or there was none to
@@ -271,7 +270,7 @@ impl Vm {
             ),
             _ => None,
         };
-        let f = self.hook_function()?;
+        let f = self.hook_function();
         if !callable(f) {
             self.hook_returned(event, false);
             return Ok(Called::Done);
@@ -290,7 +289,7 @@ impl Vm {
         if self.hook.mask & MASK_CALL == 0 || !self.hooks_allowed() {
             return Ok(Called::Lua);
         }
-        let f = self.hook_function()?;
+        let f = self.hook_function();
         if !callable(f) {
             return Ok(Called::Lua);
         }
@@ -328,7 +327,7 @@ impl Vm {
         {
             return Ok(None);
         }
-        let f = self.hook_function()?;
+        let f = self.hook_function();
         if !callable(f) {
             return Ok(None);
         }
@@ -348,7 +347,7 @@ impl Vm {
         if !self.hooks_allowed() {
             return Ok(None);
         }
-        let f = self.hook_function()?;
+        let f = self.hook_function();
         if !callable(f) {
             return Ok(None);
         }
@@ -374,7 +373,7 @@ impl Vm {
         ret: Ret,
     ) -> Result<Called, RtError> {
         if self.hook.mask & MASK_RET != 0 && self.hooks_allowed() {
-            let f = self.hook_function()?;
+            let f = self.hook_function();
             if callable(f) {
                 if src != func + 1 {
                     self.stack.copy_within(src..src + n, func + 1);
