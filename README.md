@@ -1,110 +1,135 @@
-# moonlet
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/logo/logo-dark.svg">
+    <img src="site/logo/logo-light.svg" alt="moonlet" width="340">
+  </picture>
+</h1>
 
-A Lua 5.4 engine written entirely in safe Rust (`#![forbid(unsafe_code)]`, no C, no dependencies), to embed in Rust programs. Its embedding API is shaped like [mlua](https://crates.io/crates/mlua)'s, so a program that uses mlua changes little.
+**A Lua 5.4 engine written entirely in safe Rust, to embed in Rust programs.**
 
-**Status: 0.1.0, the first release (2026-12-06).** The language, the libraries, coroutines and the collector are done. The speed work goes on: 22 of the 29 benchmarks already run within 1.3× of C Lua's time or faster, and the rest is being closed (see [Speed](#speed)). Until 1.0, a minor version (0.2, 0.3, ...) may change the API; the [changelog](CHANGELOG.md) says what changed.
+[![ci](https://github.com/emblaze182/moonlet/actions/workflows/ci.yml/badge.svg)](https://github.com/emblaze182/moonlet/actions/workflows/ci.yml) [![licence: MIT](site/badges/licence.svg)](LICENSE) [![Rust: 1.95 or later](site/badges/rust.svg)](Cargo.toml) [![unsafe: forbidden](site/badges/unsafe.svg)](crates/moonlet/src/lib.rs)
 
-```rust
-use moonlet::{Function, Lua, LuaOptions, StdLib};
+[Site](https://emblaze182.github.io/moonlet/) · [Get started](https://emblaze182.github.io/moonlet/manual/01-getting-started.html) · [Recipes](https://emblaze182.github.io/moonlet/recipes.html) · [API](https://emblaze182.github.io/moonlet/api/moonlet/) · [Will my scripts run?](https://emblaze182.github.io/moonlet/compatibility.html) · [Can I trust it?](https://emblaze182.github.io/moonlet/trust.html) · [Speed](https://emblaze182.github.io/moonlet/speed.html)
 
-let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE | StdLib::MATH, LuaOptions::new())?;
-lua.set_memory_limit(16 << 20)?;      // bytes, counted exactly
-lua.set_step_limit(Some(1_000_000));  // per call from the host; pcall cannot catch it
-let greet = lua.create_function(|_, name: String| Ok(format!("hello, {name}")))?;
-lua.globals().set("greet", greet)?;
-lua.load("function handler(who) return greet(who) end").set_name("example.lua").exec()?;
-let handler: Function = lua.globals().get("handler")?;
-assert_eq!(handler.call::<String>("world")?, "hello, world");
-```
+- **Pure safe Rust.** `#![forbid(unsafe_code)]`, no C, no build script and no dependencies, so it builds wherever Rust's standard library does. CI tests it on 32-bit ARM too.
+- **Limits for scripts you do not trust.** You say how much memory a state may hold, counted exactly, and how many steps a call may run. The engine holds scripts to both, and bounds how deep calls go. No panic is reachable from a script or from source text, and fuzzing checks it.
+- **Calls that pause.** A call can run in slices, or wait for the host (an event, a reply), without threads or async.
+- **C Lua's results.** 24 of the 32 files of the official test suite pass; most of the others need `io`, binary chunks or the module system. Scripts and generated programs are compared with C Lua 5.4.7, output byte for byte.
 
-A call can also pause and resume: it runs a slice of steps at a time, and the script can wait for the host (an event, say) without a thread.
+It is made for games and mods, plugin systems, configuration written in Lua, and rules or handlers that users write. The embedding API is shaped like [mlua](https://crates.io/crates/mlua)'s, so a program that uses mlua changes little.
 
-```rust
-use moonlet::{Lua, Poll};
+## Quick start
 
-let lua = Lua::new();
-lua.globals().set("wait", lua.yield_function()?)?;
-let handler: moonlet::Function =
-    lua.load("return function() local event = wait('ready') return 'got ' .. event end").eval()?;
-let mut call = handler.start(())?;
-let Poll::Yielded(asked) = call.resume((), Some(10_000))? else { unreachable!() };
-// ... later, when the event has come:
-let Poll::Done(results) = call.resume("connect", Some(10_000))? else { unreachable!() };
-```
-
-## Using it
-
-moonlet is not on crates.io yet. Depend on it through git, at a release tag:
+moonlet is not on crates.io yet. Depend on it through git, at the release tag:
 
 ```toml
 [dependencies]
 moonlet = { git = "https://github.com/emblaze182/moonlet", tag = "v0.1.0" }
 ```
 
-It needs Rust 1.95 or later and nothing else: no C compiler, no build script, no dependencies. `cargo doc --open` in a project that uses it shows the API documentation, every public item documented.
+`v0.1.0` is the first release (2026-12-06): the language, the libraries, coroutines and the collector are done. It lacks the work since then, among it many fixes, less memory, 32-bit targets and [JSON](crates/moonlet-json/README.md); the [changelog](CHANGELOG.md) lists it under "Unreleased". To have that work now, write `branch = "main"` in place of `tag = "v0.1.0"`.
 
-The [manual](crates/moonlet/manual/README.md) shows how to run scripts, give them functions, keep them within limits, pause them and write libraries for them, with examples that run as tests.
+This page describes `main`. It needs Rust 1.95 or later (`v0.1.0`: 1.85) and nothing else. Until 1.0, a minor version (0.2, 0.3, ...) may change the API; the changelog says what changed.
+
+### A script with limits and a host function
+
+```rust
+use moonlet::{Function, Lua, LuaOptions, StdLib};
+
+fn main() -> moonlet::Result<()> {
+    let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE | StdLib::MATH, LuaOptions::new())?;
+    lua.set_memory_limit(16 << 20)?; // bytes, counted exactly
+    lua.set_step_limit(Some(1_000_000)); // per call from the host; pcall cannot catch it
+
+    // A Rust closure becomes a Lua function, its arguments converted.
+    let greet = lua.create_function(|_, name: String| Ok(format!("hello, {name}")))?;
+    lua.globals().set("greet", greet)?;
+
+    lua.load("function handler(who) return greet(who) end")
+        .set_name("example.lua")
+        .exec()?;
+    let handler: Function = lua.globals().get("handler")?;
+    assert_eq!(handler.call::<String>("world")?, "hello, world");
+    Ok(())
+}
+```
+
+### A call that waits for the host
+
+```rust
+use moonlet::{Function, Lua, Poll};
+
+fn main() -> moonlet::Result<()> {
+    let lua = Lua::new();
+    lua.globals().set("wait", lua.yield_function()?)?;
+    let handler: Function = lua
+        .load("return function() local event = wait('ready') return 'got ' .. event end")
+        .eval()?;
+
+    // Runs until the script waits, for 10,000 steps at most.
+    let mut call = handler.start(())?;
+    let Poll::Yielded(asked) = call.resume((), Some(10_000))? else {
+        panic!("the script did not wait");
+    };
+    assert_eq!(asked[0].as_str(), Some("ready"));
+
+    // Later, when the event has come, the script goes on with it.
+    let Poll::Done(results) = call.resume("connect", Some(10_000))? else {
+        panic!("the script did not end");
+    };
+    assert_eq!(results[0].as_str(), Some("got connect"));
+    Ok(())
+}
+```
+
+## Numbers
+
+<!-- numbers: from site/data, compared by ./run site -->
+| | moonlet | C Lua 5.4.7 |
+|---|--:|--:|
+| Time, geometric mean of 29 benchmarks (2026-12-15) | 1.07× | 1 |
+| Benchmarks within 1.3× of C Lua's time, or faster | 25 of 29 | |
+| The command-line runner's fresh state, all libraries (2026-12-15) | 46 KB | 25 KB |
+| 100,000 records of three fields | 21.6 MB | 16.0 MB |
+| Files of the official test suite that pass | 24 of 32 | 32 |
+<!-- end of numbers -->
+
+[Every benchmark](https://emblaze182.github.io/moonlet/speed.html), with the machine it ran on.
 
 ## What it promises
 
-- **A script cannot crash, hang or exhaust its host.** No panic is reachable from a script or from source bytes. Deep recursion is a Lua "stack overflow" error. Deeply nested source is refused. Memory and steps are limited by the engine itself, and fuzzing (`./run fuzz`) checks it.
+- **A script cannot crash its host, take more memory than allowed, or run on without end.** No panic is reachable from a script or from source bytes. Deep recursion is a Lua "stack overflow" error. Deeply nested source is refused. The engine itself holds scripts to the limits you set on memory and steps, and fuzzing (`./run fuzz`) checks it.
+  - **One known exception:** unwinding a very deep stack can hold the host up for seconds, work the step limit does not count. [What triggers it, and for how long](https://emblaze182.github.io/moonlet/trust.html#a-known-exception).
 - **Lua calls never use the Rust stack.** The VM keeps its own frames. That is what makes deep recursion safe, and coroutines and pausable calls cheap.
-- **The results are C Lua's.** The official test suite, and differential tests against C Lua 5.4.7, many of them generated (`./run gendiff`), are the judges.
+- **The results are C Lua's.** The official test suite, and differential tests against C Lua 5.4.7, many of them generated (`./run gendiff`), are the judges. [The known differences](https://emblaze182.github.io/moonlet/compatibility.html#where-it-differs-from-c-lua) are listed.
 - **A state is used from one thread.** It is neither `Send` nor `Sync`.
 
-## What works
+## What is in it
 
-- The whole of Lua 5.4: the grammar with C Lua's error messages, integer and float semantics as the manual gives them, tables, closures, varargs, `goto`, metatables and every metamethod, `pcall`/`xpcall`/`error`, to-be-closed variables, coroutines.
-- The libraries: base (with `load` and `warn`), `string` with patterns, `format` and `pack`, `table`, `math`, `utf8`, `coroutine`, `debug` (all of C Lua's but the interactive `debug.debug`: `traceback`, `getinfo`, `getlocal`, `setlocal`, `sethook`, `gethook`, the upvalue functions, `getmetatable` and `setmetatable` for every type, `getregistry`; off by default, as a sandbox leaves it out), and the harmless part of `os` (`time`, `clock`, `date`, `difftime`, a "C"-only `setlocale`; off by default).
-- An incremental garbage collector (steps of under a millisecond with millions of live objects), weak tables with ephemerons, finalizers (`__gc`, and `Lua::close()` to run them all at the end), exact memory counting.
-- The embedding API, shaped like mlua's (states, globals, host functions with typed arguments, byte strings, tables walked and built from the host, chunks with their own environment, calls, coroutines driven by the host with `create_thread`/`resume`/`status`), with pausable calls. A host function's bad argument reads as a library function's does: `f.lua:3: bad argument #1 to 'send' (string expected, got table)`.
-- What a library outside the engine needs to be held to the same limits as the engine's own: `Lua::charge_steps` charges its work against the step limit, a `Buffer` counts what it builds against the memory limit, `Lua::error_with_position` raises errors with the caller's position, and `moonlet::number::format_g` writes numbers as `string.format` does. Tables' metatables can be read and set raw, and handles compare by identity.
-- JSON for scripts, in a crate of its own beside the engine: [moonlet-json](crates/moonlet-json/README.md), with lua-cjson's interface, so a script written for lua-cjson runs by loading `json` for `cjson`. Held to the same limits as the engine's libraries, and compared with lua-cjson byte for byte on generated values and texts.
+- **The whole of Lua 5.4,** with C Lua's error messages, and its libraries: base, `string`, `table`, `math`, `utf8` and `coroutine`, and, off by default, `debug` and the harmless part of `os`.
+- **JSON for scripts,** in a crate beside the engine: [moonlet-json](crates/moonlet-json/README.md), with lua-cjson's interface.
+- **Left out by design:** `require` of files, `io`, binary chunks (`string.dump`), the C API, and userdata. A host gives scripts its objects as tables and host functions.
 
-## Where it differs from C Lua
-
-The differential tests compare output byte for byte; these differences are deliberate or allowed by the manual:
-
-- **Order and identity:** `pairs` visits a table's hash part in another order (the manual leaves it open), addresses in `tostring` differ, and `#` on a table with holes may give another border than C Lua does.
-- **Lua 5.4 as the manual defines it,** without the 5.3 compatibility of lua.org's default build: no `__le` from `__lt`, no `math.pow` and the like.
-- **Limits are the engine's own:** 200,000 frames and a million stack slots (C Lua counts slots, so very deep recursion stops at another depth and a traceback skips another number of levels); `pcall` may nest as deep as calls do (C Lua stops at about 200 C levels); a `__call` chain stops at 2000; and every step, memory byte and compiled node counts against the host's limits.
-- **Errors:** a host function called through an expression with no name is `'?'` in messages (C Lua searches the loaded modules for a name); a `__close` run because of an error runs above the function that failed, where C Lua first drops the frames down to the `pcall` (seen only by a traceback or `error(msg, 2)` inside such a `__close`).
-- **Hooks:** a count hook counts moonlet's instructions, which are C Lua's for most code but not every expression (`x = a == b` takes other instructions). Line hooks report C Lua's lines.
-- **Time:** `os.date` treats UTC as local time. `os.time` gives -1 for 1969-12-31 23:59:59, which C Lua refuses: the C library's `mktime` returns -1 for that second and for its errors alike.
-
-## Not done, by design
-
-`require` of files, `io`, binary chunks (`string.dump`), the C API, and userdata: a host gives scripts its objects as tables and host functions (the value types are nil, booleans, numbers, strings, tables and functions).
-
-## Speed
-
-Times against C Lua 5.4.7 on the same machine, Apple silicon under Docker (`./run speed`, 2026-12-06):
-
-| Benchmark | What it does | C Lua | moonlet | moonlet / C Lua |
-|---|---|---|---|---|
-| `strings.lua` | builds and compares strings, `table.concat` | 56 ms | 37 ms | 0.66× |
-| `tables.lua` | array fill and read, string keys, `pairs` | 111 ms | 91 ms | 0.82× |
-| `loop.lua` | numeric `for`, `+` and `%` | 162 ms | 134 ms | 0.83× |
-| `add2.lua` | two additions per iteration | 308 ms | 278 ms | 0.90× |
-| `patterns.lua` | `find`, `match`, `gmatch`, `gsub` over a log | 123 ms | 115 ms | 0.93× |
-| `methods.lua` | method calls, small tables with a metatable | 277 ms | 270 ms | 0.97× |
-| `add1.lua` | one addition per iteration | 179 ms | 181 ms | 1.01× |
-| `tail.lua` | a loop by tail recursion | 128 ms | 129 ms | 1.01× |
-| `libcalls.lua` | `math.abs`, `string.byte`, `select` from Lua | 314 ms | 364 ms | 1.16× |
-| `fib.lua` | recursive calls | 20 ms | 24 ms | 1.20× |
-| `empty.lua` | an empty numeric `for` | 130 ms | 163 ms | 1.25× |
-
-Eighteen more benchmarks, each on one thing programs do often, run between 0.7× (`table.concat`, `table.sort`) and about 1.6× C Lua's time (closures, `pcall`, `tostring`, `gsub`), with inheritance chains at 1.8× and `load` at about 2.2× to 2.7×. They run for a tenth of a second or less, so those ratios are rough. Calling a script's handler from the host (`examples/host_calls.rs`): 70 ns with four arguments, 167 ns for a handler that compares a string and calls a host function.
-
-The aim is C Lua's own speed everywhere. The slowest now are calls (`fib`, closures, `pcall`), inheritance chains, `load`, `tostring` and `gsub`.
-
-## Official test suite
-
-24 of the 32 files of the Lua 5.4.7 suite pass. Of the others, most need `io`, binary chunks or the module system. Six of them (attrib, calls, db, errors, files, locals) also run with only those parts set aside, line by line, each with its reason (`tests/suite-parts`), and the rest of each passes. The suite runs with moonlet as it ships (the command-line runner loads every library, as `lua` does).
+The [manual](crates/moonlet/manual/README.md) teaches embedding chapter by chapter, and its examples run as tests. `cargo doc --open` in a project that uses moonlet shows the API documentation for the version used there.
 
 ## Building and testing
 
-Everything runs in Docker: `./run test`, `./run armv7` (the tests built for 32-bit ARM, run under emulation), `./run lint`, `./run suite` (the official suite), `./run diff` (output compared with C Lua 5.4.7), `./run gendiff` (generated programs compared), `./run fuzz parse|run|api|pause`, `./run speed` (against C Lua), `./run ab <benchmarks>` (the last commit against the working tree).
+Everything runs in Docker:
+
+| Command | What it does |
+|---|---|
+| `./run check` | everything CI runs but the 32-bit tests |
+| `./run test` | the tests |
+| `./run armv7` | the tests built for 32-bit ARM, run under emulation |
+| `./run lint` | format, clippy, dependency checks, the API docs |
+| `./run suite` | the official suite |
+| `./run diff` | output compared with C Lua 5.4.7 |
+| `./run gendiff` | generated programs compared |
+| `./run jsondiff` | moonlet-json compared with lua-cjson on generated texts |
+| `./run fuzz parse\|run\|api\|json\|pause` | the fuzzer |
+| `./run speed` | times against C Lua |
+| `./run ab <benchmarks>` | the last commit against the working tree |
+| `./run site` | the website: both manuals, the API docs, every link checked |
 
 ## Authorship
 

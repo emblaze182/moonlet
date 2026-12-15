@@ -1,6 +1,6 @@
 # Limits
 
-moonlet-json is held to the state's limits as the engine's own libraries are. A script cannot get past the step limit, the memory limit or the host's stack through it. Chapter 3 of moonlet's manual says how to choose the limits.
+moonlet-json is held to the state's limits as the engine's own libraries are. A script cannot get past the step limit, the memory limit or the host's stack through it. [Chapter 3 of moonlet's manual](../../moonlet/manual/03-limits.md) says how to choose the limits.
 
 ## Steps
 

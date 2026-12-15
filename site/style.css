@@ -1,0 +1,150 @@
+/* The site's one stylesheet: for the landing page, and over mdBook's own
+   for the book. Colors are named once, light and dark together, and follow
+   the reader's setting or, in the book, the theme they chose there. */
+html:root {
+  --bg: light-dark(#ffffff, #0f1117);
+  --fg: light-dark(#1b1e2b, #e6e8f0);
+  --soft: light-dark(#565c70, #a3a9bd);
+  --panel: light-dark(#f4f5f9, #191c28);
+  --line: light-dark(#d9dce6, #2c3040);
+  --links: light-dark(#2a2fb8, #a9adff);
+  /* The logo's amber is too light on white to carry meaning: bars are darker. */
+  --amber: light-dark(#dc8e00, #ffc24d);
+  --bar: light-dark(#b26a00, #c98500);
+  --keyword: light-dark(#8a2a8f, #dba6f2);
+  --literal: light-dark(#0b6b50, #86d9b5);
+  --name: light-dark(#8f4700, #f0b878);
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono-font: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* mdBook's names for the same things */
+  --sidebar-bg: var(--panel);
+  --sidebar-fg: var(--fg);
+  --sidebar-non-existant: var(--soft);
+  --sidebar-active: var(--links);
+  --sidebar-spacer: var(--line);
+  --sidebar-header-border-color: var(--amber);
+  --scrollbar: var(--soft);
+  --icons: var(--soft);
+  --icons-hover: var(--fg);
+  --inline-code-color: var(--fg);
+  --theme-popup-bg: var(--panel);
+  --theme-popup-border: var(--line);
+  --theme-hover: var(--line);
+  --table-border-color: var(--line);
+  --table-header-bg: var(--panel);
+  --table-alternate-bg: transparent;
+  --searchbar-border-color: var(--soft);
+  --searchbar-bg: var(--bg);
+  --searchbar-fg: var(--fg);
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: var(--soft);
+  --searchresults-border-color: var(--line);
+  --searchresults-li-bg: var(--panel);
+  --search-mark-bg: light-dark(#ffe2a8, #6b4a00);
+  --content-max-width: 800px;
+  font-family: var(--sans);
+}
+
+/* Both */
+code { font-family: var(--mono-font); }
+:not(pre) > code { background: var(--panel); border-radius: 4px; padding: .1em .3em; }
+pre { border: 1px solid var(--line); border-radius: 10px; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--links); outline-offset: 2px; border-radius: 4px; }
+.brand svg { display: block; height: 26px; width: auto; }
+/* The logo in a page is the light file, its two colors turned with the page's. */
+:is(.brand, .mark) [fill="#2a2fb8"] { fill: var(--links); }
+:is(.brand, .mark) [stroke="#2a2fb8"] { stroke: var(--links); }
+:is(.brand, .mark) [fill="#dc8e00"] { fill: var(--amber); }
+
+/* The speed chart: name, bar, ratio. The dashes of the line are half a row. */
+.bars { display: grid; grid-template-columns: max-content 1fr max-content; column-gap: 10px; margin-block: 20px; font: 13px/22px var(--sans); font-variant-numeric: tabular-nums; }
+.bars span { position: relative; }
+.bars span:nth-child(3n+1), .bars span:nth-child(3n) { text-align: right; }
+.bars i { display: block; height: 12px; margin-block: 5px; border-radius: 0 4px 4px 0; background: var(--bar); }
+.bars b { display: inline-block; position: relative; left: var(--line); transform: translateX(-50%); font-weight: 400; white-space: nowrap; color: var(--soft); }
+.bars .track::after { content: ""; position: absolute; inset-block: 0; left: var(--line); width: 1.5px; background: repeating-linear-gradient(var(--soft) 0 6px, transparent 6px 11px); }
+
+/* Code: rustdoc's class names on the landing page, highlight.js's in the book */
+.comment, .hljs-comment, .hljs-quote { color: var(--soft); }
+.kw, .kw-2, .self, .hljs-keyword, .hljs-selector-tag { color: var(--keyword); }
+.string, .number, .bool-val, .hljs-string, .hljs-number, .hljs-literal { color: var(--literal); }
+.macro, .attr, .prelude-ty, .prelude-val, .lifetime,
+.hljs-built_in, .hljs-type, .hljs-meta, .hljs-attr, .hljs-symbol, .hljs-section { color: var(--name); }
+.hljs-title, .hljs-params, .hljs-variable { color: inherit; }
+
+/* The book */
+pre > code.hljs, .content pre > code { display: block; background: var(--panel); color: var(--fg); border-radius: 10px; padding: 1.4rem 1.6rem; font-size: 1.3rem; line-height: 1.55; }
+.content h1 { font-size: 3.2rem; line-height: 1.2; letter-spacing: -.015em; margin-block: 2.4rem 1.6rem; }
+.content h2 { font-size: 2.2rem; margin-block: 4rem 1.2rem; }
+.content h3 { font-size: 1.8rem; margin-block: 2.8rem 1rem; }
+.content :is(p, ul, ol) { line-height: 1.6; }
+.content li { margin-block: .4rem; }
+.content main a:not(.header) { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; }
+.content table { margin: 0; width: 100%; font-size: 1.5rem; }
+.content :is(th, td) { padding: .7rem 1rem; border: 0; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+.content table :is([style*="right"], [align="right"]) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.table-wrapper { margin-block: 1.6rem; }
+.chapter li.part-title { color: var(--soft); font-size: 1.3rem; letter-spacing: .02em; }
+/* The site's own bar shows the name; of the themes, light, dark (navy) and
+   the system's setting are styled here. */
+.menu-title { visibility: hidden; }
+#mdbook-theme-rust, #mdbook-theme-coal, #mdbook-theme-ayu { display: none; }
+/* The site's bar lies over mdBook's, between its buttons, and both stay at
+   the top (mdBook's would leave when the reader scrolls down). */
+html #mdbook-menu-bar { position: sticky; top: 0 !important; border-block-end-color: var(--line); }
+.page .site-nav { position: sticky; top: 0; z-index: 102; height: var(--menu-bar-height); margin: 0 45px calc(0px - var(--menu-bar-height)) 115px; justify-content: center; pointer-events: none; }
+.page .site-nav a { pointer-events: auto; }
+
+/* The bar at the top of every page */
+.site-nav { display: flex; align-items: center; gap: 1.5em; font-size: 15px; }
+.site-nav a { color: var(--fg); text-decoration: none; }
+.site-nav a:hover { color: var(--links); }
+@media (max-width: 760px) {
+  .page .site-nav a:not(.brand) { display: none; }
+  .content table { font-size: 1.3rem; }
+  .content :is(th, td) { padding: .6rem .4rem; }
+}
+
+/* The landing page */
+.landing { color-scheme: light dark; background: var(--bg); color: var(--fg); font-size: 17px; line-height: 1.6; }
+.landing body { margin: 0 auto; padding: 0 24px; max-width: 1080px; }
+.landing a { color: var(--links); text-underline-offset: .18em; text-decoration-thickness: 1px; }
+.landing .site-nav { flex-wrap: wrap; padding: 22px 0; gap: 6px 26px; }
+.landing .site-nav a { color: var(--fg); }
+.landing .brand { margin-right: auto; }
+.landing .brand svg { height: 32px; }
+.landing section { padding: 44px 0; }
+.landing h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.1; letter-spacing: -.025em; max-width: 15em; margin: 0 0 20px; text-wrap: balance; }
+.landing h2 { font-size: 26px; line-height: 1.25; letter-spacing: -.01em; margin: 0 0 14px; }
+.landing code { font-size: .88em; }
+.landing pre { margin: 0; padding: 18px 20px; overflow-x: auto; background: var(--panel); font-size: 14px; line-height: 1.55; }
+.landing pre code { font-size: inherit; background: none; padding: 0; }
+.landing li { margin: 8px 0; }
+.landing ul { padding-left: 1.2em; }
+
+.landing .hero { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 56px; align-items: center; padding-top: 56px; }
+.mark svg { display: block; width: 100%; height: auto; }
+.hero p { font-size: 20px; max-width: 38em; color: var(--soft); margin: 0 0 26px; }
+.hero .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 26px; font-size: 17px; }
+.landing .button { background: var(--links); color: var(--bg); padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: 600; }
+
+.points { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 32px; border-block: 1px solid var(--line); }
+.points h2 { font-size: 19px; margin-bottom: 8px; }
+.points p { margin: 0; font-size: 16px; }
+
+.landing .example ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 32px; margin: 18px 0 8px; padding: 0; list-style: none; font-size: 16px; }
+.landing .example li { margin: 0; }
+.figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 32px; margin: 24px 0; }
+.figures div { display: flex; flex-direction: column-reverse; justify-content: flex-end; border-top: 3px solid var(--amber); padding-top: 12px; }
+.figures dd { margin: 0; font-size: 38px; font-weight: 600; line-height: 1.2; letter-spacing: -.02em; }
+.figures dt { color: var(--soft); font-size: 15px; line-height: 1.5; }
+.uses { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 28px 32px; margin: 20px 0 0; }
+.uses dt { font-weight: 600; }
+.uses dd { margin: 4px 0 0; font-size: 16px; color: var(--soft); }
+.landing footer { border-top: 1px solid var(--line); margin-top: 32px; padding: 24px 0 48px; font-size: 15px; color: var(--soft); }
+@media (max-width: 820px) {
+  .landing .hero { grid-template-columns: minmax(0, 1fr); padding-top: 28px; }
+  .mark { display: none; }
+  .landing .brand { flex-basis: 100%; }
+}

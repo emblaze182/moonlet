@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One command for everything. It all runs inside Docker, so builds and tests
 # are the same on any machine and in CI.
-#   ./run test | armv7 | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | jsondiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | shell
+#   ./run test | armv7 | lint | fmt | fetch | suite | diff | gendiff [count] [seed] | jsondiff [count] [seed] | fuzz <target> [seconds] | replay <files> | speed | ab <benches> | count <benches> | mem | churn | profile <bench> | bench | check | site [folder] | shell
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -75,6 +75,11 @@ case "${1:-help}" in
        perf record -q -F 4000 -o p.data /target/release/moonlet /work/tests/bench/$name.lua >/dev/null && \
        perf report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40" ;;
   shell) in_docker bash ;;
+  # The website: the landing page, both manuals, the speed page and the API
+  # docs, in /target/site, every link checked. With a folder, copied there
+  # too, to publish it (CI) or to look at it.
+  site) in_docker site/build.sh
+        [ -z "${2:-}" ] || { mkdir -p "$2" && docker compose run --rm -T dev tar -c -C /target/site . | tar -x -C "$2"; } ;;
   # Everything CI runs: also the comparisons with C Lua (the diff scripts,
   # 300 generated programs and 3,000 generated JSON texts, with fixed seeds,
   # so a failure replays).

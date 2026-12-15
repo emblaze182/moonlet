@@ -1,6 +1,6 @@
 # Limits
 
-A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself, and none of them can crash, hang or exhaust the program that runs it. No panic is reachable from a script or from source text.
+A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. One case can still hold the program up after a limit was reached: [unwinding a deep stack](#unwinding-a-deep-stack).
 
 ```rust
 use moonlet::{Error, Lua};
@@ -77,10 +77,20 @@ Steps are not time. To learn what a limit means on your machine, measure your ow
 
 Lua calls do not use the Rust stack, so deep recursion and coroutines are safe at any depth the limits allow. All these errors are ordinary errors that `pcall` can catch.
 
-Deep recursion takes memory: 200,000 frames of a small function hold about 25 MB. Under a smaller memory limit, recursion without end stops with "not enough memory" before it reaches the frame limit.
+Deep recursion takes memory: 200,000 frames of a small function hold 24.6 MB (measured on 2026-12-14 on a 64-bit machine). Under a smaller memory limit, recursion without end stops with "not enough memory" before it reaches the frame limit.
+
+## Unwinding a deep stack
+
+When an error or the step limit ends many nested calls at once, moonlet goes through their frames. In three cases this takes seconds on a very deep stack, as the work grows with the square of the depth, and the step limit does not count it:
+
+- deep calls that each hold a `<close>` variable open;
+- errors caught again and again by `xpcall` on a deep stack;
+- calls that fail again and again at the limit of 200,000 frames.
+
+Measured on 2026-12-13, under Docker on Apple silicon: the first held the program up for 5.6 s after the step limit had stopped the script, and for up to 7 minutes with no memory limit; the second for 12.6 s and the third for 8.0 s, each within a million steps. The memory limit bounds how deep a script can go, so always set one.
 
 ## Choosing limits
 
-- **Memory:** what the largest legitimate script needs at its peak, plus the state itself (about 80 KB with all the libraries), plus a margin. A limit too low fails scripts at random points. Each state has its own limit.
+- **Memory:** what the largest legitimate script needs at its peak, plus the state itself (a new one holds 41 KB), plus a margin. A limit too low fails scripts at random points. Each state has its own limit.
 - **Steps:** set the limit per call from the slowest legitimate call, measured, times a margin. A call that ends with `Error::StepLimit` did not finish: whatever the script was doing is left half done, as after any error.
 - **Per state:** states do not share limits. A program that runs many scripts sets limits on each state.

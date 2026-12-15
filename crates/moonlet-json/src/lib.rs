@@ -10,19 +10,40 @@
 //! assert_eq!(n, 3);
 //! # Ok::<(), moonlet::Error>(())
 //! ```
+//!
+//! [`open`] makes the two modules of a state: `json`, which raises its
+//! errors, and `json.safe`, which returns them.
+//!
+//! The [manual] goes on from here: [Getting started] gives the modules to
+//! scripts, [For script authors] says what they do and where they differ
+//! from lua-cjson, and [Limits] and [Settings] cover the rest. The engine
+//! has [a manual of its own].
+//!
+//! [manual]: https://emblaze182.github.io/moonlet/json/
+//! [Getting started]: https://emblaze182.github.io/moonlet/json/01-getting-started.html
+//! [For script authors]: https://emblaze182.github.io/moonlet/json/02-scripts.html
+//! [Limits]: https://emblaze182.github.io/moonlet/json/03-limits.html
+//! [Settings]: https://emblaze182.github.io/moonlet/json/04-settings.html
+//! [a manual of its own]: https://emblaze182.github.io/moonlet/manual/
 
+#![doc(
+    html_logo_url = "https://emblaze182.github.io/moonlet/logo/rustdoc-logo.svg",
+    html_favicon_url = "https://emblaze182.github.io/moonlet/logo/favicon.svg"
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod decode;
 mod encode;
 
-/// The README and the manual's chapters, whose Rust examples run as
-/// doctests.
+/// The README, the site's recipes (one needs both crates) and the manual's
+/// chapters, whose Rust examples run as doctests.
 #[cfg(doctest)]
 mod manual {
     #[doc = include_str!("../README.md")]
     struct Readme;
+    #[doc = include_str!("../../../site/recipes.md")]
+    struct Recipes;
     #[doc = include_str!("../manual/01-getting-started.md")]
     struct GettingStarted;
     #[doc = include_str!("../manual/02-scripts.md")]

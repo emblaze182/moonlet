@@ -75,4 +75,21 @@ RUN rustup target add armv7-unknown-linux-gnueabihf \
 ENV CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf"
 
+# mdBook makes the website's pages from the manuals (`./run site`). A
+# release binary as cargo-deny's above, pinned by version and SHA-256: the
+# sums GitHub gives for the release's files, the same as of the files
+# downloaded on 2026-12-14.
+ARG MDBOOK_VERSION=0.5.4
+RUN set -eu; \
+    case "$(uname -m)" in \
+      aarch64) sum=753e5c5c363ee8a56972344dcf91466f005a51db84a7aeffe427ae3ef83d6d44 ;; \
+      x86_64) sum=5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89 ;; \
+      *) echo "no mdBook for $(uname -m)"; exit 1 ;; \
+    esac; \
+    curl -sSfL -o /tmp/mdbook.tar.gz \
+      "https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK_VERSION/mdbook-v$MDBOOK_VERSION-$(uname -m)-unknown-linux-musl.tar.gz"; \
+    echo "$sum  /tmp/mdbook.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/mdbook.tar.gz -C /usr/local/bin mdbook; \
+    rm /tmp/mdbook.tar.gz
+
 WORKDIR /work

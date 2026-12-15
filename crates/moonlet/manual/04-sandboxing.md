@@ -21,7 +21,7 @@ The base library is always there: `assert`, `error`, `pcall`, `xpcall`, `print`,
 | `UTF8` | `utf8` | yes |
 | `COROUTINE` | `coroutine` | yes |
 | `OS` | `os.time`, `os.clock`, `os.date`, `os.difftime`, and `os.setlocale` for the "C" locale only: no files, processes or environment | no |
-| `DEBUG` | `debug`, as in C Lua but for the interactive `debug.debug` | no |
+| `DEBUG` | `debug`, as in C Lua but for `debug.debug` and `debug.setcstacklimit` | no |
 
 `Lua::new()` opens `ALL_SAFE`, and `StdLib::NONE` the base library alone. Leave `DEBUG` out for scripts you do not trust: it reaches into other functions' locals and upvalues, changes any value's metatable, and sets hooks.
 
@@ -58,7 +58,7 @@ fn main() -> moonlet::Result<()> {
 
 ## A state, or an environment, per script
 
-The strongest separation is a state for each script, or for each tenant. A state costs about 80 KB, and has its own limits and its own globals; nothing one script does reaches another.
+The strongest separation is a state for each script, or for each tenant. A new state holds 41 KB, and has its own limits and its own globals; nothing one script does reaches another.
 
 A lighter way is one state, and an environment for each script. `Chunk::set_environment` gives a chunk its own table for its globals:
 

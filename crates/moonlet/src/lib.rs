@@ -19,7 +19,42 @@
 //! ```
 //!
 //! A state is used from one thread: it is neither `Send` nor `Sync`.
+//!
+//! # What to read first
+//!
+//! The [manual] teaches all of this with examples that run as tests. Here
+//! is where each part of the API begins, and the chapter about it:
+//!
+//! - **A state:** [`Lua::new_with`] makes one with the libraries you choose,
+//!   and [`Lua::load`] takes source text to run ([Getting started]).
+//! - **What passes between Rust and Lua:** [`Value`], [`Table`],
+//!   [`Function`] and [`String`], and the Rust types that convert to them
+//!   ([Values]).
+//! - **Scripts you do not trust:** [`Lua::set_memory_limit`] and
+//!   [`Lua::set_step_limit`] ([Limits]), and what a script can reach
+//!   ([Sandboxing]).
+//! - **What can go wrong:** [`Error`] ([Errors]).
+//! - **Calls that pause:** [`Function::start`], [`Call::resume`] and
+//!   [`Lua::yield_function`] ([Pausing]).
+//! - **Libraries of your own:** [`Lua::create_function`],
+//!   [`Lua::charge_steps`] and [`Buffer`] ([Writing a library]).
+//!
+//! [For script authors] says what a script finds in moonlet.
+//!
+//! [manual]: https://emblaze182.github.io/moonlet/manual/
+//! [Getting started]: https://emblaze182.github.io/moonlet/manual/01-getting-started.html
+//! [Values]: https://emblaze182.github.io/moonlet/manual/02-values.html
+//! [Limits]: https://emblaze182.github.io/moonlet/manual/03-limits.html
+//! [Sandboxing]: https://emblaze182.github.io/moonlet/manual/04-sandboxing.html
+//! [Errors]: https://emblaze182.github.io/moonlet/manual/05-errors.html
+//! [Pausing]: https://emblaze182.github.io/moonlet/manual/06-pausing.html
+//! [Writing a library]: https://emblaze182.github.io/moonlet/manual/07-libraries.html
+//! [For script authors]: https://emblaze182.github.io/moonlet/manual/08-scripts.html
 
+#![doc(
+    html_logo_url = "https://emblaze182.github.io/moonlet/logo/rustdoc-logo.svg",
+    html_favicon_url = "https://emblaze182.github.io/moonlet/logo/favicon.svg"
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -47,9 +82,12 @@ pub use api::{
 };
 pub use error::{Error, Result};
 
-/// The manual's chapters, whose Rust examples run as doctests.
+/// The README and the manual's chapters, whose Rust examples run as
+/// doctests.
 #[cfg(doctest)]
 mod manual {
+    #[doc = include_str!("../../../README.md")]
+    struct Readme;
     #[doc = include_str!("../manual/01-getting-started.md")]
     struct GettingStarted;
     #[doc = include_str!("../manual/02-values.md")]

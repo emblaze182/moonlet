@@ -1,0 +1,22 @@
+# The book: both manuals and the site's own pages. site/build.sh gathers
+# their sources, which stay where they are, and runs mdBook on them.
+[book]
+title = "moonlet"
+description = "A Lua 5.4 engine in safe Rust, to embed in Rust programs"
+
+[build]
+create-missing = false
+
+[output.html]
+additional-css = ["style.css"]
+git-repository-url = "https://github.com/emblaze182/moonlet"
+site-url = "/moonlet/"
+no-section-label = true
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.print]
+enable = false
+
+[output.html.playground]
+runnable = false

@@ -1,0 +1,39 @@
+# What `./run speed` printed, under what it was measured with. The speed
+# page, the landing page and the README's numbers are made from this.
+# measured: 2026-12-15
+# version: main at 7d01987
+# machine: Apple silicon, Linux in Docker
+bench        C Lua ms moonlet ms    ratio
+add1              184        197    1.07x
+add2              311        314    1.01x
+alloc              27         26    0.96x
+bits                8         10    1.25x
+closures           22         32    1.45x
+compile             6         11    1.83x
+concat             22         16    0.73x
+coro               10         13    1.30x
+empty             130        166    1.28x
+fib                20         26    1.30x
+format             78         76    0.97x
+gsub               22         28    1.27x
+inherit            12         20    1.67x
+insert             35         35    1.00x
+iter                5          5    1.00x
+json_decode         64         83    1.30x
+json_encode         41         85    2.07x
+json_encode_small         33         72    2.18x
+json_small         42         80    1.90x
+libcalls          319        363    1.14x
+loop              160        148    0.93x
+math               17         20    1.18x
+methods           272        260    0.96x
+patterns          122        111    0.91x
+pcall               7         10    1.43x
+sort               41         31    0.76x
+strings            55         34    0.62x
+strmeth            23         25    1.09x
+tables            122         82    0.67x
+tail              129        123    0.95x
+tostring           70         61    0.87x
+unpack             19         22    1.16x
+varargs            21         25    1.19x

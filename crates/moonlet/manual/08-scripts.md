@@ -24,7 +24,7 @@ This chapter is for people who write scripts that a program embedding moonlet ru
 | `string.dump` and binary chunks | `load` takes source text |
 | `os.execute`, `os.getenv`, `os.exit`, `os.remove`, `os.rename`, `os.tmpname` | — |
 | `os.setlocale` for any locale but "C" | — |
-| `debug.debug` | — |
+| `debug.debug`, `debug.setcstacklimit` | — |
 | userdata | the program's objects are tables |
 | the 5.3 compatibility of lua.org's default build: `math.pow`, `__le` from `__lt` and the like | Lua 5.4's own functions |
 
@@ -54,7 +54,7 @@ Differences the manual allows, or that come from moonlet being another implement
 - **Errors:**
   - A `__close` run because of an error runs above the function that failed. C Lua first drops the frames down to the `pcall`. Only a traceback, or `error(msg, 2)`, inside such a `__close` can see the difference.
 - **Depth:** recursion stops at another depth than in C Lua, and a traceback after a stack overflow skips another number of levels. `pcall` nests as deep as calls do; C Lua stops at about 200.
-- **Hooks:** a count hook counts moonlet's instructions. They are C Lua's for most code but not for every expression. Line hooks report C Lua's lines.
+- **Hooks:** a count hook counts moonlet's instructions. They are C Lua's for most code but not for every expression. Line hooks report C Lua's lines, with one exception known: after an inner loop left by `break`, an `if true then break end` that comes next reports no line.
 - **Time:**
   - `os.date` treats UTC as local time;
   - `os.time` gives -1 for 1969-12-31 23:59:59 (C Lua refuses that second).

@@ -2,7 +2,7 @@
 
 This manual is for Rust programs that embed moonlet: how to run scripts, give them functions, keep them within limits, and write libraries for them.
 
-The Lua language itself is described by the [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/). This manual covers only where moonlet adds to it, leaves something out or differs. For every public item of the API, see the API documentation (`cargo doc --open` in a project that uses moonlet).
+The Lua language itself is described by the [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/). This manual covers only where moonlet adds to it, leaves something out or differs. For every public item of the API, see the [API documentation](https://emblaze182.github.io/moonlet/api/moonlet/) (`cargo doc --open` in a project that uses moonlet).
 
 1. [Getting started](01-getting-started.md): a state, a script, a host function.
 2. [Values](02-values.md): what passes between Rust and Lua, and how it converts.

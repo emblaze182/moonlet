@@ -1,0 +1,21 @@
+# What `./run mem` printed, under what it was measured with. The speed
+# page, the landing page and the README's numbers are made from this.
+# measured: 2026-12-15
+# version: main at 7d01987
+# machine: Apple silicon, Linux in Docker
+case (KB)                               C Lua       head        now  now/head   now/C
+fresh state, all libraries               25.4       45.9       45.9     1.000    1.81
+100,000 tables {i}                     9079.3    11130.1    11130.1     1.000    1.23
+100,000 empty tables                   7516.3     9567.6     9567.6     1.000    1.27
+100,000 strings "s"..i                 7110.6     6172.4     6172.4     1.000    0.87
+100,000 closures                       9352.6     9274.6     9274.6     1.000    0.99
+1,000,000 integers in a list          16384.1    16384.1    16384.1     1.000    1.00
+100,000 string keys -> numbers         8132.6     7709.4     7709.4     1.000    0.95
+100,000 records {x=,y=,name=}         16383.8    22067.6    22067.6     1.000    1.35
+1,000 coroutines                       1086.4      640.8      640.8     1.000    0.59
+compiling 200 KB: kept                  410.0      677.2      677.2     1.000    1.65
+compiling 200 KB: real peak             744.0     1180.0     1188.0     1.007    1.60
+compiling 445 KB: kept                  859.3     1462.3     1462.3     1.000    1.70
+compiling 445 KB: real peak            1476.0     2356.0     2360.0     1.002    1.60
+100,000 coroutines: kept             109079.3    73775.7    73775.7     1.000    0.68
+100,000 coroutines: real peak        116192.0   154608.0   154608.0     1.000    1.33

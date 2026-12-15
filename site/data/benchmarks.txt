@@ -1,0 +1,34 @@
+# What each file of tests/bench does, for the speed page.
+add1: one addition per iteration
+add2: two additions per iteration
+alloc: short-lived tables, made and collected
+bits: integer division and the bitwise operators
+closures: closures made in a loop, and called
+compile: source text compiled with `load`
+concat: `table.concat` of a list of strings
+coro: a coroutine resumed and yielding
+empty: an empty numeric `for`
+fib: recursive calls
+format: `string.format` with integers, strings, floats and hex
+gsub: `string.gsub` with a function and with a string
+inherit: method calls through a chain of `__index` tables
+insert: `table.insert` and `table.remove` at a list's end
+iter: `ipairs`, `pairs` and `next`
+json_decode: a document of 2,000 records decoded
+json_encode: 2,000 records encoded
+json_encode_small: a small document encoded: the cost of a call
+json_small: a small document decoded: the cost of a call
+libcalls: `math.abs`, `string.byte`, `select` from Lua
+loop: numeric `for`, `+` and `%`
+math: `floor`, `sqrt`, `max` and `min` on mixed numbers
+methods: method calls, small tables with a metatable
+patterns: `find`, `match`, `gmatch`, `gsub` over a log
+pcall: `pcall` of a function that does not fail
+sort: `table.sort`, with and without a comparison function
+strings: builds and compares strings, `table.concat`
+strmeth: `sub`, plain `find`, `upper`, `byte`
+tables: array fill and read, string keys, `pairs`
+tail: a loop by tail recursion
+tostring: `tostring` of numbers, and concatenation
+unpack: `table.unpack`, and `select` over its results
+varargs: `...` passed on, packed and counted

@@ -103,6 +103,6 @@ print(sorted.encode{b = 1, a = 2}) --> {"a":2,"b":1}
 3. **An integer past 64 bits is read as a float,** as Lua's own `tonumber` reads it: `100000000000000000000` decodes to `1e+20`. lua-cjson cuts it to `math.maxinteger` or `math.mininteger`.
 4. **`json.safe` reports a wrong number of arguments** as it reports every other error (`nil`, and `bad argument #1 to '?' (expected 1 argument)`), where `cjson.safe` raises it.
 5. **`encode` may be called from inside a `__len` or an `__index` that `encode` runs,** and each call writes its own text. With lua-cjson the outer text comes out broken: the inner call's text is mixed into it.
-6. **An error value that is not a string,** raised from a `__len` or an `__index` that `encode` runs, reaches the script as the text `(error object is a table value)`, as through every host function (chapter 5 of moonlet's manual). lua-cjson passes the table on.
+6. **An error value that is not a string,** raised from a `__len` or an `__index` that `encode` runs, reaches the script as the text `(error object is a table value)`, as through every host function ([chapter 5 of moonlet's manual](../../moonlet/manual/05-errors.md)). lua-cjson passes the table on.
 7. **`encode_keep_buffer` has no effect:** it is accepted and returned, and no buffer is kept between calls.
 8. **A setting changed during a call** takes effect at the next call ([Settings](04-settings.md)).
