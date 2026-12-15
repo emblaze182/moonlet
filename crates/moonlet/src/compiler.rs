@@ -315,10 +315,6 @@ struct Compiler<'h> {
     /// Long strings already made constants in this chunk: one object for
     /// all its functions, as in C Lua.
     long_strings: std::collections::HashMap<Rc<[u8]>, crate::value::StrRef>,
-    /// An `and` or `or` decided by a constant made the value: C Lua's
-    /// would still have jumps, so it is no compile-time constant, even
-    /// folded into one. Cleared at the start of each expression of a list.
-    had_jumps: bool,
     /// Bytes charged for the functions being compiled, as their vectors
     /// grew: given back at the end, when the finished tree is charged.
     charged: usize,
@@ -1809,9 +1805,13 @@ impl Compiler<'_> {
     }
 
     /// Code that jumps when `exp` is `when` and goes on when it is not: the
-    /// jump joins its list (`t` for true, `f` for false) and the other
-    /// list lands here. A constant jumps or not with no value: only a
-    /// statement's condition is one here (see `and_or_left`).
+    /// jump joins its list (`t` for true, `f` for false), its value with
+    /// it (`TestSet`), and the other list lands here, at a label. As C
+    /// Lua: a constant that never jumps gives no code; one that always does
+    /// is put in a register and tested. A bare jump would send any jump
+    /// aimed at it past it (`finish`), and its line would not be reported
+    /// to a line hook; without the label, a `nil` after it would be merged
+    /// into one before (`local a if true then local b end` loads two).
     fn jump_if_exp(&mut self, exp: Exp, when: bool) -> R<Exp> {
         let mut exp = self.discharge(exp)?;
         let jump = match exp.e {
@@ -1824,6 +1824,13 @@ impl Compiler<'_> {
             E::Nil | E::False if when => NO_JUMP,
             E::True | E::Int(_) | E::Float(_) | E::Str(_) if !when => NO_JUMP,
             E::Nil | E::False | E::True | E::Int(_) | E::Float(_) | E::Str(_) => {
+                let r = self.put_next(Exp::new(exp.e.clone()))?;
+                self.free_reg(r);
+                self.emit(Op::TestSet {
+                    a: NO_REG,
+                    b: r,
+                    k: when,
+                });
                 self.pending_jump()
             }
             E::Not(r, _) => {
@@ -1847,9 +1854,7 @@ impl Compiler<'_> {
         };
         let (mut keep, other) = if when { (exp.t, exp.f) } else { (exp.f, exp.t) };
         self.join(&mut keep, jump);
-        if other != NO_JUMP {
-            self.patch_list_here(other);
-        }
+        self.patch_list_here(other);
         (exp.t, exp.f) = if when {
             (keep, NO_JUMP)
         } else {
@@ -1859,61 +1864,23 @@ impl Compiler<'_> {
     }
 
     /// The left operand of `and` (`is_and`) or `or`, once the operator is
-    /// read. A constant that decides the value (`nil and x`, `1 or x`) is
-    /// the value: a jump goes over the right operand, which never runs (it
-    /// is kept in `t`; see `and_or_right`). One that does not decide gives
-    /// no code. Any other jumps to the end when it decides, its value with
-    /// it (`TestSet`).
-    fn and_or_left(&mut self, mut left: Exp, is_and: bool) -> R<Exp> {
-        let truthy = match left.e {
-            E::Nil | E::False => false,
-            E::True | E::Int(_) | E::Float(_) | E::Str(_) => true,
-            _ => return self.jump_if_exp(left, !is_and),
-        };
-        if left.has_jumps() {
-            let r = self.put_any(left)?;
-            return self.jump_if_exp(Exp::new(E::Reg(r)), !is_and);
-        }
-        if truthy != is_and {
-            left.t = self.pending_jump();
-        }
-        Ok(left)
+    /// read: it jumps to the end when it decides, its value with it, over
+    /// the right operand's code. A constant that does not decide gives no
+    /// code, and the right operand is the value. The value of `and`/`or`
+    /// has no name (`("x" or 1) >> 1` names no operand).
+    fn and_or_left(&mut self, left: Exp, is_and: bool) -> R<Exp> {
+        self.jump_if_exp(Exp { info: None, ..left }, !is_and)
     }
 
     /// `left and right` (`or`), `left` as `and_or_left` left it.
     fn and_or_right(&mut self, left: Exp, right: Exp, is_and: bool) -> R<Exp> {
-        if matches!(
-            left.e,
-            E::Nil | E::False | E::True | E::Int(_) | E::Float(_) | E::Str(_)
-        ) {
-            if left.t == NO_JUMP {
-                // `1 and x` is x, one value as any operand.
-                return if is_multi(&right.e) {
-                    self.discharge(right)
-                } else {
-                    Ok(right)
-                };
-            }
-            self.drop_value(right)?;
-            self.had_jumps = true;
-            let over = left.t as usize;
-            // It made no code, so nothing to jump over; and no jump lands
-            // after the jump, so taking it back leaves every target in the
-            // code.
-            if self.pc() == over + 1 && self.fr().last_target <= over {
-                let f = self.f();
-                f.code.pop();
-                f.lines.pop();
+        if is_constant(&left.e) && !left.has_jumps() {
+            // `1 and x` is x, one value as any operand.
+            return if is_multi(&right.e) {
+                self.discharge(right)
             } else {
-                self.patch_list_here(left.t);
-            }
-            // The constant that decides is the value, but as C Lua gives
-            // it: without its name (`("x" or 1) >> 1` names no operand).
-            return Ok(Exp {
-                t: NO_JUMP,
-                info: None,
-                ..left
-            });
+                Ok(right)
+            };
         }
         // A `not` stays one: a condition tests its operand. The value,
         // `left`'s or `right`'s, has no name.

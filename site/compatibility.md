@@ -35,7 +35,7 @@ The differential tests compare output byte for byte. These differences are delib
   - a `__call` chain stops at 2,000;
   - steps, and memory while compiling too, count against [the host's limits](../crates/moonlet/manual/03-limits.md).
 - **Errors:** a `__close` that runs because of an error runs above the function that failed, where C Lua first drops the frames down to the `pcall`. Only a traceback or `error(msg, 2)` inside such a `__close` shows it.
-- **Hooks:** a count hook counts moonlet's instructions, which are C Lua's for most code but not for every expression. Line hooks report C Lua's lines, with one exception known: after an inner loop left by `break`, an `if true then break end` that comes next reports no line.
+- **Hooks:** a count hook counts moonlet's instructions, which are C Lua's for most code but not for every expression. Line hooks report C Lua's lines.
 - **Time:** `os.date` treats UTC as local time. `os.time` gives -1 for 1969-12-31 23:59:59, which C Lua refuses: the C library's `mktime` returns -1 for that second and for its errors alike.
 
 ## The engine around them

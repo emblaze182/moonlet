@@ -54,7 +54,7 @@ Differences the manual allows, or that come from moonlet being another implement
 - **Errors:**
   - A `__close` run because of an error runs above the function that failed. C Lua first drops the frames down to the `pcall`. Only a traceback, or `error(msg, 2)`, inside such a `__close` can see the difference.
 - **Depth:** recursion stops at another depth than in C Lua, and a traceback after a stack overflow skips another number of levels. `pcall` nests as deep as calls do; C Lua stops at about 200.
-- **Hooks:** a count hook counts moonlet's instructions. They are C Lua's for most code but not for every expression. Line hooks report C Lua's lines, with one exception known: after an inner loop left by `break`, an `if true then break end` that comes next reports no line.
+- **Hooks:** a count hook counts moonlet's instructions. They are C Lua's for most code but not for every expression. Line hooks report C Lua's lines.
 - **Time:**
   - `os.date` treats UTC as local time;
   - `os.time` gives -1 for 1969-12-31 23:59:59 (C Lua refuses that second).

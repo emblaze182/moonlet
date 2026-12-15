@@ -66,7 +66,6 @@ pub(crate) fn compile(
             long_strings: HashMap::new(),
             guard,
             line: 1,
-            had_jumps: false,
             charged: 0,
             out_of_memory: false,
         },
@@ -135,6 +134,16 @@ fn unop(tok: &Tok) -> Option<UnOp> {
         Tok::Char(b'~') => UnOp::BNot,
         _ => return None,
     })
+}
+
+/// A loop's condition: there a `nil` is loaded as `false`, as C Lua loads
+/// it. A test tells them apart in no way; a debugger reading the register
+/// does.
+fn falses_alike(mut cond: Exp) -> Exp {
+    if matches!(cond.e, E::Nil) {
+        cond.e = E::False;
+    }
+    cond
 }
 
 impl Parser<'_, '_> {
@@ -498,7 +507,7 @@ impl Parser<'_, '_> {
     fn while_stat(&mut self, line: u32) -> R<()> {
         self.next()?;
         let start = self.c.label_here();
-        let cond = self.expr()?;
+        let cond = falses_alike(self.expr()?);
         let exits = self.c.jump_if_exp(cond, false)?.f;
         self.check(&Tok::Do)?;
         self.c.open_block(true);
@@ -524,22 +533,27 @@ impl Parser<'_, '_> {
         self.block()?;
         self.check_match(&Tok::Until, &Tok::Repeat, line)?;
         // In the body's scope.
-        let cond = self.expr()?;
+        let cond = falses_alike(self.expr()?);
         let body = self.c.fr().blocks.last();
         if body.is_some_and(|b| b.has_upval || b.has_tbc) {
-            // What the body captured or is to close is closed before it
-            // goes round again.
+            // What the body captured or is to close is closed on the way
+            // out, where the body's block ends, and before it goes round
+            // again; as C Lua, a false condition jumps to the second.
             let level = self.c.level(body.map_or(0, |b| b.nactive));
-            let exits = self.c.jump_if_exp(cond, true)?.t;
+            let again = self.c.jump_if_exp(cond, false)?.f;
+            self.c.close_block()?;
+            let out = self.c.jump();
+            self.c.patch_list_here(again);
             self.c.emit(Op::Close { a: level as u8 });
             let back = self.c.jump();
             self.c.patch(back, start);
-            self.c.patch_list_here(exits);
+            let here = self.c.label_here();
+            self.c.patch(out, here);
         } else {
             let back = self.c.jump_if_exp(cond, false)?.f;
             self.c.patch_list(back, start, None, start);
+            self.c.close_block()?;
         }
-        self.c.close_block()?;
         self.c.close_block()
     }
 
@@ -816,10 +830,7 @@ impl Parser<'_, '_> {
             let (n, last) = self.exp_list(want)?;
             match names.last() {
                 Some((_, Attrib::Const))
-                    if n == want
-                        && !last.has_jumps()
-                        && !self.c.had_jumps
-                        && is_constant(&last.e) =>
+                    if n == want && !last.has_jumps() && is_constant(&last.e) =>
                 {
                     constant = Some(last.e);
                 }
@@ -987,10 +998,6 @@ impl Parser<'_, '_> {
     fn exp_list(&mut self, want: usize) -> R<(usize, Exp)> {
         let mut n = 0;
         loop {
-            // Whether this one still had jumps, for `local_stat`; not in
-            // `expr`, where a part in parentheses would forget an earlier
-            // part's.
-            self.c.had_jumps = false;
             let exp = self.expr()?;
             n += 1;
             if !self.test(&Tok::Char(b','))? {
@@ -1090,6 +1097,7 @@ impl Parser<'_, '_> {
     }
 
     /// A binary operator's left operand, once the operator is read.
+    #[inline(never)]
     fn infix(&mut self, op: BinOp, left: Exp) -> R<Exp> {
         match op {
             BinOp::And | BinOp::Or => self.c.and_or_left(left, op == BinOp::And),
@@ -1793,6 +1801,9 @@ mod tests {
         "local l = ... return nil and f(), 1 or f(), false or f(), f() or 1",
         "local l = ... return not (l and g), not (l or g)",
         "local l = ... if l ~= 2 or g <= 1 or f() then return 1 end return 2",
+        "local x = 1 or 2 return x",
+        "if g then end local x = nil and 1 local y return x, y",
+        "local a if true then local b end",
     ];
 
     /// The code of `LISTED`, as `tests/listings.txt` gives it. When it
@@ -1912,48 +1923,6 @@ mod tests {
             until (function() fs[#fs + 1] = function() return a end end)() or n == 3
             return fs[1](), fs[2](), fs[3]()";
         assert_eq!(lua.load(src).eval::<(i64, i64, i64)>().unwrap(), (0, 1, 2));
-    }
-
-    /// A deciding constant whose other operand makes no code takes back
-    /// its jump over it, also when a jump lands where that jump was: the
-    /// target stays in the code, so what follows still merges with it
-    /// (one `LoadNil` for `x` and `y`).
-    #[test]
-    fn a_jump_over_nothing_is_taken_back() {
-        let lua = crate::Lua::new();
-        for (src, code) in [
-            (
-                "local x = 1 or 2 return x",
-                vec![
-                    Op::VarargPrep { n: 0 },
-                    Op::LoadInt { a: 0, i: 1 },
-                    Op::Return1 { a: 0 },
-                    Op::Return0,
-                ],
-            ),
-            (
-                "if g then end local x = nil and 1 local y return x, y",
-                vec![
-                    Op::VarargPrep { n: 0 },
-                    Op::GetTabUp { a: 0, up: 0, k: 0 },
-                    Op::Test { a: 0, k: false },
-                    Op::Jmp { off: 0 },
-                    Op::LoadNil { a: 0, n: 1 },
-                    Op::Move { a: 2, b: 0 },
-                    Op::Move { a: 3, b: 1 },
-                    Op::Return {
-                        a: 2,
-                        b: 3,
-                        close: false,
-                    },
-                    Op::Return0,
-                ],
-            ),
-        ] {
-            let new = compiled(&lua, src);
-            assert_eq!(new.code, code, "{src}");
-            assert_eq!(new.all_lines().count(), new.code.len(), "{src}");
-        }
     }
 
     /// A run of `..`, as lua5.4 gives it: joined right to left, `__concat`
