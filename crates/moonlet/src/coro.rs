@@ -266,11 +266,10 @@ impl Vm {
             self.take_values(me, base, n, 2);
             self.top = 2 + n;
             return Ok(Some(self.call_value(1, n, -1, Ret::Values)?));
-        } else if paused {
-            // It goes on where its slice ended; nothing to deliver.
-            return Ok(Some(crate::vm::Called::Lua));
         }
-        // Later ones return the arguments from its `yield`.
+        // A library function waiting on top, after a `yield` or where a
+        // slice ended, gets back the room it had: the collector trims the
+        // stack of a thread that is not running to what its frames hold.
         let at = match self.frames.last() {
             Some(Frame {
                 kind: Kind::Cont { at },
@@ -279,6 +278,11 @@ impl Vm {
             _ => 0,
         };
         self.ensure_stack(at + n + crate::vm::MIN_NATIVE_STACK)?;
+        if paused {
+            // It goes on where its slice ended; nothing to deliver.
+            return Ok(Some(crate::vm::Called::Lua));
+        }
+        // Later ones return the arguments from its `yield`.
         self.take_values(me, base, n, at);
         self.top = at + n;
         Ok(Some(self.finish_switch()?))

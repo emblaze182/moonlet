@@ -158,3 +158,45 @@ fn pausing_changes_nothing() {
     assert!(total_pauses > 1000, "{total_pauses}");
     assert!(stopped.is_empty(), "scripts that stop early: {stopped:#?}");
 }
+
+/// The collector trims the stack of a thread that is not running to what
+/// its frames hold. A call paused just after a callback returned nothing
+/// to a library function goes on with the room that function had: each
+/// of these pauses there, in slices of one step with a full collection
+/// before every resume, after a deep call left a long stack to trim.
+#[test]
+fn a_paused_call_goes_on_though_the_collector_trimmed_its_stack() {
+    let grow = "local function grow(n) if n > 0 then local a, b, c, d, e, f, g = 1, 2, 3, 4, 5, 6, 7 return grow(n - 1) end end grow(60)\n";
+    let cases = [
+        "local t = {3, 1, 2} table.sort(t, function(a, b) return a < b end) return t[1], t[3]",
+        "return (string.gsub('abc', '%w', function() end))",
+        "local parts, i = {'return ', '42'}, 0 return load(function() i = i + 1 if parts[i] then return parts[i] end end)()",
+        "local n = 0 for _ in ipairs(setmetatable({}, {__index = function() end})) do n = n + 1 end return n",
+        "return select('#', table.unpack(setmetatable({}, {__index = function() end}), 1, 2))",
+        "return select('#', pairs(setmetatable({}, {__pairs = function() end})))",
+        "return '10' + setmetatable({}, {__add = function() end})",
+        "local mt = {__lt = function() end} return math.max(setmetatable({}, mt), setmetatable({}, mt)) ~= nil",
+        "return pcall(string.format, '%s', setmetatable({}, {__tostring = function() end}))",
+        "return pcall(table.concat, setmetatable({}, {__index = function() end, __len = function() return 1 end}))",
+        "return table.remove(setmetatable({}, {__index = function() end, __len = function() return 2 end}))",
+        "local t = setmetatable({}, {__index = function() end, __newindex = function() end, __len = function() return 3 end}) table.insert(t, 1, 'x') return 1",
+        "local a = setmetatable({}, {__index = function() end}) local b = setmetatable({}, {__newindex = function() end}) table.move(a, 1, 3, 2, b) return 1",
+        "return (string.gsub('abcdeabcde', '(a)(b)(c)(d)(e)', function() end))",
+        "return (string.gsub('abcdeabcde', '(a)(b)(c)(d)(e)', setmetatable({}, {__index = function() end})))",
+    ];
+    for case in cases {
+        let lua = Lua::new();
+        let f = lua.load(format!("{grow}{case}")).into_function().unwrap();
+        let straight: MultiValue = f.call(()).unwrap();
+        let mut call = f.start(()).unwrap();
+        let sliced = loop {
+            lua.gc_collect().unwrap();
+            match call.resume((), Some(1)).unwrap() {
+                Poll::Paused => {}
+                Poll::Done(v) => break v,
+                Poll::Yielded(_) => panic!("{case}: yielded"),
+            }
+        };
+        assert_eq!(format!("{straight:?}"), format!("{sliced:?}"), "{case}");
+    }
+}
