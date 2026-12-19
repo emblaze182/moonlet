@@ -246,6 +246,66 @@ fn errors() {
 }
 
 #[test]
+fn builtins_calling_builtins_overflow_in_lua() {
+    run(
+        "builtins",
+        r#"
+        local function overflow(f, ...)
+            local ok, err = pcall(f, ...)
+            assert(not ok and err == "stack overflow", err)
+        end
+        local x = setmetatable({}, {__tostring = tostring})
+        overflow(tostring, x)
+        overflow(print, x)
+        overflow(string.format, "%s", x)
+        -- The second conversion is requested by the continuation.
+        local first = setmetatable({}, {__tostring = type})
+        overflow(string.format, "%s%s", first, x)
+        overflow(pairs, setmetatable({}, {__pairs = pairs}))
+        overflow(table.insert, setmetatable({}, {__len = table.insert}), 1)
+        overflow(table.concat, setmetatable({}, {__len = table.concat}))
+        overflow(function() return #setmetatable({}, {__len = table.concat}) end)
+        overflow(function()
+            local v <close> = setmetatable({}, {__close = tostring, __tostring = tostring})
+        end)
+        overflow(function()
+            local v <close> = setmetatable({}, {__close = tostring, __tostring = tostring})
+            error("original")
+        end)
+    "#,
+    );
+}
+
+#[test]
+fn a_deep_finite_chain_of_builtins_returns_all_results() {
+    run(
+        "pcalls",
+        r#"
+        local n, args = 150000, {}
+        for i = 1, n - 1 do args[i] = pcall end
+        args[n], args[n + 1] = type, 42
+        local results = table.pack(pcall(table.unpack(args)))
+        assert(results.n == n + 1 and results[n + 1] == "number")
+        for i = 1, n do assert(results[i] == true) end
+    "#,
+    );
+}
+
+#[test]
+fn a_coroutine_starting_with_a_recursive_builtin() {
+    run(
+        "recursive coroutine",
+        r#"
+        local co = coroutine.create(tostring)
+        local ok, err = coroutine.resume(co, setmetatable({}, {__tostring = tostring}))
+        assert(not ok and err == "stack overflow")
+        assert(coroutine.status(co) == "dead")
+        assert(select(2, coroutine.running()))
+    "#,
+    );
+}
+
+#[test]
 fn multiple_assignment_with_computed_keys() {
     // Each target's table and key are evaluated before the values, and the
     // registers holding them stay intact until every store is done.

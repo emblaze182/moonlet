@@ -73,7 +73,7 @@ A panic counts as a finding, and so do memory over the limit, a run of more than
 
 ## Who wrote it, and who checked it
 
-The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual. Nobody outside the project has audited it. Everything on this page can be run from the repository:
+The code in this repository was written by two AI models, Claude, made by Anthropic, and ChatGPT, made by OpenAI, at the direction of a private individual. Nobody outside the project has audited it. Everything on this page can be run from the repository:
 
 | Command | What it checks |
 |---|---|

@@ -507,16 +507,15 @@ impl Table {
         }
         self.rehash(key, strings, seed, mem)?;
         // The rehash may have made room in the array part for the key.
-        if let Value::Int(i) = key {
-            if i >= 1 && (i as u64) <= self.arr.len() as u64 {
-                self.arr[(i - 1) as usize] = val;
-                return Ok(());
-            }
-            if i as u64 == self.arr.len() as u64 + 1 {
-                return self.append(val, strings, seed, mem);
-            }
+        if let Value::Int(i) = key
+            && i >= 1
+            && (i as u64) <= self.arr.len() as u64
+        {
+            self.arr[(i - 1) as usize] = val;
+            return Ok(());
         }
-        // The rehash counted the key: there is a node for it.
+        // The rehash counted the key even if it now follows the array.
+        // Use that node: another allocation could fail after the rebuild.
         self.insert(key, val, Some(strings), seed);
         Ok(())
     }
@@ -593,35 +592,31 @@ impl Table {
         seed: u64,
         mem: &mut Mem,
     ) -> Result<(), KeyError> {
-        self.reserve_arr(1, mem)?;
-        self.arr.push(val);
-        let key = Value::Int(self.arr.len() as i64);
-        if let Some(slot) = self.find(key, strings, seed) {
-            self.nodes[slot].val = Value::Nil;
+        if self.used == 0 {
+            self.reserve_arr(1, mem)?;
+            self.arr.push(val);
+            return Ok(());
         }
-        if self.used > 0 {
-            loop {
-                let next = Value::Int(self.arr.len() as i64 + 1);
-                let Some(slot) = self.find(next, strings, seed) else {
-                    break;
-                };
-                let moved = self.nodes[slot].val;
-                if moved.is_nil() {
-                    break;
-                }
-                self.reserve_arr(1, mem)?;
-                self.nodes[slot].val = Value::Nil;
-                self.arr.push(moved);
-                self.moves = self.moves.wrapping_add(1);
-                crate::cov::hit_str("table: migrate");
+        // Find the whole run before grow_array reserves and moves it.
+        // A refused allocation must leave even the first slot untouched.
+        let at = self.arr.len();
+        let mut end = at + 1;
+        while let Some(slot) = self.find_int(end as i64 + 1, seed) {
+            if self.nodes[slot].val.is_nil() {
+                break;
             }
+            end += 1;
+            crate::cov::hit_str("table: migrate");
         }
+        self.grow_array(end, strings, seed, mem)?;
+        self.arr[at] = val;
         Ok(())
     }
 
     /// Grows the array part to `n` slots, as C Lua does for a table
     /// constructor's items (`luaH_resizearray`): new slots are nil, or take
     /// the values of their keys from the hash part.
+    #[inline(always)]
     pub(crate) fn grow_array(
         &mut self,
         n: usize,

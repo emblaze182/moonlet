@@ -32,6 +32,51 @@ fn with_log(lua: &Lua) -> Rc<RefCell<Vec<String>>> {
 }
 
 #[test]
+fn raw_set_reserves_the_whole_run_before_moving_hash_entries() {
+    let lua = Lua::new();
+    let t = lua.create_table_with_capacity(0, 8).unwrap();
+    for k in 2..=9 {
+        t.raw_set(k, k).unwrap();
+    }
+    let value = lua.create_table().unwrap();
+    let before = lua.used_memory();
+    // Enough for the first four slots, but not the whole run.
+    lua.set_memory_limit(before + 64).unwrap();
+    assert!(matches!(t.raw_set(1, &value), Err(Error::MemoryError(_))));
+    assert!(matches!(t.raw_get::<Value>(1).unwrap(), Value::Nil));
+    assert_eq!(lua.used_memory(), before);
+    lua.set_memory_limit(0).unwrap();
+    t.raw_set(1, &value).unwrap();
+    lua.gc_collect().unwrap();
+    assert!(t.raw_get::<Table>(1).unwrap() == value);
+    for k in 2..=9 {
+        assert_eq!(t.raw_get::<i64>(k).unwrap(), k);
+    }
+}
+
+#[test]
+fn raw_set_never_fails_after_rehashing() {
+    for room in (0..=128).step_by(8) {
+        let lua = Lua::new();
+        let t = lua.create_table_with_capacity(3, 0).unwrap();
+        for k in 1..=3 {
+            t.raw_set(k, k).unwrap();
+        }
+        let before = lua.used_memory();
+        lua.set_memory_limit(before + room).unwrap();
+        // Rehashing grows the array to four and counts 5 in the hash.
+        match t.raw_set(5, 5) {
+            Ok(()) => assert_eq!(t.raw_get::<i64>(5).unwrap(), 5),
+            Err(Error::MemoryError(_)) => {
+                assert!(matches!(t.raw_get::<Value>(5).unwrap(), Value::Nil));
+                assert_eq!(lua.used_memory(), before, "room {room}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
 fn handlers_get_their_arguments_and_keep_state_between_calls() {
     let lua = state();
     let lines = with_log(&lua);
@@ -263,6 +308,124 @@ fn errors_stop_a_handler_and_the_next_call_works() {
 }
 
 #[test]
+fn host_pcall_catches_an_immediate_builtin_error() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    let trace: Function = lua.load("return debug.traceback").eval().unwrap();
+    let before = trace.call::<String>(()).unwrap();
+    let pcall: Function = lua.globals().get("pcall").unwrap();
+    let error: Function = lua.globals().get("error").unwrap();
+    let result = pcall.call::<(bool, String)>((error, "broken")).unwrap();
+    assert_eq!(result, (false, "broken".into()));
+    assert_eq!(trace.call::<String>(()).unwrap(), before);
+    let abs: Function = lua.load("return math.abs").eval().unwrap();
+    assert_eq!(pcall.call::<(bool, i64)>((abs, -42)).unwrap(), (true, 42));
+}
+
+#[test]
+fn host_resume_restores_the_main_thread_after_a_builtin_error() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    let trace: Function = lua.load("return debug.traceback").eval().unwrap();
+    let before = trace.call::<String>(()).unwrap();
+    let co = lua
+        .create_thread(lua.globals().get("error").unwrap())
+        .unwrap();
+    let err = co.resume::<()>("broken").unwrap_err();
+    assert!(matches!(err, Error::RuntimeError(msg) if msg == "broken"));
+    assert_eq!(co.status(), moonlet::ThreadStatus::Error);
+    assert_eq!(trace.call::<String>(()).unwrap(), before);
+    lua.load("assert(select(2, coroutine.running()))")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn host_close_unwinds_the_thread_it_switched_to() {
+    let lua = Lua::new();
+    let (close, co): (Function, moonlet::Thread) = lua
+        .load(
+            "return coroutine.close, coroutine.create(function()
+                local v <close> = setmetatable({}, {__close = function() closed = true end})
+                coroutine.yield()
+             end)",
+        )
+        .eval()
+        .unwrap();
+    co.resume::<()>(()).unwrap();
+    assert!(close.call::<bool>(co.clone()).unwrap());
+    assert_eq!(co.status(), moonlet::ThreadStatus::Finished);
+    lua.load("assert(closed and select(2, coroutine.running()))")
+        .exec()
+        .unwrap();
+}
+
+#[test]
+fn each_builtin_called_by_pcall_costs_a_step() {
+    let lua = Lua::new();
+    let pcall: Function = lua.globals().get("pcall").unwrap();
+    let mut args = vec![Value::Function(pcall.clone()); 16];
+    args.push(lua.globals().get("type").unwrap());
+    args.push(Value::Nil);
+    lua.set_step_limit(Some(8));
+    let result = pcall.call::<()>(moonlet::MultiValue::from_vec(args));
+    assert!(matches!(result, Err(Error::StepLimit)), "{result:?}");
+}
+
+#[test]
+fn recursive_builtins_stop_at_the_step_limit() {
+    let lua = Lua::new();
+    lua.set_step_limit(Some(10_000));
+    for src in [
+        "pcall(tostring, setmetatable({}, {__tostring = tostring}))",
+        "setmetatable({}, {__call = pcall})()",
+    ] {
+        let err = lua.load(src).exec().unwrap_err();
+        assert!(matches!(err, Error::StepLimit), "{src}: {err:?}");
+    }
+    assert_eq!(lua.load("return 42").eval::<i64>().unwrap(), 42);
+}
+
+#[test]
+fn a_hook_can_call_recursive_builtins() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    lua.load(
+        "local x = setmetatable({}, {__tostring = tostring})
+         local seen = false
+         debug.sethook(function()
+            local ok, err = pcall(tostring, x)
+            assert(not ok and err == 'stack overflow')
+            seen = true
+         end, 'c')
+         debug.sethook()
+         assert(seen)",
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_native_hook_can_start_another_hooked_thread() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    lua.load(
+        "local seen
+         local hook = coroutine.wrap(function(event)
+            local ok, err = pcall(pairs, setmetatable({}, {__pairs = pairs}))
+            assert(not ok and err == 'stack overflow')
+            seen = event
+         end)
+         for i = 1, 198 do
+            local f = coroutine.wrap(type)
+            local _, co = debug.getupvalue(f, 1)
+            debug.sethook(co, hook, 'c')
+            hook = f
+         end
+         assert(hook(42) == 'number')
+         assert(seen == 'call')",
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
 fn pcall_cannot_catch_the_step_limit() {
     let lua = state();
     let err = lua
@@ -270,6 +433,44 @@ fn pcall_cannot_catch_the_step_limit() {
         .exec()
         .unwrap_err();
     assert!(matches!(err, Error::StepLimit), "{err:?}");
+}
+
+#[test]
+fn collecting_after_deep_pcalls_keeps_the_live_count() {
+    // At this depth each doubling falls on pcall's frame.
+    let (before, after) = Lua::new()
+        .load(
+            "local function f(n) if n > 0 then pcall(f, n - 1) end end
+             local function round() f(2048) end
+             collectgarbage()
+             local before = collectgarbage('count')
+             round()
+             collectgarbage()
+             return before, collectgarbage('count')",
+        )
+        .eval::<(f64, f64)>()
+        .unwrap();
+    assert!(after >= before, "{before} KB -> {after} KB");
+}
+
+#[test]
+fn repeated_pcalls_cannot_buy_memory_by_shrinking_the_stack() {
+    let lua = Lua::new();
+    lua.set_memory_limit(2 << 20).unwrap();
+    let result = lua
+        .load(
+            "local function f(n) if n > 0 then pcall(f, n - 1) end end
+             local function round() f(2048) end
+             local keep = {}
+             for i = 1, 32 do
+                 round()
+                 collectgarbage()
+                 keep[i] = string.rep('x', 96 << 10)
+             end
+             return #keep * #keep[1]",
+        )
+        .eval::<i64>();
+    assert!(matches!(result, Err(Error::MemoryError(_))), "{result:?}");
 }
 
 #[test]
@@ -524,6 +725,85 @@ fn walking_a_deep_stack_pays_for_the_frames() {
 }
 
 #[test]
+fn a_deferred_collection_runs_host_finalizers_before_returning() {
+    let lua = Lua::new();
+    let h = lua
+        .create_function(|_, t: Table| t.raw_get::<Table>(1)?.raw_set(1, true))
+        .unwrap();
+    lua.globals().set("h", h).unwrap();
+    for call in [
+        "pcall(collectgarbage)",
+        "xpcall(collectgarbage, print)",
+        "coroutine.wrap(collectgarbage)()",
+        "pcall(pcall, collectgarbage)",
+        "string.gsub('collect', 'collect', collectgarbage)",
+    ] {
+        let f: Function = lua
+            .load(format!(
+                "return function()
+                   local seen = {{false}}
+                   setmetatable({{seen}}, {{__gc = h}})
+                   local r = {call}
+                   return seen[1], r
+                 end"
+            ))
+            .eval()
+            .unwrap();
+        for slice in [None, Some(1)] {
+            let (_, values) = run_to_end(&mut f.start(()).unwrap(), slice);
+            assert!(
+                matches!(values[0], Value::Boolean(true)),
+                "{call} {slice:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_finalizers_get_their_objects_before_execution_resumes() {
+    for body in [
+        "collect()",
+        "assert(coroutine.resume(coroutine.create(collect)))",
+        "assert(outer(collect) == 42)",
+    ] {
+        let lua = Lua::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let h = lua
+            .create_function(move |_, t: Table| {
+                log.borrow_mut().push(t.raw_get::<i64>(1)?);
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("h", h).unwrap();
+        let outer = lua
+            .create_function(|_, collect: Function| collect.call::<i64>(()))
+            .unwrap();
+        lua.globals().set("outer", outer).unwrap();
+        let f: Function = lua
+            .load(format!(
+                "local function collect()
+                   collectgarbage('stop')
+                   for i = 1, 5 do setmetatable({{i}}, {{__gc = h}}) end
+                   collectgarbage()
+                   h({{0}})
+                   return 42
+                 end
+                 return function() {body} end"
+            ))
+            .eval()
+            .unwrap();
+        for slice in [None, Some(1)] {
+            seen.borrow_mut().clear();
+            run_to_end(&mut f.start(()).unwrap(), slice);
+            assert_eq!(*seen.borrow(), [5, 4, 3, 2, 1, 0], "{body} {slice:?}");
+        }
+        lua.close().unwrap();
+        assert_eq!(seen.borrow().len(), 6);
+    }
+}
+
+#[test]
 fn finalizers_stay_within_the_limits() {
     // A finalizer that never ends is stopped by the step limit, which no
     // finalizer can catch.
@@ -610,6 +890,47 @@ fn close_runs_every_finalizer_once_the_last_registered_first() {
     // Twice is harmless: nothing is left to run.
     lua.close().unwrap();
     assert_eq!(log.raw_len(), 5);
+}
+
+#[test]
+fn a_recursive_builtin_finalizer_warns_and_returns_to_the_host() {
+    let (lua, warnings) = warned_state();
+    lua.set_step_limit(None);
+    lua.set_memory_limit(128 << 20).unwrap();
+    lua.load("x = setmetatable({}, {__gc = tostring, __tostring = tostring})")
+        .exec()
+        .unwrap();
+    lua.close().unwrap();
+    assert_eq!(&*warnings.borrow(), &["error in __gc (stack overflow)"]);
+}
+
+#[test]
+fn host_callbacks_can_use_the_state_until_close_returns() {
+    let lua = Lua::new();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let h = lua
+        .create_function(move |lua, t: Table| {
+            let n = t.get::<i64>(1)?;
+            lua.load("setmetatable({99}, {__gc = h})").exec()?;
+            log.borrow_mut().push(n);
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("h", h).unwrap();
+    lua.load(
+        "a = setmetatable({}, {__gc = h, __index = {11}})
+         b = setmetatable({22}, {__gc = function(t) h(t) end})",
+    )
+    .exec()
+    .unwrap();
+    lua.close().unwrap();
+    lua.close().unwrap();
+    assert_eq!(*seen.borrow(), [22, 11]);
+    assert!(matches!(
+        lua.load("return 1").exec(),
+        Err(Error::StateUnavailable(_))
+    ));
 }
 
 #[test]
@@ -750,6 +1071,91 @@ fn a_call_waits_for_the_host_and_goes_on() {
     assert_eq!(s.to_string_lossy(), "h:e1,h:e2,h:e3");
     assert!(call.is_done());
     assert!(call.resume((), None).is_err());
+}
+
+#[test]
+fn tail_calls_through_call_metamethods_pause_without_growing_the_stack() {
+    let lua = Lua::new();
+    let f: Function = lua
+        .load(
+            "local o = setmetatable({}, {__call = function(self, n)
+                if n == 0 then return 42 end
+                return self(n - 1)
+             end})
+             return function() return o(20000) end",
+        )
+        .eval()
+        .unwrap();
+    lua.set_memory_limit(lua.used_memory() + 100_000).unwrap();
+    let (pauses, v) = run_to_end(&mut f.start(()).unwrap(), Some(1000));
+    assert!(pauses >= 19);
+    assert!(matches!(v[0], Value::Integer(42)));
+}
+
+#[test]
+fn a_tail_call_crossing_a_slice_is_charged_once() {
+    let lua = Lua::new();
+    let f: Function = lua
+        .load("local function g() return 42 end return function() return g() end")
+        .eval()
+        .unwrap();
+    let mut call = f.start(()).unwrap();
+    // Enter f, fetch g, tail call. There is no fourth step for entering g.
+    lua.set_step_limit(Some(3));
+    assert!(matches!(
+        call.resume((), Some(1)).unwrap(),
+        moonlet::Poll::Paused
+    ));
+    let (_, values) = run_to_end(&mut call, None);
+    assert!(matches!(values[0], Value::Integer(42)));
+}
+
+#[test]
+fn a_pause_before_vararg_prep_keeps_all_tail_call_arguments() {
+    let lua = Lua::new();
+    let f: Function = lua
+        .load(
+            "local function last(...) return select(8, ...) end
+             return function() return last(1, 2, 3, 4, 5, 6, 7, 8) end",
+        )
+        .eval()
+        .unwrap();
+    let mut call = f.start(()).unwrap();
+    loop {
+        match call.resume((), Some(1)).unwrap() {
+            moonlet::Poll::Paused => lua.gc_collect().unwrap(),
+            moonlet::Poll::Done(v) => {
+                assert!(matches!(v[0], Value::Integer(8)), "{v:?}");
+                break;
+            }
+            moonlet::Poll::Yielded(_) => panic!("unexpected yield"),
+        }
+    }
+}
+
+#[test]
+fn tail_calls_end_slices_with_and_without_a_step_limit() {
+    for limit in [None, Some(1_000_000)] {
+        let lua = Lua::new();
+        lua.set_step_limit(limit);
+        for capture in ["", "local function get() return n end"] {
+            let f: Function = lua
+                .load(format!(
+                    "local function loop(n, acc)
+                       if n == 0 then return acc end
+                       {capture}
+                       return loop(n - 1, acc + 1)
+                     end
+                     return loop"
+                ))
+                .eval()
+                .unwrap();
+            let mut call = f.start((20_000, 0)).unwrap();
+            let (pauses, values) = run_to_end(&mut call, Some(1_000));
+            assert!(pauses >= 19, "{limit:?} {capture}: {pauses} pauses");
+            assert!(matches!(values[0], Value::Integer(20_000)));
+        }
+    }
 }
 
 #[test]
@@ -1029,6 +1435,10 @@ fn a_thread_that_fails_or_overruns_is_dead_and_the_state_goes_on() {
         .create_thread(lua.globals().get("grows").unwrap())
         .unwrap();
     assert!(matches!(grows.resume::<()>(()), Err(Error::MemoryError(_))));
+    assert!(matches!(
+        grows.resume::<()>(()),
+        Err(Error::RuntimeError(msg)) if msg.contains("dead coroutine")
+    ));
     // And then a normal call works.
     assert_eq!(lua.load("return 1 + 1").eval::<i64>().unwrap(), 2);
 }
@@ -1958,6 +2368,189 @@ fn full_of_garbage(script: &str) -> (Lua, Function) {
 }
 
 #[test]
+fn a_coroutine_keeps_its_error_while_growing_the_traceback() {
+    let lua = Lua::new();
+    let tight = lua
+        .create_function(|lua, ()| lua.set_memory_limit(lua.used_memory()))
+        .unwrap();
+    lua.globals().set("tight", tight).unwrap();
+    let result = lua
+        .load(
+            "collectgarbage('stop')
+             local co = coroutine.create(function()
+                 string.rep('x', 10000)
+                 tight()
+                 error('mine')
+             end)
+             return coroutine.resume(co)",
+        )
+        .set_name("=co")
+        .eval::<(bool, String)>()
+        .unwrap();
+    assert_eq!(result, (false, "co:5: mine".to_string()));
+}
+
+#[test]
+fn memory_errors_bypass_message_handlers() {
+    let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+    lua.set_memory_limit(1 << 20).unwrap();
+    lua.load(
+        "function oom() return string.rep('x', 1 << 30) end
+         function fail() error('mine', 0) end
+         function handle() ran = true return 'handled' end",
+    )
+    .exec()
+    .unwrap();
+    for call in [
+        "xpcall(oom, handle)",
+        "xpcall(oom, debug.traceback)",
+        "xpcall(fail, oom)",
+        "coroutine.wrap(function() return xpcall(oom, handle) end)()",
+        "xpcall(coroutine.wrap(oom), handle)",
+        "select(2, assert(xpcall(function() return xpcall(oom, handle) end, handle)))",
+    ] {
+        let result = lua
+            .load(format!(
+                "ran = false local ok, e = {call} return ok, e, ran"
+            ))
+            .eval::<(bool, String, bool)>()
+            .unwrap_or_else(|err| panic!("{call}: {err}"));
+        assert_eq!(result, (false, "not enough memory".into(), false), "{call}");
+    }
+}
+
+#[test]
+fn a_host_memory_error_bypasses_the_handler() {
+    let lua = Lua::new();
+    let oom = lua
+        .create_function(|_, ()| -> moonlet::Result<()> { Err(Error::MemoryError("host".into())) })
+        .unwrap();
+    lua.globals().set("oom", oom).unwrap();
+    let r = lua
+        .load("return xpcall(oom, function() return 'handled' end)")
+        .eval::<(bool, String)>()
+        .unwrap();
+    assert_eq!(r, (false, "not enough memory".into()));
+}
+
+#[test]
+fn memory_errors_building_a_message_bypass_the_handler() {
+    let lua = Lua::new();
+    let fail = lua
+        .create_function(|_, ()| -> moonlet::Result<()> {
+            Err(Error::RuntimeError("x".repeat(1 << 20)))
+        })
+        .unwrap();
+    lua.globals().set("fail", fail).unwrap();
+    lua.set_memory_limit(1 << 20).unwrap();
+    let result = lua
+        .load("return xpcall(fail, function() return 'handled' end)")
+        .eval::<(bool, String)>()
+        .unwrap();
+    assert_eq!(result, (false, "not enough memory".into()));
+}
+
+#[test]
+fn xpcall_returns_the_memory_error_if_its_handler_cannot_start() {
+    for depth in [0, 60] {
+        let mut refused = 0;
+        let mut handled = 0;
+        for room in (0..=40_000).step_by(16) {
+            let lua = Lua::new_with(StdLib::NONE, LuaOptions::new()).unwrap();
+            let run: Function = lua
+                .load(
+                    "local ran = 0
+                     local function f(n)
+                         if n == 0 then error('boom', 0) end
+                         f(n-1)
+                     end
+                     local function handler(e)
+                         ran = ran + 1
+                         return 'handled ' .. e
+                     end
+                     return function(n)
+                         local ok, e = xpcall(f, handler, n)
+                         return ok, e, ran
+                     end",
+                )
+                .eval()
+                .unwrap();
+            lua.gc_collect().unwrap();
+            lua.set_memory_limit(lua.used_memory() + room).unwrap();
+            match run.call::<(bool, String, i64)>(depth) {
+                // The outer call itself may have no room.
+                Err(Error::MemoryError(_)) => {}
+                Ok((false, e, 0)) if e == "not enough memory" => refused += 1,
+                Ok((false, e, 1)) if e == "handled boom" => handled += 1,
+                // The handler started and ran out of memory.
+                Ok((false, e, 1)) if e == "not enough memory" => {}
+                other => panic!("depth {depth}, room {room}: {other:?}"),
+            }
+        }
+        assert!(refused > 0 && handled > 0, "depth {depth}");
+    }
+}
+
+#[test]
+fn deferred_calls_collect_before_failing() {
+    let failures = [
+        ("", "string.rep, 'x', 1 << 20"),
+        ("", "coroutine.wrap(string.rep), 'x', 1 << 20"),
+        (
+            "local h = string.rep('x', 1 << 19) local parts = {h, h}",
+            "table.concat, parts",
+        ),
+    ]
+    .map(|(setup, call)| {
+        let lua = Lua::new();
+        lua.set_memory_limit(8 << 20).unwrap();
+        lua.load(format!(
+            "collectgarbage('stop')
+             {setup}
+             local failures = 0
+             for i = 1, 200 do
+                 local ok, s = pcall({call})
+                 if not ok then failures = failures + 1
+                 else assert(#s == 1 << 20) end
+             end
+             return failures"
+        ))
+        .eval::<i64>()
+        .unwrap()
+    });
+    assert_eq!(failures, [0; 3]);
+}
+
+#[test]
+fn resumed_libraries_collect_without_repeating_callbacks() {
+    let results = [
+        "string.gsub, 'x', 'x', piece",
+        "coroutine.wrap(string.gsub), 'x', 'x', piece",
+        "string.format, '%s', setmetatable({}, {__tostring = piece})",
+        "table.concat, setmetatable({}, {__index = piece}), '', 1, 1",
+    ]
+    .map(|call| {
+        let lua = Lua::new();
+        lua.set_memory_limit(8 << 20).unwrap();
+        lua.load(format!(
+            "collectgarbage('stop')
+             local text = string.rep('x', 1 << 20)
+             local calls, failures = 0, 0
+             local function piece() calls = calls + 1 return text end
+             for i = 1, 200 do
+                 local ok, s = pcall({call})
+                 if not ok then failures = failures + 1
+                 else assert(s == text) end
+             end
+             return calls, failures"
+        ))
+        .eval::<(i64, i64)>()
+        .unwrap()
+    });
+    assert_eq!(results, [(200, 0); 4]);
+}
+
+#[test]
 fn compiling_collects_garbage_before_it_runs_out_of_memory() {
     let (lua, _) = full_of_garbage("");
     let source: String = lua.globals().get("source").unwrap();
@@ -2102,6 +2695,43 @@ impl Tight {
 }
 
 const TIGHT: &[Tight] = &[
+    Tight {
+        what: "load keeps the reader and environment across a collection",
+        right: "42 2",
+        room: 3000,
+        ns: 0..1,
+        script: "local piece = 'return a' .. string.rep(' ', 8192)
+            return function()
+                local calls = 0
+                local f = assert(load(function()
+                    calls = calls + 1
+                    if calls == 1 then
+                        assert(debug.setlocal(2, 1, nil))
+                        assert(debug.setlocal(2, 4, nil))
+                        tight()
+                        return piece
+                    end
+                end, 'reader', 't', {a = 42}))
+                return f() .. ' ' .. calls
+            end",
+    },
+    Tight {
+        what: "gsub keeps the replacement across a collection",
+        right: "16385 2",
+        room: 3000,
+        ns: 0..1,
+        script: "local text = string.rep('z', 8192)
+            return function()
+                local calls = 0
+                local s = string.gsub('x y', '%w', function()
+                    calls = calls + 1
+                    assert(debug.setlocal(2, 3, nil))
+                    if calls == 1 then tight() end
+                    return text
+                end)
+                return #s .. ' ' .. calls
+            end",
+    },
     Tight {
         what: "an error that closed a variable goes on",
         right: "false not enough memory 1",
@@ -2423,6 +3053,25 @@ const TIGHT: &[Tight] = &[
         script: "local function seven() return 7 end
             local function g() tight() PAD local r = seven() return r end
             return function(n) return '' .. down(n, g) end",
+    },
+    Tight {
+        what: "collecting while pushing the handler frame",
+        right: "false 6",
+        room: 0,
+        ns: 0..70,
+        script: "local function bad(n)
+                if n == 0 then
+                    local e = {5}
+                    tight()
+                    error(e, 0)
+                end
+                bad(n - 1)
+            end
+            return function(n)
+                local ok, e = xpcall(bad, function(v) return v[1] + 1 end, n)
+                loose()
+                return tostring(ok) .. ' ' .. tostring(e)
+            end",
     },
     Tight {
         what: "an xpcall handler",
@@ -2942,4 +3591,27 @@ fn a_host_function_keeps_its_place_when_an_inner_one_returns_too_much() {
         .eval()
         .unwrap();
     assert!(place.contains("f:1: here"), "{place}");
+}
+
+#[test]
+fn host_stack_floor_stays_on_its_thread() {
+    let lua = Lua::new();
+    let host = lua
+        .create_function(|_, f: Function| f.call::<i64>(()))
+        .unwrap();
+    lua.globals().set("host", host).unwrap();
+    let seen = lua
+        .load(
+            "return host(function()
+                 local seen = 0
+                 coroutine.wrap(function()
+                     setmetatable({}, {__gc = function() seen = 1 end})
+                     collectgarbage()
+                 end)()
+                 return seen
+             end)",
+        )
+        .eval::<i64>()
+        .unwrap();
+    assert_eq!(seen, 1);
 }

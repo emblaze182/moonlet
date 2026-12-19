@@ -210,6 +210,13 @@ impl Vm {
             ftransfer: ftransfer as u32,
             ntransfer: ntransfer as u32,
         };
+        // A native hook can resume a thread with hooks of its own. Run
+        // it from the loop, like any native whose call hook is done.
+        if matches!(f, Value::Native(_)) {
+            self.charge_steps(1)?;
+            self.push_cont(at, 0, ret, Cont::HookCall { nargs: 2 }, at + 3)?;
+            return Ok(Called::Lua);
+        }
         self.call_or_collect(at + 3, move |vm| vm.call_value(at, 2, 0, ret))
     }
 

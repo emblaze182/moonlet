@@ -39,13 +39,22 @@ pub(crate) struct Saved {
     pub hook: crate::hook::Hook,
 }
 
+impl Saved {
+    fn stack_bytes(&self) -> usize {
+        self.stack.capacity() * size_of::<Value>()
+            + self.frames.capacity() * size_of::<Frame>()
+            + self.conts.capacity() * size_of::<Cont>()
+            + self.tbc.capacity() * size_of::<usize>()
+            + self.open_upvals.capacity() * size_of::<(usize, UpvalRef)>()
+    }
+}
+
 /// What every thread has, running or not.
 pub(crate) struct Info {
     pub status: Status,
     /// Its coroutine object (the main thread's too).
     pub object: Option<ThreadRef>,
-    /// The error that killed it, for `coroutine.close`: `Some(nil)` for
-    /// `error(nil)`, which is an error all the same.
+    /// The error that killed it, for `coroutine.close` and the host.
     pub error: Option<Value>,
     /// While `coroutine.close` (or a `wrap` function after an error)
     /// closes its to-be-closed variables: how many of its frames are left,
@@ -160,21 +169,25 @@ impl Vm {
         // Slot 0 below its base frame, its function at slot 1: all it
         // holds until it first runs, when its stack grows once (see
         // `do_resume`).
-        let stack_len = 2;
-        self.heap
-            .mem
-            .charge(stack_len * size_of::<Value>() + 4 * size_of::<Frame>())?;
+        let bytes = 2 * size_of::<Value>();
+        self.heap.mem.charge_thread(bytes)?;
+        let mut frames = Vec::new();
+        if let Err(e) = self.heap.mem.push_frame(
+            &mut frames,
+            Frame {
+                func: 0,
+                base: 0,
+                pc: 0,
+                nres: -1,
+                guards: Default::default(),
+                ret: Ret::Values,
+                kind: Kind::CoBase,
+            },
+        ) {
+            self.heap.mem.release_thread(bytes);
+            return Err(e.into());
+        }
         let stack = vec![Value::Nil, f];
-        let mut frames = Vec::with_capacity(4);
-        frames.push(Frame {
-            func: 0,
-            base: 0,
-            pc: 0,
-            nres: -1,
-            guards: Default::default(),
-            ret: Ret::Values,
-            kind: Kind::CoBase,
-        });
         let hook = self.hook.inherited();
         if let Some(s) = self.saved_mut(id) {
             *s = Saved {
@@ -215,6 +228,28 @@ impl Vm {
         }
     }
 
+    /// Both resume and close must have room to return before switching.
+    #[inline]
+    fn push_resumer(
+        &mut self,
+        func: usize,
+        nres: i32,
+        ret: Ret,
+        cont: Cont,
+    ) -> Result<(), RtError> {
+        if self.resume_chain.len() == self.resume_chain.capacity() {
+            let more = self
+                .heap
+                .mem
+                .grow_thread(self.resume_chain.len(), size_of::<u32>())?;
+            self.resume_chain.reserve_exact(more);
+        }
+        self.push_cont(func, nres, ret, cont, func + 1)?;
+        self.info[self.current as usize].status = Status::Normal;
+        self.resume_chain.push(self.current);
+        Ok(())
+    }
+
     /// Resumes `co` with the `n` arguments from `base` on, the call of
     /// `resume` (or a `wrap` function) at `func` waiting in a continuation
     /// frame. `Some`: the coroutine runs now (how its first call went, or
@@ -251,10 +286,8 @@ impl Vm {
         }
         let id = self.heap.thread(co).id;
         let then = if wrap { Cont::Wrap } else { Cont::Resume };
-        self.push_switch_cont(func, nres, ret, then)?;
+        self.push_resumer(func, nres, ret, then)?;
         let me = self.current;
-        self.info[me as usize].status = Status::Normal;
-        self.resume_chain.push(me);
         let fresh = self.info[id as usize].status == Status::Fresh;
         let paused = self.info[id as usize].status == Status::Paused;
         self.switch_to(id);
@@ -265,7 +298,7 @@ impl Vm {
             self.ensure_stack(2 + (n + crate::vm::MIN_NATIVE_STACK).max(crate::vm::WINDOW))?;
             self.take_values(me, base, n, 2);
             self.top = 2 + n;
-            return Ok(Some(self.call_value(1, n, -1, Ret::Values)?));
+            return Ok(Some(self.call_requested(1)?));
         }
         // A library function waiting on top, after a `yield` or where a
         // slice ended, gets back the room it had: the collector trims the
@@ -421,7 +454,7 @@ impl Vm {
                 "attempt to yield across a C-call boundary".into(),
             ));
         }
-        self.push_switch_cont(func, nres, ret, Cont::Yield)?;
+        self.push_cont(func, nres, ret, Cont::Yield, func + 1)?;
         let me = self.current;
         self.info[me as usize].status = Status::Suspended;
         let at = self.switch_back()?;
@@ -487,11 +520,8 @@ impl Vm {
         }
         if self.info[me as usize].closing.is_some() {
             // Its variables are closed: the coroutine is done for good.
-            let (ok, value) = if matches!(*e.0, Raised::Closing) {
-                (true, Value::Nil)
-            } else {
-                (false, self.error_value(e))
-            };
+            let ok = matches!(*e.0, Raised::Closing);
+            let value = self.error_value(e);
             let info = &mut self.info[me as usize];
             info.closing = None;
             info.status = Status::Dead;
@@ -564,10 +594,7 @@ impl Vm {
         if !matches!(self.conts.last(), Some(Cont::Wrap)) {
             return None;
         }
-        // Out of memory stays that, for the host to tell.
-        if let (Value::Str(a), Value::Str(b)) = (value, self.memory_value())
-            && a == b
-        {
+        if self.heap.raw_eq(value, self.memory_value()) {
             return Some(RtError::memory());
         }
         Some(match value {
@@ -610,14 +637,13 @@ impl Vm {
     /// A dead thread's stack is not needed any more.
     fn release_thread_stack(&mut self, id: u32) {
         if let Some(s) = self.saved_mut(id) {
-            let bytes =
-                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
+            let bytes = s.stack_bytes();
             // Its hook stays, as C Lua's does (`debug.gethook`).
             *s = Saved {
                 hook: s.hook,
                 ..Saved::default()
             };
-            self.heap.mem.release(bytes);
+            self.heap.mem.release_thread(bytes);
         }
     }
 
@@ -644,11 +670,37 @@ impl Vm {
                 continue;
             };
             let len = s.stack.len();
+            // An error can unwind straight to a catcher below the waiting
+            // call. Keep its pair and every fixed result window, including
+            // nil padding, without making the spare slots GC roots.
+            let mut returns = s.top;
+            let mut conts = s.conts.iter();
+            for frame in &s.frames {
+                returns = returns.max(frame.func + frame.nres.max(0) as usize);
+                if matches!(frame.kind, Kind::Cont { .. })
+                    && matches!(
+                        conts.next(),
+                        Some(
+                            Cont::Pcall
+                                | Cont::Xpcall { .. }
+                                | Cont::Lib(crate::stdlib::LibCont::Load(_))
+                        )
+                    )
+                {
+                    returns = returns.max(frame.base + 2);
+                }
+            }
             let keep = match s.frames.split_last() {
                 Some((last, below)) => {
                     let own = match last.kind {
-                        Kind::Lua { closure, .. } => {
-                            last.base + self.heap.closure(closure).proto.max_stack as usize
+                        Kind::Lua {
+                            closure, nvarargs, ..
+                        } => {
+                            // A tail call can pause before VarargPrep moves
+                            // arguments that extend past the registers.
+                            let args = if last.pc == 0 { nvarargs as usize } else { 0 };
+                            let registers = self.heap.closure(closure).proto.max_stack as usize;
+                            last.base + args.max(registers)
                         }
                         Kind::Cont { at } => (at as usize).max(last.base),
                         Kind::Boundary => last.base,
@@ -658,7 +710,7 @@ impl Vm {
                 }
                 None => 0,
             }
-            .max(s.top)
+            .max(returns)
             .min(len);
             let frames = s.frames.len();
             if len <= keep + crate::vm::MIN_NATIVE_STACK && s.frames.capacity() == frames {
@@ -667,8 +719,7 @@ impl Vm {
             let Some(s) = self.saved.get_mut(home) else {
                 continue;
             };
-            let before =
-                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
+            let before = s.stack_bytes();
             // Into a block of its own, and the old one freed whole: shrunk
             // in place, the old block's rest would be a hole too small for
             // the next coroutine's window, and the process would grow with
@@ -676,9 +727,10 @@ impl Vm {
             s.stack = s.stack[..keep].to_vec();
             s.frames.shrink_to_fit();
             s.conts.shrink_to_fit();
-            let after =
-                s.stack.capacity() * size_of::<Value>() + s.frames.capacity() * size_of::<Frame>();
-            self.heap.mem.release(before.saturating_sub(after));
+            s.open_upvals.shrink_to_fit();
+            s.tbc.shrink_to_fit();
+            let after = s.stack_bytes();
+            self.heap.mem.release_thread(before - after);
         }
     }
 
@@ -760,11 +812,8 @@ impl Vm {
             vec![Value::Bool(false), self.new_string(b"C stack overflow")?]
         } else {
             let dead = self.info[id as usize].status == Status::Dead;
-            let error = self.info[id as usize].error.unwrap_or(Value::Nil);
-            self.push_cont(func, nres, ret, Cont::Resume, func + 1)?;
-            let me = self.current;
-            self.info[me as usize].status = Status::Normal;
-            self.resume_chain.push(me);
+            let value = self.info[id as usize].error.unwrap_or(Value::Nil);
+            self.push_resumer(func, nres, ret, Cont::Resume)?;
             self.switch_to(id);
             let floor = self.frames.len();
             let info = &mut self.info[id as usize];
@@ -772,7 +821,7 @@ impl Vm {
             info.closing = Some(floor);
             info.error = None;
             return Err(if dead {
-                RtError::value(error)
+                RtError::value(value)
             } else {
                 RtError::closing()
             });
@@ -792,16 +841,13 @@ impl Vm {
             Status::Normal => return Err(self.rt_msg("cannot close a normal coroutine")),
             _ => {}
         }
-        if let Some(s) = self.saved_mut(id) {
-            let open = std::mem::take(&mut s.open_upvals);
-            for (slot, u) in open {
-                let v = self
-                    .saved(id)
-                    .and_then(|s| s.stack.get(slot).copied())
-                    .unwrap_or(Value::Nil);
-                *self.heap.upval_mut(u) = Upval::Closed(v);
-                self.heap.barrier_upval(u, v);
-            }
+        while let Some((slot, u)) = self.saved_mut(id).and_then(|s| s.open_upvals.pop()) {
+            let v = self
+                .saved(id)
+                .and_then(|s| s.stack.get(slot).copied())
+                .unwrap_or(Value::Nil);
+            *self.heap.upval_mut(u) = Upval::Closed(v);
+            self.heap.barrier_upval(u, v);
         }
         self.release_thread_stack(id);
         let error = self.info[id as usize].error.take();

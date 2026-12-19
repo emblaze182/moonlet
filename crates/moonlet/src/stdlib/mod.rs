@@ -33,7 +33,7 @@ pub(crate) const FRAMES_PER_STEP: usize = 16;
 /// Continuations of library functions: their state while a call they
 /// asked for runs. At most 24 bytes (checked in `vm.rs`), so that asking
 /// allocates nothing; a larger state's box is made once and handed along.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum LibCont {
     /// `print` waiting for a `__tostring`.
     Print(Box<base::PrintState>),
@@ -560,6 +560,16 @@ impl Vm {
             return Err(RtError::steps());
         }
         Ok(())
+    }
+
+    /// Finish a library buffer after a callback. Charge the work once
+    /// and keep the bytes until the string has its slot.
+    fn finish_string(&mut self, out: &Vec<u8>) -> Result<Value, RtError> {
+        self.charge_bytes(out.len())?;
+        self.or_collect(None, move |vm| {
+            vm.heap.check_str_buffer(out)?;
+            vm.new_string(out)
+        })
     }
 
     /// Fails with a memory error if `bytes` more would pass the limit; for

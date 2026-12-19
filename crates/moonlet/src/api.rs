@@ -1225,7 +1225,9 @@ impl Lua {
     /// Runs a call to completion, making the host calls it asks for.
     fn call_internal(&self, f: V, args: &[V]) -> Result<MultiValue> {
         self.call_with(|vm| {
-            if vm.closed {
+            // close stops registration immediately. Its callbacks may
+            // still enter Lua until the outermost call returns.
+            if vm.closed && vm.host_depth == 1 {
                 return Err(RtError::host(Error::StateUnavailable(
                     "the state is closed",
                 )));

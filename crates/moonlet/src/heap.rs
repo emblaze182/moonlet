@@ -20,6 +20,9 @@ pub(crate) struct MemoryError;
 pub(crate) struct Mem {
     /// Bytes of the live objects (each its arena slot) and what they own.
     pub used: usize,
+    /// The part of `used` to check against the thread inventory.
+    #[cfg(test)]
+    pub thread_bytes: usize,
     /// Bytes of arena slots that hold no object: allocated, not in use.
     pub reserved: usize,
     /// The most `used + reserved` may be.
@@ -54,6 +57,23 @@ impl Mem {
         Ok(())
     }
 
+    pub(crate) fn charge_thread(&mut self, bytes: usize) -> Result<(), MemoryError> {
+        self.charge(bytes)?;
+        #[cfg(test)]
+        {
+            self.thread_bytes += bytes;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_thread(&mut self, bytes: usize) {
+        self.release(bytes);
+        #[cfg(test)]
+        {
+            self.thread_bytes -= bytes;
+        }
+    }
+
     /// An object takes a free slot.
     #[inline]
     fn take(&mut self, bytes: usize) {
@@ -64,12 +84,14 @@ impl Mem {
     /// An object leaves its slot.
     #[inline]
     fn give_back(&mut self, bytes: usize) {
+        debug_assert!(self.used >= bytes);
         self.used = self.used.saturating_sub(bytes);
         self.reserved += bytes;
     }
 
     #[inline]
     pub(crate) fn release(&mut self, bytes: usize) {
+        debug_assert!(self.used >= bytes);
         self.used = self.used.saturating_sub(bytes);
     }
 
@@ -423,6 +445,12 @@ pub(crate) struct Closure {
     pub upvals: Rc<[UpvalRef]>,
 }
 
+impl Closure {
+    fn upval_bytes(count: usize) -> usize {
+        2 * size_of::<usize>() + count * size_of::<UpvalRef>()
+    }
+}
+
 pub(crate) enum Upval {
     /// Still a variable on a stack: of the thread with this id, at this
     /// index.
@@ -774,6 +802,8 @@ impl Heap {
         Heap {
             mem: Mem {
                 used: 0,
+                #[cfg(test)]
+                thread_bytes: 0,
                 reserved: 0,
                 limit: usize::MAX,
                 threshold: 256 << 10,
@@ -863,20 +893,22 @@ impl Heap {
         None
     }
 
-    /// A string made from `bytes` without copying them again.
+    /// A long string and the buffer it comes from coexist briefly.
+    pub(crate) fn check_str_buffer(&self, bytes: &Vec<u8>) -> Result<(), MemoryError> {
+        if bytes.len() > SHORT_STRING {
+            let both = bytes
+                .capacity()
+                .saturating_add(bytes.len() + 2 * size_of::<usize>());
+            if self.mem.total().saturating_add(both) > self.mem.limit {
+                return Err(MemoryError);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new_str_vec(&mut self, bytes: Vec<u8>) -> Result<StrRef, MemoryError> {
-        if bytes.len() <= SHORT_STRING {
-            return self.new_str(&bytes);
-        }
-        // The buffer and its copy are both held for a moment (as C Lua's
-        // buffer and string, both counted there): room for both first.
-        let both = bytes
-            .capacity()
-            .saturating_add(bytes.len() + 2 * size_of::<usize>());
-        if self.mem.total().saturating_add(both) > self.mem.limit {
-            return Err(MemoryError);
-        }
-        self.insert_long(Rc::from(bytes))
+        self.check_str_buffer(&bytes)?;
+        self.new_str(&bytes)
     }
 
     fn insert_short(&mut self, bytes: &[u8], hash: u32) -> Result<StrRef, MemoryError> {
@@ -1033,7 +1065,7 @@ impl Heap {
         proto: Rc<Proto>,
         upvals: Rc<[UpvalRef]>,
     ) -> Result<ClosureRef, MemoryError> {
-        let size = upvals.len() * size_of::<UpvalRef>();
+        let size = Closure::upval_bytes(upvals.len());
         self.mem.charge(size)?;
         match self
             .closures
@@ -1583,7 +1615,7 @@ impl Heap {
         let done = strings.sweep_some(&mut gc.strings, mem, budget, |_, s| s.heap_size())
             && tables.sweep_some(&mut gc.tables, mem, budget, |_, t| t.heap_size())
             && closures.sweep_some(&mut gc.closures, mem, budget, |_, c| {
-                c.upvals.len() * size_of::<UpvalRef>()
+                Closure::upval_bytes(c.upvals.len())
             })
             && upvals.sweep_some(&mut gc.upvals, mem, budget, |_, _| 0)
             && natives.sweep_some(&mut gc.natives, mem, budget, |_, n| {
@@ -1631,6 +1663,34 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_an_empty_upvalue_list_has_an_rc_header() {
+        let lua = crate::Lua::new();
+        lua.load("function f() end").exec().unwrap();
+        lua.gc_collect().unwrap();
+        let mut vm = lua.inner.vm.borrow_mut();
+        let heap = &mut vm.heap;
+        let proto = heap
+            .closures
+            .slots
+            .iter()
+            .find_map(|s| {
+                s.obj
+                    .as_ref()
+                    .filter(|c| c.upvals.is_empty())
+                    .map(|c| c.proto.clone())
+            })
+            .unwrap();
+        let before = heap.mem.used;
+        heap.new_closure(proto, Rc::from([])).unwrap();
+        assert_eq!(
+            heap.mem.used - before,
+            Arena::<Closure>::SLOT + 2 * size_of::<usize>()
+        );
+        vm.collect();
+        assert_eq!(vm.heap.mem.used, before);
+    }
 
     /// Every byte counts in a hash: one bit changed anywhere in a string
     /// of any short length changes it. A tail read wrong would skip some.

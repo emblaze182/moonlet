@@ -1,7 +1,7 @@
 //! The virtual machine: one loop that runs Lua functions on its own stack
 //! of frames, never recursing on the Rust stack for Lua calls.
 
-use crate::heap::{Heap, MemoryError, Native, NativeKind, Phase, Upval};
+use crate::heap::{Heap, Mem, MemoryError, Native, NativeKind, Phase, Upval};
 use crate::number::*;
 use crate::proto::*;
 use crate::table::KeyError;
@@ -96,7 +96,7 @@ pub(crate) enum Request {
 
 /// A library function waiting for a call it asked for. Its state is data,
 /// so the collector sees the values it holds.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum Cont {
     /// `pcall`: results become `true, ...`; an error `false, error`.
     Pcall,
@@ -234,7 +234,7 @@ pub(crate) enum Ret {
     /// `__newindex`, `__close`: nothing.
     Discard,
     /// A finalizer: nothing, the top as it was.
-    Finalizer { top: u32 },
+    Finalizer { top: u32, oldpc: u32 },
     /// A `__close` called by a `Close` or `Return`: nothing, and the caller
     /// does that instruction again (for the next variable, or to go on),
     /// with the top as it was (a `return f()` counts its results up to
@@ -283,6 +283,8 @@ pub(crate) struct Frame {
     /// The function's slot; its results go here.
     pub func: usize,
     pub base: usize,
+    /// Next instruction in a Lua frame. In a continuation or coroutine
+    /// base, the slot of a call still to make, or zero once started.
     pub pc: usize,
     /// Results the caller wants; -1 for all.
     pub nres: i32,
@@ -368,9 +370,8 @@ enum Next {
     Switch,
     /// A host function is to be called.
     Host,
-    /// A `__concat` returned in the middle of a concatenation, which
-    /// `run_frames` goes on with (`concat_pending`).
-    Concat,
+    /// The frame loop has a concatenation to resume or a slice to end.
+    Dispatch,
 }
 
 impl Next {
@@ -388,7 +389,7 @@ impl Next {
 /// registers.
 #[repr(usize)]
 pub(crate) enum Called {
-    /// A Lua frame was pushed: run it.
+    /// Run the frame now on top.
     Lua,
     /// Done already: the results are in place.
     Done,
@@ -510,7 +511,7 @@ pub(crate) struct Vm {
     pub step_limit: Option<u64>,
     pub pending: Option<Pending>,
     /// For each host call in progress: the slots below belong to it.
-    host_floors: Vec<usize>,
+    host_floors: Vec<(u32, usize)>,
     pub host_depth: u32,
     /// An error being handled (for `xpcall`), kept alive.
     pub error_slot: Value,
@@ -616,6 +617,51 @@ fn rk(stack: &[Value], base: usize, consts: &[Value], x: u16) -> Value {
         stack[base + x as usize]
     } else {
         consts[(x - RK_CONST) as usize]
+    }
+}
+
+impl Mem {
+    /// The Lua loop pushes directly only when it already has room.
+    #[inline(always)]
+    pub(crate) fn push_frame(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        frame: Frame,
+    ) -> Result<(), MemoryError> {
+        if frames.len() == frames.capacity() {
+            self.grow_frames(frames, None)?;
+        }
+        frames.push(frame);
+        Ok(())
+    }
+
+    #[cold]
+    fn grow_frames(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        conts: Option<&mut Vec<Cont>>,
+    ) -> Result<(), MemoryError> {
+        let more = if frames.len() == frames.capacity() {
+            frames.len().max(4)
+        } else {
+            0
+        };
+        let full = conts.filter(|c| c.len() == c.capacity());
+        // A coroutine waiting in yield often needs just one continuation.
+        let extra = full.as_ref().map_or(0, |c| c.len().max(1));
+        self.charge_thread(more * size_of::<Frame>() + extra * size_of::<Cont>())?;
+        frames.reserve_exact(more);
+        if let Some(c) = full {
+            c.reserve_exact(extra);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn grow_thread(&mut self, len: usize, size: usize) -> Result<usize, MemoryError> {
+        let more = len.max(4);
+        self.charge_thread(more * size)?;
+        Ok(more)
     }
 }
 
@@ -806,7 +852,9 @@ impl Vm {
         let new_len = needed.max(self.stack.len() * 2).max(64);
         let before = self.stack.capacity();
         if new_len > before {
-            self.heap.mem.resize(before, new_len, size_of::<Value>())?;
+            self.heap
+                .mem
+                .charge_thread((new_len - before) * size_of::<Value>())?;
             self.stack.reserve_exact(new_len - self.stack.len());
         }
         self.stack.resize(new_len, Value::Nil);
@@ -1229,6 +1277,13 @@ impl Vm {
         match self.open_upvals.binary_search_by_key(&slot, |(s, _)| *s) {
             Ok(i) => Ok(self.open_upvals[i].1),
             Err(i) => {
+                if self.open_upvals.len() == self.open_upvals.capacity() {
+                    let more = self
+                        .heap
+                        .mem
+                        .grow_thread(self.open_upvals.len(), size_of::<(usize, UpvalRef)>())?;
+                    self.open_upvals.reserve_exact(more);
+                }
                 let u = self.heap.new_upval(Upval::Open {
                     thread: self.current,
                     slot: slot as u32,
@@ -1352,7 +1407,11 @@ impl Vm {
 
     /// The first stack slot no frame uses.
     pub(crate) fn live_top(&self, call_end: Option<usize>) -> usize {
-        let mut top = self.host_floors.last().copied().unwrap_or(0);
+        let mut top = self
+            .host_floors
+            .last()
+            .filter(|(id, _)| *id == self.current)
+            .map_or(0, |&(_, floor)| floor);
         if let Some(p) = &self.pending {
             top = top.max(p.func + p.nargs + 1);
         }
@@ -1390,7 +1449,10 @@ impl Vm {
                     let registers = self.heap.closure(*closure).proto.max_stack as usize;
                     f.base + args.max(registers + EXTRA)
                 }
-                Kind::Cont { at } => (*at as usize).max(f.base) + MIN_NATIVE_STACK,
+                // A continuation keeps values below its call. Arguments
+                // and results above it are covered by top. Its spare native
+                // slots can still contain objects awaiting finalization.
+                Kind::Cont { at } => (*at as usize).max(f.base),
                 Kind::Boundary => f.base + MIN_NATIVE_STACK,
                 Kind::CoBase => 2,
             };
@@ -1484,6 +1546,11 @@ impl Vm {
         }
         self.mark_fixed_roots();
         self.heap.mark(self.error_slot);
+        // A dying coroutine may need to grow its traceback before it
+        // switches back. Its error is not on either stack yet.
+        if let Some(error) = self.info[self.current as usize].error {
+            self.heap.mark(error);
+        }
         for i in 0..self.open_upvals.len() {
             let u = self.open_upvals[i].1;
             self.heap.mark_upval(u);
@@ -1582,17 +1649,26 @@ impl Vm {
             let after = self.stack.capacity();
             self.heap
                 .mem
-                .release(before.saturating_sub(after) * size_of::<Value>());
+                .release_thread((before - after) * size_of::<Value>());
         }
-        let frames = self.frames.len() + 64;
-        if self.frames.capacity() > frames * 4 {
-            let before = self.frames.capacity();
-            self.frames.shrink_to(frames * 2);
-            let after = self.frames.capacity();
-            self.heap
-                .mem
-                .release(before.saturating_sub(after) * size_of::<Frame>());
+        macro_rules! trim {
+            ($v:ident, $size:ty, $slack:expr) => {{
+                let v = &mut self.$v;
+                let before = v.capacity();
+                let keep = (v.len() + $slack) * 2;
+                if before > keep * 2 {
+                    v.shrink_to(keep);
+                    self.heap
+                        .mem
+                        .release_thread((before - v.capacity()) * size_of::<$size>());
+                }
+            }};
         }
+        trim!(frames, Frame, 64);
+        trim!(conts, Cont, 64);
+        trim!(tbc, usize, 16);
+        trim!(open_upvals, (usize, UpvalRef), 16);
+        trim!(resume_chain, u32, 4);
     }
 
     // ---- calls ----
@@ -1641,6 +1717,13 @@ impl Vm {
                 }
             };
         }
+        let nargs = self.resolve_call(func, nargs)?;
+        self.call_or_collect(func + nargs + 1, move |vm| {
+            vm.call_value(func, nargs, nres, ret)
+        })
+    }
+
+    fn resolve_call(&mut self, func: usize, nargs: usize) -> Result<usize, RtError> {
         // `__call` may make a value callable; follow it a few times. Each
         // time the arguments move, so the instruction cannot run again:
         // what may run out of memory collects for itself.
@@ -1648,7 +1731,7 @@ impl Vm {
             let v = self.stack[func];
             let end = func + 1 + nargs;
             if v.is_function() {
-                return self.call_or_collect(end, move |vm| vm.call_value(func, nargs, nres, ret));
+                return Ok(nargs);
             }
             let h = self.metamethod(v, self.event(Event::Call));
             if h.is_nil() {
@@ -1675,7 +1758,7 @@ impl Vm {
 
     /// Pushes a frame for Lua function `c`, called at `func` (`tail`: in
     /// its caller's place). `Called::Lua`, or what a call hook made.
-    #[inline]
+    #[inline(always)]
     fn push_lua(
         &mut self,
         c: ClosureRef,
@@ -1707,26 +1790,23 @@ impl Vm {
             *v = Value::Nil;
         }
         let nvarargs = nargs as u32;
-        if self.frames.len() == self.frames.capacity() {
-            let before = self.frames.capacity();
-            let after = (before * 2).max(16);
-            self.heap.mem.resize(before, after, size_of::<Frame>())?;
-            self.frames.reserve_exact(after - before);
-        }
         let guards = self.guards();
-        self.frames.push(Frame {
-            func,
-            base,
-            pc: 0,
-            nres,
-            guards,
-            ret,
-            kind: Kind::Lua {
-                closure: c,
-                nvarargs,
-                tail,
+        self.heap.mem.push_frame(
+            &mut self.frames,
+            Frame {
+                func,
+                base,
+                pc: 0,
+                nres,
+                guards,
+                ret,
+                kind: Kind::Lua {
+                    closure: c,
+                    nvarargs,
+                    tail,
+                },
             },
-        });
+        )?;
         // A vararg function's call hook comes after its `VarargPrep`, as
         // in C Lua.
         if self.hook.mask != 0 && !vararg {
@@ -1852,11 +1932,25 @@ impl Vm {
     ) -> Result<Called, RtError> {
         let then = std::mem::replace(&mut self.then, Cont::Running);
         self.push_cont(func, nres, ret, then, at)?;
-        match self.call_value(at, self.top - at - 1, -1, Ret::Values)? {
-            Called::Host => Ok(Called::Host),
-            // Done: the continuation runs next, from the loop.
-            Called::Lua | Called::Done => Ok(Called::Lua),
+        self.call_requested(at)
+    }
+
+    /// A continuation or fresh coroutine wants all results of this call.
+    /// A Lua function only pushes a frame. Anything else can ask for
+    /// another call immediately, so leave it to the frame loop.
+    #[inline]
+    pub(crate) fn call_requested(&mut self, at: usize) -> Result<Called, RtError> {
+        if let Value::Closure(c) = self.stack[at] {
+            let nargs = self.top - at - 1;
+            return self.call_or_collect(self.top, move |vm| {
+                vm.push_lua(c, at, nargs, -1, Ret::Values, false)
+            });
         }
+        self.charge_steps(1)?;
+        if let Some(f) = self.frames.last_mut() {
+            f.pc = at;
+        }
+        Ok(Called::Lua)
     }
 
     /// What a library function asked for besides returning and calling: to
@@ -1881,6 +1975,7 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn push_cont(
         &mut self,
         func: usize,
@@ -1892,46 +1987,40 @@ impl Vm {
         if self.frames.len() >= MAX_FRAMES && !self.handler_room() {
             return Err(self.overflow());
         }
-        let guards = self.guards().with(false, Some(&cont));
-        self.frames.push(Frame {
-            func,
-            base: func + 1,
-            pc: 0,
-            nres,
-            guards,
-            ret,
-            kind: Kind::Cont { at: at as u32 },
-        });
-        self.conts.push(cont);
-        Ok(())
-    }
-
-    /// `push_cont` for `resume`, a `wrap` function and `yield`, which wait
-    /// at `func + 1` and let a yield through: the frame's counts are those
-    /// of the frame below, as they are.
-    #[inline]
-    pub(crate) fn push_switch_cont(
-        &mut self,
-        func: usize,
-        nres: i32,
-        ret: Ret,
-        cont: Cont,
-    ) -> Result<(), RtError> {
-        if self.frames.len() >= MAX_FRAMES && !self.handler_room() {
-            return Err(self.overflow());
+        // Reserve both slots together. A built-in may already have moved
+        // its arguments (xpcall), so collect here with the continuation
+        // still visible, before either push.
+        if (self.frames.len() == self.frames.capacity()
+            || self.conts.len() == self.conts.capacity())
+            && let Err(e) = self
+                .heap
+                .mem
+                .grow_frames(&mut self.frames, Some(&mut self.conts))
+        {
+            let roots = self.registry.len();
+            cont.values(&mut self.registry);
+            let room = self.second_try(e.into(), None, |vm| {
+                Ok(vm
+                    .heap
+                    .mem
+                    .grow_frames(&mut vm.frames, Some(&mut vm.conts))?)
+            });
+            self.registry.truncate(roots);
+            room?;
         }
-        let guards = self.guards();
-        self.frames.push(Frame {
-            func,
-            base: func + 1,
-            pc: 0,
-            nres,
-            guards,
-            ret,
-            kind: Kind::Cont {
-                at: (func + 1) as u32,
+        let guards = self.guards().with(false, Some(&cont));
+        self.heap.mem.push_frame(
+            &mut self.frames,
+            Frame {
+                func,
+                base: func + 1,
+                pc: 0,
+                nres,
+                guards,
+                ret,
+                kind: Kind::Cont { at: at as u32 },
             },
-        });
+        )?;
         self.conts.push(cont);
         Ok(())
     }
@@ -2003,7 +2092,12 @@ impl Vm {
                 }
             }
             Ret::Discard => {}
-            Ret::Finalizer { top } => self.top = top as usize,
+            Ret::Finalizer { top, oldpc } => {
+                self.top = top as usize;
+                // A hook may already have traced the next instruction.
+                // Returning to pc - 1 would trace its line again.
+                self.hook.oldpc = oldpc;
+            }
             Ret::Again { top } => {
                 if let Some(f) = self.frames.last_mut() {
                     f.pc = f.pc.saturating_sub(1);
@@ -2072,18 +2166,24 @@ impl Vm {
             return Ok(Called::Done);
         };
         let (at, base) = (*at as usize, *base);
-        // Taken out while it runs, not copied: a continuation may hold a
-        // buffer that grows with each call (`load`'s pieces, `gsub`'s
-        // result). What in `run_cont` lets the collector run holds no
-        // values by then, and the next one is in place before any call is
-        // made.
+        // Take the state out while it runs. The next continuation is in
+        // place before any call is made.
         let Some(slot) = self.conts.last_mut() else {
             return Ok(Called::Done);
         };
         let cont = std::mem::replace(slot, Cont::Running);
         let n = self.top.saturating_sub(at);
         let flow = match cont {
-            Cont::Lib(lib) => crate::stdlib::resume(self, lib, base, at, n)?,
+            Cont::Lib(lib) => {
+                // A callback can change even the library's arguments
+                // (debug.setlocal). Keep its own values visible until
+                // the next continuation takes over.
+                let roots = self.registry.len();
+                lib.values(&mut self.registry);
+                let flow = crate::stdlib::resume(self, lib, base, at, n);
+                self.registry.truncate(roots);
+                flow?
+            }
             Cont::HookCall { .. } | Cont::HookRet { .. } => {
                 return self.after_hook_stand_in(cont);
             }
@@ -2116,10 +2216,7 @@ impl Vm {
                 if let Some(c) = self.conts.last_mut() {
                     std::mem::swap(c, &mut self.then);
                 }
-                match self.call_value(at, self.top - at - 1, -1, Ret::Values)? {
-                    Called::Host => Ok(Called::Host),
-                    Called::Lua | Called::Done => Ok(Called::Lua),
-                }
+                self.call_requested(at)
             }
             Flow::Request => Err(RtError::msg(
                 "moonlet: a continuation asked to switch threads".into(),
@@ -2174,7 +2271,9 @@ impl Vm {
         match cont {
             Cont::Pcall | Cont::Xpcall { .. } => {
                 // true, then the results.
-                self.ensure_stack(base + n + 1 + MIN_NATIVE_STACK)?;
+                self.or_collect(None, move |vm| {
+                    vm.ensure_stack(base + n + 1 + MIN_NATIVE_STACK)
+                })?;
                 self.stack.copy_within(at..at + n, base + 1);
                 self.stack[base] = Value::Bool(true);
                 Ok(Flow::Return(n + 1))
@@ -2201,15 +2300,15 @@ impl Vm {
             | Cont::HookRet { .. }
             | Cont::Running
             | Cont::Raised => Ok(Flow::Return(0)),
-            Cont::Finalize => match self.next_finalizer() {
-                Some((f, o)) => {
-                    self.ensure_stack(at + 2 + MIN_NATIVE_STACK)?;
-                    self.stack[at] = f;
-                    self.stack[at + 1] = o;
-                    Ok(self.call_then(at, 1, Cont::Finalize))
-                }
-                None => Ok(Flow::Return(0)),
-            },
+            Cont::Finalize => {
+                self.or_collect(None, move |vm| vm.ensure_stack(at + 2 + MIN_NATIVE_STACK))?;
+                let Some((f, o)) = self.next_finalizer() else {
+                    return Ok(Flow::Return(0));
+                };
+                self.stack[at] = f;
+                self.stack[at + 1] = o;
+                Ok(self.call_then(at, 1, Cont::Finalize))
+            }
             Cont::Tostring => {
                 // A string, or a number written as one.
                 let v = if n > 0 { self.stack[at] } else { Value::Nil };
@@ -2217,7 +2316,7 @@ impl Vm {
                     Value::Str(_) => v,
                     Value::Int(_) | Value::Float(_) => {
                         let text = self.tostring_basic(v).unwrap_or_default();
-                        self.new_string(&text)?
+                        self.or_collect(None, |vm| vm.new_string(&text))?
                     }
                     _ => return Err(self.rt_msg("'__tostring' must return a string")),
                 };
@@ -2225,14 +2324,14 @@ impl Vm {
                 Ok(Flow::Return(1))
             }
             Cont::Resume | Cont::Yield => {
-                self.ensure_stack(base + n + MIN_NATIVE_STACK)?;
+                self.or_collect(None, move |vm| vm.ensure_stack(base + n + MIN_NATIVE_STACK))?;
                 self.stack.copy_within(at..at + n, base);
                 Ok(Flow::Return(n))
             }
             Cont::Wrap => {
                 // `true` first: the coroutine's results follow it.
                 let k = n.saturating_sub(1);
-                self.ensure_stack(base + k + MIN_NATIVE_STACK)?;
+                self.or_collect(None, move |vm| vm.ensure_stack(base + k + MIN_NATIVE_STACK))?;
                 self.stack.copy_within(at + 1..at + 1 + k, base);
                 Ok(Flow::Return(k))
             }
@@ -2298,6 +2397,19 @@ impl Vm {
         None
     }
 
+    /// A handler failed, either on entry or while running. Memory errors
+    /// still go straight to the nearest protected call (§2.3).
+    fn handler_failed(&mut self, depth: usize, e: RtError) -> RtError {
+        self.error_slot = Value::Nil;
+        if matches!(*e.0, Raised::Memory | Raised::Steps) {
+            return e;
+        }
+        match self.new_string(b"error in error handling") {
+            Ok(value) => RtError::handled(depth, value),
+            Err(memory) => memory,
+        }
+    }
+
     /// Pops a frame for unwinding, closing what it holds.
     fn pop_for_unwind(&mut self) {
         let Some(frame) = self.frames.last() else {
@@ -2340,6 +2452,11 @@ impl Vm {
         // raised on the way.
         'threads: loop {
             self.no_retry = false;
+            // Short strings are interned. Raising the memory message again
+            // has the same effect as the original allocation failure.
+            if matches!(*e.0, Raised::Value(Value::Str(s)) if s == self.memory_message) {
+                *e.0 = Raised::Memory;
+            }
             let catchable = !matches!(*e.0, Raised::Steps);
             // A new error, not one on its way to an `xpcall` or a close.
             let fresh = catchable && !matches!(*e.0, Raised::Handled { .. } | Raised::Closing);
@@ -2347,8 +2464,14 @@ impl Vm {
             // nothing.
             let mut floor = self.closing_floor();
             if fresh {
-                if let Some((depth, handler)) = self.nearest_xpcall(floor.unwrap_or(0)) {
+                if !matches!(*e.0, Raised::Memory)
+                    && let Some((depth, handler)) = self.nearest_xpcall(floor.unwrap_or(0))
+                {
                     let v = self.error_value(e);
+                    if self.heap.raw_eq(v, self.memory_value()) {
+                        e = RtError::memory();
+                        continue 'threads;
+                    }
                     self.error_slot = v;
                     let at = self.live_top(None);
                     self.starting_handler = true;
@@ -2356,13 +2479,15 @@ impl Vm {
                     let started = self
                         .or_collect(None, move |vm| vm.ensure_stack(room))
                         .and_then(|()| {
-                            self.stack[at] = handler;
-                            self.stack[at + 1] = v;
                             let handler_cont = Cont::Handler {
                                 depth: depth as u32,
                                 raised_by,
                             };
+                            // Growing the frame vectors may clear unused slots.
+                            // Xpcall and error_slot root both values until then.
                             self.push_cont(at, -1, Ret::Values, handler_cont, at)?;
+                            self.stack[at] = handler;
+                            self.stack[at + 1] = v;
                             self.call_or_collect(at + 2, move |vm| {
                                 vm.call_value(at, 1, -1, Ret::Values)
                             })
@@ -2370,14 +2495,8 @@ impl Vm {
                     self.starting_handler = false;
                     match started {
                         Ok(_) => return Ok(()),
-                        // The handler could not even start (the stack is full):
-                        // an error in error handling, as in C Lua.
-                        Err(_) => {
-                            self.error_slot = Value::Nil;
-                            let value = self
-                                .new_string(b"error in error handling")
-                                .unwrap_or(self.memory_value());
-                            e = RtError::handled(depth, value);
+                        Err(err) => {
+                            e = self.handler_failed(depth, err);
                             continue 'threads;
                         }
                     }
@@ -2432,7 +2551,9 @@ impl Vm {
                         let v = self.error_value(e);
                         self.deliver_results(Value::Nil, v)
                     }
-                    (Kind::Cont { .. }, Some(Cont::Xpcall { .. })) if matches!(*e.0, Raised::Handled { depth, .. } if depth == fi) =>
+                    (Kind::Cont { .. }, Some(Cont::Xpcall { .. }))
+                        if (catches && matches!(*e.0, Raised::Memory))
+                            || matches!(*e.0, Raised::Handled { depth, .. } if depth == fi) =>
                     {
                         let base = frame.base;
                         self.close_upvals(base);
@@ -2454,12 +2575,8 @@ impl Vm {
                     (Kind::Cont { .. }, Some(Cont::Handler { depth, .. })) if catches => {
                         // The message handler failed itself.
                         let depth = *depth as usize;
-                        self.error_slot = Value::Nil;
-                        let value = self
-                            .new_string(b"error in error handling")
-                            .unwrap_or(self.memory_value());
                         self.pop_for_unwind();
-                        Err(RtError::handled(depth, value))
+                        Err(self.handler_failed(depth, e))
                     }
                     _ => {
                         // Before a frame goes, its to-be-closed variables
@@ -2529,9 +2646,12 @@ impl Vm {
         };
         self.close_upvals(slot);
         let at = self.meta_slot();
-        self.push_cont(at, 0, Ret::Discard, Cont::Unwind, at + 1)?;
-        // The collector finds the error there.
+        // The collector must find the error even while the frame grows.
         self.unwinding.push(e);
+        if let Err(e) = self.push_cont(at, 0, Ret::Discard, Cont::Unwind, at + 1) {
+            self.unwinding.pop();
+            return Err(e);
+        }
         self.or_collect(None, move |vm| vm.ensure_stack(at + 4 + MIN_NATIVE_STACK))?;
         let Some(e) = self.unwinding.pop() else {
             return Ok(());
@@ -2587,9 +2707,15 @@ impl Vm {
 
     // ---- finalizers and warnings ----
 
-    /// Whether a finalizer is running on this thread.
+    /// Collection is shared by all threads. A finalizer can be waiting
+    /// in a resumer, even across a call back into Lua from the host.
     pub(crate) fn in_finalizer(&self) -> bool {
-        self.frames.last().is_some_and(|f| f.guards.finalizers > 0)
+        self.guards().finalizers > 0
+            || self.resume_chain.iter().any(|&id| {
+                self.saved(id)
+                    .and_then(|s| s.frames.last())
+                    .is_some_and(|f| f.guards.finalizers > 0)
+            })
     }
 
     /// The counts a frame pushed now starts from: those of the top frame.
@@ -2635,24 +2761,20 @@ impl Vm {
     /// count them, and with the top put back after it, as for a hook.
     fn start_finalizers(&mut self) -> Result<(), RtError> {
         crate::cov::hit_str("gc: finalizers");
-        if self.in_finalizer() {
+        if self.in_finalizer() || self.heap.tobefnz.is_empty() {
             return Ok(());
         }
         // It collects for itself: the instruction before is done. And
         // before a finalizer leaves its list, or it would never run.
         let at = self.live_top(None);
         self.or_collect(None, move |vm| vm.ensure_stack(at + 3 + MIN_NATIVE_STACK))?;
-        let Some((f, o)) = self.next_finalizer() else {
-            return Ok(());
-        };
-        self.stack[at + 1] = f;
-        self.stack[at + 2] = o;
         let ret = Ret::Finalizer {
+            oldpc: self.hook.oldpc,
             top: self.top as u32,
         };
-        self.push_cont(at, 0, ret, Cont::Finalize, at + 1)?;
-        self.call_or_collect(at + 3, move |vm| vm.call_value(at + 1, 1, -1, Ret::Values))?;
-        Ok(())
+        // Let the frame loop dispatch even the first call. It can give
+        // control back to the host before the continuation runs again.
+        self.push_cont(at, 0, ret, Cont::Finalize, at + 1)
     }
 
     /// `Lua::close`, as C Lua's `lua_close`: the state is closed (no more
@@ -2661,24 +2783,26 @@ impl Vm {
     /// a boundary frame, and on it the finalizers one after another. The
     /// boundary frame's results start at the place returned.
     pub(crate) fn start_close(&mut self) -> Result<usize, RtError> {
-        self.closed = true;
-        self.heap.separate_all();
         let at = self.live_top(None);
         self.ensure_stack(at + 3 + MIN_NATIVE_STACK)?;
         let guards = self.guards().with(true, None);
-        self.frames.push(Frame {
-            func: at,
-            base: at,
-            pc: 0,
-            nres: -1,
-            guards,
-            ret: Ret::Values,
-            kind: Kind::Boundary,
-        });
+        self.heap.mem.push_frame(
+            &mut self.frames,
+            Frame {
+                func: at,
+                base: at,
+                pc: 0,
+                nres: -1,
+                guards,
+                ret: Ret::Values,
+                kind: Kind::Boundary,
+            },
+        )?;
+        self.closed = true;
+        self.heap.separate_all();
         self.top = at;
         if let Err(e) = self.start_finalizers() {
-            self.frames.pop();
-            return Err(e);
+            self.unwind_entry(e)?;
         }
         Ok(at)
     }
@@ -2789,6 +2913,7 @@ impl Vm {
     /// `or_collect` for an `f` that makes a call: it is made once more if
     /// it could not begin, or was a library function that failed, but not
     /// for the error of something called from there, which has left a frame.
+    #[inline]
     pub(crate) fn call_or_collect(
         &mut self,
         end: usize,
@@ -2872,23 +2997,36 @@ impl Vm {
             if self.steps < 0 {
                 self.slice_ended()?;
             }
-            let Some(frame) = self.frames.last() else {
+            let Some(frame) = self.frames.last_mut() else {
                 return Ok(Exit::Done);
             };
             match frame.kind {
                 Kind::Boundary => return Ok(Exit::Done),
-                Kind::CoBase => {
+                Kind::CoBase if frame.pc == 0 => {
                     // The coroutine's function returned.
                     self.coroutine_done()?;
                     continue 'frames;
                 }
-                Kind::Cont { .. } => {
-                    let called = self.resume_cont()?;
+                Kind::Cont { .. } | Kind::CoBase => {
+                    let called = if frame.pc == 0 {
+                        self.resume_cont()?
+                    } else {
+                        let at = std::mem::take(&mut frame.pc);
+                        let nargs = self.top - at - 1;
+                        self.call_or_collect(self.top, move |vm| {
+                            vm.call_value(at, nargs, -1, Ret::Values)
+                        })?
+                    };
                     self.charge_string_work()?;
-                    match called {
-                        Called::Host => return Ok(Exit::HostCall),
-                        _ => continue 'frames,
+                    if matches!(called, Called::Host) {
+                        return Ok(Exit::HostCall);
                     }
+                    // A deferred built-in can have collected just as one
+                    // called directly by the instruction loop can.
+                    if !self.heap.tobefnz.is_empty() {
+                        self.start_finalizers()?;
+                    }
+                    continue 'frames;
                 }
                 Kind::Lua { .. } => {}
             }
@@ -3255,7 +3393,7 @@ impl Vm {
                         steps = self.steps;
                         match next {
                             Ok(Next::Stay) => continue 'frame,
-                            Ok(Next::Switch | Next::Concat) => return Ok(None),
+                            Ok(Next::Switch | Next::Dispatch) => return Ok(None),
                             Ok(Next::Host) => return Ok(Some(Exit::HostCall)),
                             Err(e) => return Err(e),
                         }
@@ -3806,8 +3944,6 @@ impl Vm {
                             // down to this frame's function slot and the frame
                             // becomes the callee's, when nothing else is to do
                             // (no upvalues to close, a window that fits).
-                            // Charged as a return is, and never a pause: past
-                            // the slack the slow path raises the error.
                             if TRACE {
                                 break code[at];
                             }
@@ -3853,8 +3989,12 @@ impl Vm {
                             let n = nargs.max(nparams);
                             if dst + 1 == base {
                                 below[dst] = regs[a];
-                                for i in 1..=n {
-                                    regs[i - 1] = if i <= nargs { regs[a + i] } else { Value::Nil };
+                                for i in 0..n {
+                                    regs[i] = if i < nargs {
+                                        regs[a + 1 + i]
+                                    } else {
+                                        Value::Nil
+                                    };
                                 }
                             } else {
                                 for i in 0..=n {
@@ -3875,6 +4015,12 @@ impl Vm {
                                 nvarargs: nargs as u32,
                                 tail: true,
                             };
+                            // Pause at the callee's first instruction so the
+                            // call is neither repeated nor charged twice.
+                            if steps < 0 {
+                                self.steps = steps;
+                                return Ok(None);
+                            }
                             // Into the callee here, as a call goes (its window
                             // fits: checked).
                             let Some((b, rest)) = vec.split_at_mut_checked(new_base) else {
@@ -4049,7 +4195,7 @@ impl Vm {
                         continue 'frame;
                     }
                     Next::Host => return Ok(Some(Exit::HostCall)),
-                    Next::Concat => return Ok(None),
+                    Next::Dispatch => return Ok(None),
                 }
             }
         }
@@ -4589,19 +4735,31 @@ impl Vm {
                 } else {
                     b as usize - 1
                 };
-                // Lua to Lua: the callee takes this frame's place.
+                // A Lua __call takes the frame too. Resolve the chain
+                // before deciding whether a return instruction is needed.
+                let indirect = !self.stack[func].is_function();
+                let nargs = if indirect {
+                    self.resolve_call(func, nargs)?
+                } else {
+                    nargs
+                };
                 if let Value::Closure(callee) = self.stack[func] {
                     self.charge_values(nargs)?;
-                    let c = self.tail_call(callee, func, nargs, base, fi)?;
-                    return Ok(if let Called::Host = c {
-                        Next::Host
-                    } else {
-                        Next::Switch
+                    return Ok(match self.tail_call(callee, func, nargs, base, fi)? {
+                        Called::Host => Next::Host,
+                        _ if self.steps < 0 => Next::Dispatch,
+                        _ => Next::Switch,
                     });
                 }
-                // Through `__call` or to a native: a plain call. The
-                // `Return {a, b: 0}` after every tail call returns what it
-                // leaves.
+                // A native returns through the following Return. After
+                // shifting arguments retry only the resolved call.
+                if indirect {
+                    return self
+                        .call_or_collect(func + nargs + 1, move |vm| {
+                            vm.call_value(func, nargs, -1, Ret::Values)
+                        })
+                        .map(called);
+                }
                 called(self.call_value(func, nargs, -1, Ret::Values)?)
             }
             Op::Return { .. } | Op::Return1 { .. } | Op::Return0 => {
@@ -4632,7 +4790,7 @@ impl Vm {
                 self.charge_steps(pc)?;
                 self.return_from_lua(src, n);
                 if self.concat_pending.is_some() {
-                    Next::Concat
+                    Next::Dispatch
                 } else {
                     Next::Switch
                 }
@@ -4805,15 +4963,25 @@ impl Vm {
         at: usize,
     ) -> Result<ClosureRef, RtError> {
         self.check_gc_at(at);
-        let mut ups = Vec::with_capacity(inner.upvals.len());
-        for d in &inner.upvals {
+        let mut capture = |d: &UpvalDesc| {
             if d.in_stack {
-                ups.push(self.find_upval(base + d.idx as usize)?);
+                self.find_upval(base + d.idx as usize)
             } else {
-                ups.push(upvals[d.idx as usize]);
+                Ok(upvals[d.idx as usize])
             }
-        }
-        Ok(self.heap.new_closure(inner, Rc::from(ups))?)
+        };
+        // A single capture needs no temporary vector.
+        let ups: Rc<[UpvalRef]> = match inner.upvals.as_slice() {
+            [d] => Rc::from([capture(d)?]),
+            ds => {
+                let mut ups = Vec::with_capacity(ds.len());
+                for d in ds {
+                    ups.push(capture(d)?);
+                }
+                Rc::from(ups)
+            }
+        };
+        Ok(self.heap.new_closure(inner, ups)?)
     }
 
     /// Arithmetic beyond the fast paths: strings through their metatable,
@@ -4854,6 +5022,13 @@ impl Vm {
                 .unwrap_or_else(|| "?".into());
             return Err(self.rt_msg(format!("variable '{name}' got a non-closable value")));
         }
+        if self.tbc.len() == self.tbc.capacity() {
+            let more = self
+                .heap
+                .mem
+                .grow_thread(self.tbc.len(), size_of::<usize>())?;
+            self.tbc.reserve_exact(more);
+        }
         self.tbc.push(slot);
         Ok(())
     }
@@ -4887,9 +5062,9 @@ impl Vm {
             top: saved_top as u32,
         };
         let r = self.call_or_collect(at + 3, move |vm| vm.call_value(at, 2, 0, ret));
-        // Unless the call switched threads (`__close = coroutine.yield`):
-        // then the top is the resumer's, not this one's.
-        if self.current == me {
+        // A pending call needs its arguments up to the top. Ret::Again
+        // restores the old top when it returns, even across a yield.
+        if self.current == me && r.is_err() {
             self.top = saved_top;
         }
         r
@@ -5633,28 +5808,37 @@ impl Vm {
         let at = self.live_top(None);
         self.ensure_stack(at + args.len() + 2 + MIN_NATIVE_STACK)?;
         let guards = self.guards().with(true, None);
-        self.frames.push(Frame {
-            func: at,
-            base: at,
-            pc: 0,
-            nres: -1,
-            guards,
-            ret: Ret::Values,
-            kind: Kind::Boundary,
-        });
+        self.heap.mem.push_frame(
+            &mut self.frames,
+            Frame {
+                func: at,
+                base: at,
+                pc: 0,
+                nres: -1,
+                guards,
+                ret: Ret::Values,
+                kind: Kind::Boundary,
+            },
+        )?;
         let func = at + 1;
         self.stack[func] = f;
         for (i, v) in args.iter().enumerate() {
             self.stack[func + 1 + i] = *v;
         }
-        match self.call_value(func, args.len(), -1, Ret::Values) {
-            Ok(_) => Ok(func),
-            Err(e) => {
-                self.frames.pop();
-                self.no_retry = false;
-                Err(e)
-            }
+        if let Err(e) = self.call_value(func, args.len(), -1, Ret::Values) {
+            self.unwind_entry(e)?;
         }
+        Ok(func)
+    }
+
+    /// Even the first call may already have a catcher or be running on
+    /// another thread. Only an error that reaches the boundary ends it.
+    fn unwind_entry(&mut self, e: RtError) -> Result<(), RtError> {
+        if let Err(e) = self.unwind(e) {
+            self.end_call();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Pops the boundary frame of a finished call; its results are from
@@ -5686,7 +5870,7 @@ impl Vm {
         };
         let f = f.clone();
         let args = self.stack[p.func + 1..p.func + 1 + p.nargs].to_vec();
-        self.host_floors.push(p.func + 1 + p.nargs);
+        self.host_floors.push((self.current, p.func + 1 + p.nargs));
         Some((p, f, args))
     }
 
@@ -5770,6 +5954,249 @@ const _: () = assert!(size_of::<Cont>() <= 24);
 
 #[cfg(test)]
 mod frame_tests {
+    use super::*;
+    use crate::{Lua, LuaOptions, StdLib};
+
+    #[test]
+    fn emergency_collection_calling_a_line_hook() {
+        let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+        let limit = lua
+            .create_function(|lua, ()| lua.set_memory_limit(lua.used_memory() - 10_000))
+            .unwrap();
+        lua.globals().set("limit", limit).unwrap();
+        let (hits, ran) = lua
+            .load(
+                "collectgarbage('stop')
+                 local hits, ran = 0, false
+                 local function hook() hits = hits + 1 end
+                 setmetatable({}, {__gc = function() ran = true end})
+                 local garbage = string.rep('x', 100000)
+                 garbage = nil
+                 debug.sethook(hook, '') limit() debug.sethook(hook, 'l')
+                 local x = 1 x = x + 1 debug.sethook()
+                 return hits, ran",
+            )
+            .eval::<(i64, bool)>()
+            .unwrap();
+        assert!(ran);
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn protected_wrap_after_waiting_stack_shrinks() {
+        Lua::new()
+            .load(
+                "local w = coroutine.wrap(function()
+                     collectgarbage()
+                     return table.unpack({}, 1, 900000)
+                 end)
+                 local function holding(f, ...)
+                     local a, b = f()
+                     return a, b, select('#', ...)
+                 end
+                 local a, b, n = holding(function() return (pcall(w)) end,
+                                         table.unpack({}, 1, 120000))
+                 assert(a == false and b == nil and n == 120000)",
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn waiting_for_more_results_than_the_native_stack() {
+        Lua::new()
+            .load(
+                "local function holding(f, ...)
+                     local a,b,c,d,e,f1,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,
+                           a1,b1,c1,d1,e1,f2,g1,h1,i1,j1,k1,l1,m1,n1,o1,z =
+                         f(table.unpack({}, 1, 30))
+                     assert(a == 1 and z == nil)
+                 end
+                 holding(coroutine.wrap(function() collectgarbage() return 1 end),
+                         table.unpack({}, 1, 3000))",
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn waiting_stack_cannot_grow_to_catch_an_error() {
+        let lua = Lua::new();
+        let limit = lua
+            .create_function(|lua, ()| lua.set_memory_limit(lua.used_memory()))
+            .unwrap();
+        lua.globals().set("limit", limit).unwrap();
+        let result = lua
+            .load(
+                "local w = coroutine.wrap(function()
+                     collectgarbage()
+                     limit()
+                     coroutine.yield(1)
+                 end)
+                 local function holding(f, ...) return f(), ... end
+                 return holding(function() return (pcall(w)) end,
+                                table.unpack({}, 1, 120000))",
+            )
+            .exec();
+        assert!(
+            matches!(result, Err(crate::Error::MemoryError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn finalizer_blocks_collection_across_calls() {
+        let lua = Lua::new();
+        let host = lua
+            .create_function(|lua, ()| lua.load("return collectgarbage()").eval::<Option<i64>>())
+            .unwrap();
+        lua.globals().set("host", host).unwrap();
+        lua.load(
+            "local log = ''
+             local w
+             local function gc(o)
+                 log = log .. o[1]
+                 w = coroutine.wrap(function()
+                     coroutine.yield(collectgarbage() == nil)
+                     return collectgarbage()
+                 end)
+                 if w() then log = log .. 'y' end
+                 if coroutine.wrap(collectgarbage)() == nil then log = log .. 'c' end
+                 if host() == nil and coroutine.wrap(host)() == nil then log = log .. 'h' end
+                 if o[1] == 1 then error('done') end
+             end
+             for i = 1, 3 do setmetatable({i}, {__gc = gc}) end
+             collectgarbage()
+             assert(log == '3ych2ych1ych', log)
+             assert(w() == 0 and host() == 0)",
+        )
+        .exec()
+        .unwrap();
+
+        lua.set_step_limit(Some(10000));
+        let result = lua
+            .load(
+                "setmetatable({}, {__gc = function()
+                     coroutine.wrap(function() while true do end end)()
+                 end})
+                 collectgarbage()",
+            )
+            .exec();
+        assert!(matches!(result, Err(crate::Error::StepLimit)));
+        lua.set_step_limit(None);
+        lua.load("assert(host() == 0)").exec().unwrap();
+    }
+
+    fn inventory(lua: &Lua) {
+        let vm = lua.inner.vm.borrow();
+        let mut bytes = vm.resume_chain.capacity() * size_of::<u32>()
+            + vm.stack.capacity() * size_of::<Value>()
+            + vm.frames.capacity() * size_of::<Frame>()
+            + vm.conts.capacity() * size_of::<Cont>()
+            + vm.tbc.capacity() * size_of::<usize>()
+            + vm.open_upvals.capacity() * size_of::<(usize, UpvalRef)>();
+        for s in &vm.saved {
+            bytes += s.stack.capacity() * size_of::<Value>()
+                + s.frames.capacity() * size_of::<Frame>()
+                + s.conts.capacity() * size_of::<Cont>()
+                + s.tbc.capacity() * size_of::<usize>()
+                + s.open_upvals.capacity() * size_of::<(usize, UpvalRef)>();
+        }
+        assert_eq!(vm.heap.mem.thread_bytes, bytes);
+        assert!(vm.heap.mem.used >= bytes);
+    }
+
+    #[test]
+    fn thread_storage_matches_the_count() {
+        let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+        let check = lua
+            .create_function(|lua, ()| {
+                inventory(lua);
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("check", check).unwrap();
+        for script in [
+            "function deep(n)
+                 if n == 0 then check() return end
+                 deep(n-1)
+             end
+             deep(512)",
+            "local function f(n)
+                 if n == 0 then check() return end
+                 assert(pcall(f, n-1))
+             end
+             f(512)",
+            "local t = setmetatable({}, {__index = function(t, n)
+                 if n == 0 then check() return 0 end
+                 return 1 + t[n-1]
+             end})
+             assert(t[256] == 256)",
+            "local function f(n)
+                 local get = function() return n end
+                 if n == 0 then check() coroutine.yield() return end
+                 assert(coroutine.resume(coroutine.create(f), get()-1))
+             end
+             assert(coroutine.resume(coroutine.create(f), 24))",
+            "local obj = setmetatable({}, {__close = function() end})
+             function wait(n)
+                 local x <close> = obj
+                 local get = function() return x end
+                 if n > 0 then wait(n-1) else check() coroutine.yield() end
+                 assert(get() == x)
+             end
+             co = coroutine.create(wait)
+             assert(coroutine.resume(co, 128))",
+            "assert(coroutine.resume(co))
+             co = coroutine.create(wait)
+             assert(coroutine.resume(co, 128))
+             assert(coroutine.close(co))",
+            "co = coroutine.create(function()
+                 local n = 1
+                 local function get() return n end
+                 coroutine.yield()
+                 return get()
+             end)
+             assert(coroutine.resume(co))
+             assert(coroutine.close(co))",
+            "co = coroutine.create(wait)
+             assert(coroutine.resume(co, 128))
+             co = nil",
+            "local done = false
+             setmetatable({}, {__gc = function() deep(256) done = true end})
+             collectgarbage()
+             assert(done)",
+            "debug.sethook(function() deep(128) end, 'cr')
+             assert(true)
+             debug.sethook()",
+            "local function fail(n)
+                 if n == 0 then error('failed') end
+                 fail(n-1)
+             end
+             assert(not xpcall(fail, function() deep(64) end, 256))",
+        ] {
+            lua.load(script).exec().unwrap();
+            inventory(&lua);
+            lua.gc_collect().unwrap();
+            inventory(&lua);
+        }
+        assert!(lua.load("wait(128)").exec().is_err());
+        inventory(&lua);
+        lua.close().unwrap();
+        inventory(&lua);
+    }
+
+    #[test]
+    fn a_refused_continuation_leaves_neither_half_on_the_stack() {
+        let mut vm = Vm::new().unwrap();
+        vm.heap.mem.limit = vm.heap.mem.total();
+        let err = vm
+            .push_cont(0, 0, Ret::Discard, Cont::Pcall, 1)
+            .unwrap_err();
+        assert!(matches!(*err.0, Raised::Memory));
+        assert_eq!((vm.frames.capacity(), vm.conts.capacity()), (0, 0));
+    }
+
     /// A frame is plain data in a vector the hot loop pushes to: keep it
     /// small.
     #[test]

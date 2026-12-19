@@ -450,6 +450,13 @@ pub(super) fn shift_from(
     }
 }
 
+/// Even after division a range can cost more than usize::MAX on 32-bit.
+/// Both rates leave at most 60 bits, which fit the VM's step counter.
+fn charge_range(vm: &mut Vm, steps: u64) -> Result<(), RtError> {
+    vm.steps = vm.steps.saturating_sub(steps as i64);
+    vm.charge_steps(0)
+}
+
 /// `Shift`'s loop between plain tables (or within one). The arguments end
 /// at `end`.
 fn raw_shift(
@@ -461,7 +468,7 @@ fn raw_shift(
     to: i64,
     by: i64,
 ) -> Result<(), RtError> {
-    vm.charge_steps(from.abs_diff(to) as usize / 16)?;
+    charge_range(vm, from.abs_diff(to) / 16)?;
     let up = if from < to { 1 } else { -1 };
     let mut i = from;
     loop {
@@ -592,7 +599,7 @@ fn move_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 /// `concat` on its way: the text so far, and the elements `i` to `j` left.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Join {
     out: Vec<u8>,
     sep: HeldStr,
@@ -620,8 +627,7 @@ fn add_element(vm: &Vm, out: &mut Vec<u8>, v: Value, i: i64) -> Result<(), RtErr
 
 /// Returns the text.
 fn finish_concat(vm: &mut Vm, base: usize, out: Vec<u8>) -> Result<Flow, RtError> {
-    vm.charge_bytes(out.len())?;
-    vm.stack[base] = Value::Str(vm.heap.new_str_vec(out)?);
+    vm.stack[base] = vm.finish_string(&out)?;
     Ok(Flow::Return(1))
 }
 
@@ -655,7 +661,7 @@ fn concat_to(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
         out.extend_from_slice(sep);
         k += 1;
     }
-    vm.charge_steps(j.abs_diff(i) as usize / 64)?;
+    charge_range(vm, j.abs_diff(i) / 64)?;
     finish_concat(vm, a.base, out)
 }
 
@@ -678,14 +684,15 @@ fn concat_from(vm: &mut Vm, base: usize, mut st: Box<Join>) -> Result<Flow, RtEr
 
 impl Join {
     /// Adds element `i`, which is `v`; whether it was the last.
-    fn add(&mut self, vm: &Vm, v: Value) -> Result<bool, RtError> {
+    fn add(&mut self, vm: &mut Vm, v: Value) -> Result<bool, RtError> {
         add_element(vm, &mut self.out, v, self.i)?;
         let last = self.i == self.j;
         if !last {
             self.out.extend_from_slice(&self.sep);
             self.i += 1;
         }
-        vm.check_room(self.out.capacity())?;
+        let capacity = self.out.capacity();
+        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
         Ok(last)
     }
 }
@@ -872,6 +879,24 @@ fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_shift_charges_the_full_distance_before_the_first_store() {
+        let mut vm = Vm::new().unwrap();
+        let src = vm.heap.new_table(1, 0).unwrap();
+        let dst = vm.heap.new_table(0, 0).unwrap();
+        vm.raw_set(src, Value::Int(1), Value::Bool(true)).unwrap();
+        // Even a missed charge stops at the first store.
+        vm.heap.mem.limit = vm.heap.mem.total();
+        for distance in [1_i64 << 32, 1_i64 << 40] {
+            vm.steps = 0;
+            let err = raw_shift(&mut vm, 0, src, dst, 1, 1 + distance, 0).unwrap_err();
+            assert!(matches!(*err.0, crate::vm::Raised::Steps), "{err:?}");
+            assert_eq!(vm.steps, -(distance / 16));
+        }
+    }
+
     /// Out of memory, a function is called again once garbage is
     /// collected: with its arguments as they were, and its table too.
     #[test]

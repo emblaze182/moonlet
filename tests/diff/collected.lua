@@ -1,0 +1,20 @@
+local ran
+local function prepare()
+  ran = false
+  setmetatable({}, {__gc = function() ran = true end})
+end
+prepare()
+local a, b = pcall(collectgarbage)
+print(ran, a, b)
+prepare()
+a, b = xpcall(collectgarbage, print)
+print(ran, a, b)
+prepare()
+a = coroutine.wrap(collectgarbage)()
+print(ran, a)
+prepare()
+local x, y, z = pcall(pcall, collectgarbage)
+print(ran, x, y, z)
+prepare()
+a, b = string.gsub("collect", "collect", collectgarbage)
+print(ran, a, b)

@@ -213,7 +213,7 @@ fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 /// The state of a `gsub` while a replacement function or `__index` runs.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Gsub {
     src: HeldStr,
     pat: HeldStr,
@@ -282,20 +282,20 @@ pub(super) fn gsub(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 /// Adds a replacement string with `%0`..`%9` and `%%` for the match from
 /// `s` to `e`.
 fn add_string(
-    vm: &mut Vm,
-    st: &mut Gsub,
+    vm: &Vm,
+    out: &mut Vec<u8>,
+    src: &[u8],
     m: &Matcher,
     repl: &[u8],
     s: usize,
     e: usize,
 ) -> Result<(), RtError> {
-    st.changed = true;
     let mut i = 0;
     while i < repl.len() {
         let c = repl[i];
         i += 1;
         if c != b'%' {
-            st.out.push(c);
+            out.push(c);
             continue;
         }
         let Some(&d) = repl.get(i) else {
@@ -303,16 +303,16 @@ fn add_string(
         };
         i += 1;
         if d == b'%' {
-            st.out.push(b'%');
+            out.push(b'%');
         } else if d == b'0' {
-            st.out.extend_from_slice(&st.src[s..e]);
+            out.extend_from_slice(&src[s..e]);
         } else if d.is_ascii_digit() {
             match m
                 .get_capture((d - b'1') as usize, s, e)
                 .map_err(|err| pattern_error(vm, err))?
             {
-                Capture::Str(bytes) => st.out.extend_from_slice(bytes),
-                Capture::Position(n) => st.out.extend_from_slice(n.to_string().as_bytes()),
+                Capture::Str(bytes) => out.extend_from_slice(bytes),
+                Capture::Position(n) => out.extend_from_slice(n.to_string().as_bytes()),
             }
         } else {
             return Err(vm.rt_msg("invalid use of '%' in replacement string"));
@@ -321,32 +321,27 @@ fn add_string(
     Ok(())
 }
 
-/// Adds what a replacement function or table gave for the match from `s`
-/// to `e`: false or nil keeps the match.
-fn add_result(vm: &mut Vm, st: &mut Gsub, v: Value, s: usize, e: usize) -> Result<(), RtError> {
+/// False or nil keeps the match. Returns whether it was replaced.
+fn add_result(vm: &Vm, out: &mut Vec<u8>, v: Value, matched: &[u8]) -> Result<bool, RtError> {
     match v {
-        Value::Nil | Value::Bool(false) => st.out.extend_from_slice(&st.src[s..e]),
-        Value::Str(r) => {
-            st.changed = true;
-            st.out.extend_from_slice(vm.heap.bytes(r));
+        Value::Nil | Value::Bool(false) => {
+            out.extend_from_slice(matched);
+            return Ok(false);
         }
+        Value::Str(r) => out.extend_from_slice(vm.heap.bytes(r)),
         Value::Int(_) | Value::Float(_) => {
-            st.changed = true;
-            st.out
-                .extend_from_slice(&vm.tostring_basic(v).unwrap_or_default());
+            out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
         }
         other => {
             let t = vm.type_name_of(other);
             return Err(vm.rt_msg(format!("invalid replacement value (a {t})")));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
-    let (src, pat) = (st.src.clone(), st.pat.clone());
-    // Read through once: the loop indexes them at every byte.
-    let (src, pat): (&[u8], &[u8]) = (&src, &pat);
+    let (src, pat): (&[u8], &[u8]) = (&st.src, &st.pat);
     let first = if st.anchor {
         None
     } else {
@@ -372,20 +367,21 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                 let s = st.pos;
                 match st.repl {
                     Value::Str(r) => {
-                        let repl = vm.heap.str(r).held();
-                        add_string(vm, &mut st, &m, &repl, s, e)?;
+                        st.changed = true;
+                        add_string(vm, &mut st.out, src, &m, vm.heap.bytes(r), s, e)?;
                     }
                     v @ (Value::Int(_) | Value::Float(_)) => {
                         let repl = vm.tostring_basic(v).unwrap_or_default();
-                        add_string(vm, &mut st, &m, &repl, s, e)?;
+                        st.changed = true;
+                        add_string(vm, &mut st.out, src, &m, &repl, s, e)?;
                     }
                     Value::Table(t) => {
-                        let key = capture_value(vm, &m, 0, s, e)?;
+                        let at = st.at;
+                        vm.or_collect(None, move |vm| vm.ensure_stack(at + 4))?;
+                        let key = vm.or_collect(None, |vm| capture_value(vm, &m, 0, s, e))?;
                         match vm.index_or_handler(Value::Table(t), key, false)? {
-                            Ok(v) => add_result(vm, &mut st, v, s, e)?,
+                            Ok(v) => st.changed |= add_result(vm, &mut st.out, v, &src[s..e])?,
                             Err((h, obj)) => {
-                                let at = st.at;
-                                vm.ensure_stack(at + 4)?;
                                 vm.stack[at] = h;
                                 vm.stack[at + 1] = obj;
                                 vm.stack[at + 2] = key;
@@ -397,7 +393,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                     f => {
                         // A function: called with the captures.
                         let at = st.at;
-                        vm.ensure_stack(at + 1)?;
+                        vm.or_collect(None, move |vm| vm.ensure_stack(at + 1))?;
                         vm.stack[at] = f;
                         let n = put_captures(vm, &m, s, e, at + 1, true)?;
                         st.pending = (s, e);
@@ -416,7 +412,8 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                 }
             }
         }
-        vm.check_room(st.out.capacity())?;
+        let capacity = st.out.capacity();
+        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
         if st.anchor {
             break;
         }
@@ -432,15 +429,10 @@ fn finish(vm: &mut Vm, base: usize, st: &mut Gsub) -> Result<Flow, RtError> {
         vm.stack[base + 1] = Value::Int(st.n);
         return Ok(Flow::Return(2));
     }
-    let rest = st.src[st.pos.min(st.src.len())..].to_vec();
-    st.out.extend_from_slice(&rest);
-    vm.check_room(st.out.capacity())?;
-    vm.charge_bytes(st.out.len())?;
-    let n = st.n;
-    let s = Value::Str(vm.heap.new_str_vec(std::mem::take(&mut st.out))?);
-    vm.ensure_stack(base + 2)?;
-    vm.stack[base] = s;
-    vm.stack[base + 1] = Value::Int(n);
+    st.out
+        .extend_from_slice(&st.src[st.pos.min(st.src.len())..]);
+    vm.stack[base] = vm.finish_string(&st.out)?;
+    vm.stack[base + 1] = Value::Int(st.n);
     Ok(Flow::Return(2))
 }
 
@@ -455,7 +447,7 @@ pub(crate) fn gsub_resume(
 ) -> Result<Flow, RtError> {
     let v = if n > 0 { vm.stack[at] } else { Value::Nil };
     let (s, e) = st.pending;
-    add_result(vm, &mut st, v, s, e)?;
+    st.changed |= add_result(vm, &mut st.out, v, &st.src[s..e])?;
     st.pos = e;
     st.last = Some(e);
     if st.anchor {

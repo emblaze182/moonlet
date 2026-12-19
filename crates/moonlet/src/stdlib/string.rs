@@ -385,7 +385,7 @@ fn quote_string(s: &[u8], out: &mut Vec<u8>) {
 }
 
 /// `string.format` waiting for a `__tostring` its `%s` called.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct FormatState {
     a: Args,
     i: usize,
@@ -661,7 +661,7 @@ fn format_from(
                         // `__tostring`: call it, and go on when it returns.
                         let h = vm.metamethod(v, vm.event(crate::vm::Event::Tostring));
                         let at = a.base + a.n;
-                        vm.ensure_stack(at + 3)?;
+                        vm.or_collect(Some(at), move |vm| vm.ensure_stack(at + 3))?;
                         vm.stack[at] = h;
                         vm.stack[at + 1] = v;
                         let state = FormatState {
@@ -731,10 +731,10 @@ fn format_from(
                 return Err(vm.rt_msg(format!("invalid conversion '{spec_text}' to 'format'")));
             }
         }
-        vm.check_room(out.capacity())?;
+        let capacity = out.capacity();
+        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
     }
-    vm.charge_bytes(out.len())?;
-    let v = Value::Str(vm.heap.new_str_vec(out)?);
+    let v = vm.finish_string(&out)?;
     vm.ret(&a, &[v])
 }
 

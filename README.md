@@ -133,7 +133,7 @@ Everything runs in Docker:
 
 ## Authorship
 
-The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual.
+The code in this repository was written by two AI models, Claude, made by Anthropic, and ChatGPT, made by OpenAI, at the direction of a private individual.
 
 ## Licence
 

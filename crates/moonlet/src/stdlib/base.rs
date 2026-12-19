@@ -441,7 +441,7 @@ fn getmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 /// What `load` needs once it has the whole chunk.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct LoadState {
     reader: Value,
     pieces: Vec<u8>,
@@ -503,7 +503,7 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 fn call_reader(vm: &mut Vm, at: usize, state: Box<LoadState>) -> Result<Flow, RtError> {
-    vm.ensure_stack(at + 2)?;
+    vm.or_collect(Some(at), move |vm| vm.ensure_stack(at + 2))?;
     vm.stack[at] = state.reader;
     Ok(vm.call_then(at, 0, Cont::Lib(LibCont::Load(state))))
 }
@@ -527,7 +527,8 @@ pub(super) fn load_resume(
     match (piece, text) {
         (_, Some(bytes)) if !bytes.is_empty() => {
             state.pieces.extend_from_slice(&bytes);
-            vm.check_room(state.pieces.len())?;
+            let len = state.pieces.len();
+            vm.or_collect(Some(at), move |vm| vm.check_room(len))?;
             call_reader(vm, at, state)
         }
         (Value::Nil, _) | (_, Some(_)) => {
@@ -536,8 +537,6 @@ pub(super) fn load_resume(
                 .as_ref()
                 .map_or_else(|| "=(load)".to_string(), |n| crate::text::name(n));
             let source = std::mem::take(&mut state.pieces);
-            // The arguments are still below the reader's slot, `env` among
-            // them.
             finish_load(
                 vm,
                 base,
@@ -570,8 +569,11 @@ fn finish_load(
     env: Option<Value>,
 ) -> Result<Flow, RtError> {
     let fail = |vm: &mut Vm, msg: String| -> Result<Flow, RtError> {
-        let m = vm.new_string(&crate::text::to_bytes(&msg))?;
-        vm.ensure_stack(base + 2)?;
+        let text = crate::text::to_bytes(&msg);
+        let m = vm.or_collect(Some(call_end), |vm| {
+            vm.ensure_stack(base + 2)?;
+            vm.new_string(&text)
+        })?;
         vm.stack[base] = Value::Nil;
         vm.stack[base + 1] = m;
         Ok(Flow::Return(2))
