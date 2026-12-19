@@ -436,14 +436,23 @@ fn pause_differs(input: &[u8]) -> Option<String> {
         out.take()
     };
     let (a, b) = (run(false), run(true));
+    output_difference(&a, &b)
+}
+
+#[test]
+fn prefix_reports_first_missing_line() {
+    assert!(
+        output_difference("one\ntwo\n", "one\n")
+            .unwrap()
+            .starts_with("output line 2:")
+    );
+}
+
+fn output_difference(a: &str, b: &str) -> Option<String> {
     if a == b {
         return None;
     }
-    let line = a
-        .lines()
-        .zip(b.lines())
-        .position(|(x, y)| x != y)
-        .unwrap_or(0);
+    let line = a.lines().zip(b.lines()).take_while(|(x, y)| x == y).count();
     Some(format!(
         "output line {}: {:?} straight, {:?} paused",
         line + 1,

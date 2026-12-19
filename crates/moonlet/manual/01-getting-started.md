@@ -83,6 +83,6 @@ A state is used from one thread: `Lua` is neither `Send` nor `Sync`. Cloning a `
 
 A handle (`Table`, `Function`, `Thread`) keeps what it holds alive in the state for as long as the host holds it; dropping the handle lets the collector free it. A handle may outlive its state, and calls through it then fail with `Error::StateUnavailable`, nothing worse.
 
-A new state (`Lua::new()`, with every library but `os` and `debug`) holds 41 KB, as `used_memory()` counts it. This was measured on 2026-12-14 on a 64-bit machine.
+A new state (`Lua::new()`, with every library but `os` and `debug`) holds 42 KB, as `used_memory()` counts it. This was measured on 2026-12-19 on a 64-bit machine.
 
 Before running a script you did not write, read [Limits](03-limits.md).

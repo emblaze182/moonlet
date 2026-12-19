@@ -559,6 +559,8 @@ pub(crate) struct Vm {
     /// What the library function that returned `Flow::Call` goes on with;
     /// taken at once, as `request` is, and `Running` otherwise.
     then: Cont,
+    pub(crate) host: std::rc::Weak<crate::api::Inner>,
+    next_root: usize,
 }
 
 const _: () = {
@@ -696,6 +698,11 @@ impl Vm {
         heap.mode_key = Some(mode_key);
         let gc_key = heap.new_str(b"__gc")?;
         heap.gc_key = Some(gc_key);
+        heap.mem.reserved += (events.capacity() + arith_events.capacity()) * size_of::<StrRef>()
+            + 8 * size_of::<Value>()
+            + size_of::<crate::coro::Saved>()
+            + size_of::<crate::coro::Info>();
+        heap.mem.charge(4 * size_of::<RtError>())?;
         Ok(Vm {
             heap,
             stack: Vec::new(),
@@ -704,7 +711,7 @@ impl Vm {
             conts: Vec::new(),
             open_upvals: Vec::new(),
             tbc: Vec::new(),
-            unwinding: Vec::new(),
+            unwinding: Vec::with_capacity(4),
             current: 0,
             saved: vec![crate::coro::Saved::default()],
             info: vec![crate::coro::Info {
@@ -721,7 +728,7 @@ impl Vm {
             basic_metas: [None; 5],
             roots: Vec::new(),
             free_roots: Vec::new(),
-            registry: Vec::new(),
+            registry: Vec::with_capacity(8),
             registry_table: None,
             hook: Default::default(),
             events,
@@ -753,6 +760,8 @@ impl Vm {
             warn_fn: None,
             request: None,
             then: Cont::Running,
+            host: std::rc::Weak::new(),
+            next_root: 0,
         })
     }
 
@@ -1047,7 +1056,9 @@ impl Vm {
     /// Runs `f` to the end now, as library setup does; host functions may
     /// not be called.
     pub(crate) fn run_now(&mut self, f: Value, args: &[Value]) -> Result<Vec<Value>, RtError> {
-        let func = self.start_call(f, args)?;
+        let at = self.prepare_call(args.len())?;
+        self.stack[at + 2..at + 2 + args.len()].copy_from_slice(args);
+        let func = self.start_call(at, f, args.len())?;
         match self.run() {
             Ok(Exit::Done) => {}
             Ok(Exit::HostCall) => {
@@ -1193,26 +1204,54 @@ impl Vm {
         }
     }
 
+    pub(crate) fn keep_values(&mut self, add: impl FnOnce(&mut Vec<Value>)) -> usize {
+        let roots = self.registry.len();
+        let before = self.registry.capacity();
+        add(&mut self.registry);
+        self.heap.mem.reserved += (self.registry.capacity() - before) * size_of::<Value>();
+        roots
+    }
+
     /// Sets the metatable of `v`: a table's own, or its type's, as C Lua's
     /// `lua_setmetatable` (no `__metatable` check: callers do that). A
     /// table with `__gc` in it is registered for finalization.
-    pub(crate) fn set_metatable(&mut self, v: Value, mt: Option<TableRef>) {
+    #[inline(always)]
+    pub(crate) fn set_metatable(&mut self, v: Value, mt: Option<TableRef>) -> Result<(), RtError> {
         let slot = match v {
             Value::Table(t) => {
-                self.heap.table_mut(t).meta = mt;
-                if let Some(m) = mt {
-                    self.heap.barrier_table(t, Value::Nil, Value::Table(m));
-                    // A finalizer counts only if `__gc` is there now (the
-                    // manual, 2.5.3); it is looked up again when the object
-                    // is collected. Once the state is closed, no more (as C
-                    // Lua while it closes).
-                    if let Some(key) = self.heap.gc_key.filter(|_| !self.closed)
-                        && !self.raw_get(m, Value::Str(key)).is_nil()
-                    {
-                        self.heap.register_finalizer(t);
+                let (weak, fin) = if let Some(m) = mt {
+                    let meta = self.heap.table(m);
+                    let seed = self.heap.seed;
+                    (
+                        self.heap
+                            .mode_key
+                            .is_some_and(|k| matches!(meta.get_short(k, seed), Value::Str(_))),
+                        !self.closed
+                            && self
+                                .heap
+                                .gc_key
+                                .is_some_and(|k| !meta.get_short(k, seed).is_nil()),
+                    )
+                } else {
+                    (false, false)
+                };
+                if fin || weak != (self.heap.table(t).moves & crate::table::Table::WEAK != 0) {
+                    let prepare = |vm: &mut Vm| Ok(vm.heap.register(t, weak, fin)?);
+                    if let Err(e) = prepare(self) {
+                        let roots = self.keep_values(|out| {
+                            out.push(v);
+                            out.extend(mt.map(Value::Table));
+                        });
+                        let result = self.second_try(e, None, prepare);
+                        self.registry.truncate(roots);
+                        result?;
                     }
                 }
-                return;
+                if let Some(m) = mt {
+                    self.heap.barrier_table(t, Value::Nil, Value::Table(m));
+                }
+                self.heap.table_mut(t).meta = mt;
+                return Ok(());
             }
             Value::Str(_) => &mut self.string_meta,
             Value::Nil => &mut self.basic_metas[0],
@@ -1222,6 +1261,7 @@ impl Vm {
             Value::Thread(_) => &mut self.basic_metas[4],
         };
         *slot = mt;
+        Ok(())
     }
 
     /// The metamethod `name` of `v`, or nil.
@@ -1384,16 +1424,29 @@ impl Vm {
             match self.heap.gc.phase {
                 Phase::Pause => self.start_cycle(),
                 Phase::Mark => {
-                    if !self.heap.propagate_some(&mut left) {
+                    let before = left;
+                    let done = self.heap.propagate_some(&self.info, &mut left);
+                    self.heap.mark_work = self.heap.mark_work.saturating_add(before - left);
+                    if !done {
                         break false;
+                    }
+                    // Refill an empty gray stack from a bounded slice.
+                    // Slots can change before atomic revisits them.
+                    if self.next_root < self.roots.len() {
+                        if left == 0 {
+                            break false;
+                        }
+                        let end = (self.next_root + left.min(32)).min(self.roots.len());
+                        for &v in self.roots[self.next_root..end].iter().flatten() {
+                            self.heap.mark(v);
+                        }
+                        left -= end - self.next_root;
+                        self.next_root = end;
+                        continue;
                     }
                     self.atomic(call_end);
                 }
-                Phase::Sweep => {
-                    let done = self.heap.sweep_some(&mut left);
-                    self.free_collected_threads();
-                    break done;
-                }
+                Phase::Sweep => break self.sweep(&mut left).0,
             }
         };
         if self.heap.gc.phase != Phase::Pause {
@@ -1475,19 +1528,31 @@ impl Vm {
     /// A full collection asked for by a library function whose arguments
     /// end at `call_end`. A cycle in progress is given up: this one starts
     /// again from the roots.
-    pub(crate) fn collect_from(&mut self, call_end: Option<usize>) {
+    pub(crate) fn collect_from(&mut self, call_end: Option<usize>) -> bool {
         self.start_cycle();
         self.atomic(call_end);
         let mut all = usize::MAX;
-        self.heap.sweep_some(&mut all);
-        self.free_collected_threads();
+        self.sweep(&mut all).1
     }
 
-    /// Starts a cycle from the roots outside the stacks, which the atomic
-    /// step takes.
+    /// Whether the cycle ended and whether dead callbacks released roots.
+    fn sweep(&mut self, budget: &mut usize) -> (bool, bool) {
+        let done = self.heap.sweep_some(budget);
+        self.free_collected_threads();
+        let released = self.release_dropped();
+        if done {
+            self.heap.finish_cycle();
+        }
+        (done, released)
+    }
+
+    /// Start with fixed roots. Mark host handles incrementally and
+    /// revisit them with the stacks at atomic.
     fn start_cycle(&mut self) {
+        self.release_dropped();
         crate::cov::hit_str("gc: cycle");
         self.heap.start_collection();
+        self.next_root = 0;
         self.mark_fixed_roots();
     }
 
@@ -1501,11 +1566,6 @@ impl Vm {
         }
         if let Some(r) = self.registry_table {
             self.heap.mark_table(r);
-        }
-        for i in 0..self.roots.len() {
-            if let Some(v) = self.roots[i] {
-                self.heap.mark(v);
-            }
         }
         for i in 0..self.registry.len() {
             let v = self.registry[i];
@@ -1524,7 +1584,8 @@ impl Vm {
         if let Some(k) = self.heap.gc_key {
             self.heap.mark(Value::Str(k));
         }
-        self.heap.mark_finalizing();
+        let work = self.heap.mark_finalizing(&self.info);
+        self.steps = self.steps.saturating_sub((work / GC_UNITS_PER_STEP) as i64);
     }
 
     /// The end of marking, in one go: the stacks, the roots again (they
@@ -1543,8 +1604,13 @@ impl Vm {
         for i in 0..top {
             let v = self.stack[i];
             self.heap.mark(v);
+            work += self.heap.trace_batch(&self.info);
         }
         self.mark_fixed_roots();
+        for &v in self.roots.iter().flatten() {
+            self.heap.mark(v);
+            work += self.heap.trace_batch(&self.info);
+        }
         self.heap.mark(self.error_slot);
         // A dying coroutine may need to grow its traceback before it
         // switches back. Its error is not on either stack yet.
@@ -1558,12 +1624,16 @@ impl Vm {
         let mut held = Vec::new();
         for f in &self.frames {
             match &f.kind {
-                Kind::Lua { closure, .. } => held.push(Value::Closure(*closure)),
+                Kind::Lua { closure, .. } => self.heap.mark(Value::Closure(*closure)),
                 Kind::Cont { .. } | Kind::Boundary | Kind::CoBase => {}
             }
         }
         for c in &self.conts {
             c.values(&mut held);
+            for v in held.drain(..) {
+                self.heap.mark(v);
+            }
+            work += self.heap.trace_batch(&self.info);
         }
         for e in &self.unwinding {
             e.values(&mut held);
@@ -1575,24 +1645,27 @@ impl Vm {
         // thread while a coroutine runs, are roots too; any other thread
         // is traced when something reaches its object.
         let mut values = Vec::new();
-        let mut upvals = Vec::new();
-        let mut waiting = self.resume_chain.clone();
-        waiting.push(0);
-        for id in waiting {
+        for i in 0..=self.resume_chain.len() {
+            let id = self.resume_chain.get(i).copied().unwrap_or(0);
             if id != self.current {
-                self.thread_values(id, &mut values, &mut upvals);
+                work = work.saturating_add(self.mark_thread(id, &mut values));
+                work += self.heap.trace_batch(&self.info);
             }
         }
         if let Some(o) = self.info.get(self.current as usize).and_then(|i| i.object) {
-            values.push(Value::Thread(o));
+            self.heap.mark(Value::Thread(o));
+            work += 1;
         }
-        work = work.saturating_add(self.mark_to_fixpoint(values, upvals));
+        work = work.saturating_add(self.mark_to_fixpoint(values));
         // Weak values go before finalizers can see them; weak keys only
         // after, so a finalizer still finds what its object keys.
         let found_before = self.heap.weak_found();
         self.heap.clear_weak_values(0);
         if self.heap.separate_unreached() {
-            work = work.saturating_add(self.mark_to_fixpoint(Vec::new(), Vec::new()));
+            self.heap.mark_work = self.heap.mark_work.saturating_add(work);
+            let pending = self.heap.mark_finalizing(&self.info);
+            self.heap.revival_work = pending.saturating_add(self.mark_to_fixpoint(Vec::new()));
+            work = work.saturating_add(self.heap.revival_work);
         }
         self.heap.clear_weak_keys();
         self.heap.clear_weak_values(found_before);
@@ -1603,35 +1676,54 @@ impl Vm {
         self.shrink_waiting();
     }
 
-    /// Marks from `values` and `upvals` until nothing is gray, tracing the
-    /// stacks of the threads reached; the units of work done.
-    fn mark_to_fixpoint(&mut self, mut values: Vec<Value>, mut upvals: Vec<UpvalRef>) -> usize {
+    fn mark_thread(&mut self, id: u32, held: &mut Vec<Value>) -> usize {
+        let Some(info) = self.info.get(id as usize) else {
+            return 0;
+        };
+        let s = &self.saved[info.home as usize];
+        let extent = self.extent(&s.frames, s.top, s.stack.len());
+        let mut work = extent + s.open_upvals.len();
+        held.extend(info.error);
+        held.extend(info.object.map(Value::Thread));
+        for &v in &s.stack[..extent] {
+            self.heap.mark(v);
+            work += self.heap.trace_batch(&self.info);
+        }
+        for f in &s.frames {
+            if let Kind::Lua { closure, .. } = f.kind {
+                self.heap.mark(Value::Closure(closure));
+                work += 1;
+            }
+        }
+        for &(_, u) in &s.open_upvals {
+            self.heap.mark_upval(u);
+        }
+        for c in &s.conts {
+            c.values(held);
+        }
+        for e in &s.unwinding {
+            e.values(held);
+        }
+        work += held.len();
+        for v in held.drain(..) {
+            self.heap.mark(v);
+        }
+        work
+    }
+
+    /// Traces the stacks reached until nothing is gray.
+    fn mark_to_fixpoint(&mut self, mut values: Vec<Value>) -> usize {
         let mut work = 0usize;
         loop {
-            work = work.saturating_add(values.len() + upvals.len());
-            for v in values.drain(..) {
-                self.heap.mark(v);
-            }
-            for u in upvals.drain(..) {
-                self.heap.mark_upval(u);
-            }
-            work = work.saturating_add(self.heap.propagate());
-            let reached = std::mem::take(&mut self.heap.thread_queue);
-            let by_upvalue = std::mem::take(&mut self.heap.upval_threads);
-            if reached.is_empty() && by_upvalue.is_empty() {
+            work = work.saturating_add(self.heap.propagate(&self.info));
+            if self.heap.thread_queue.is_empty() {
                 break;
             }
-            for idx in reached {
+            while let Some(idx) = self.heap.thread_queue.pop() {
                 if let Some(id) = self.heap.thread_id_at(idx)
                     && id != self.current
                 {
-                    self.thread_values(id, &mut values, &mut upvals);
-                }
-            }
-            // An open upvalue keeps its thread's stack alive.
-            for id in by_upvalue {
-                if let Some(o) = self.info.get(id as usize).and_then(|i| i.object) {
-                    values.push(Value::Thread(o));
+                    work = work.saturating_add(self.mark_thread(id, &mut values));
                 }
             }
         }
@@ -1990,37 +2082,40 @@ impl Vm {
         // Reserve both slots together. A built-in may already have moved
         // its arguments (xpcall), so collect here with the continuation
         // still visible, before either push.
-        if (self.frames.len() == self.frames.capacity()
-            || self.conts.len() == self.conts.capacity())
-            && let Err(e) = self
-                .heap
-                .mem
-                .grow_frames(&mut self.frames, Some(&mut self.conts))
+        if self.frames.len() == self.frames.capacity()
+            || self.conts.len() == self.conts.capacity()
+            || matches!(cont, Cont::Lib(_))
         {
-            let roots = self.registry.len();
-            cont.values(&mut self.registry);
-            let room = self.second_try(e.into(), None, |vm| {
-                Ok(vm
-                    .heap
-                    .mem
-                    .grow_frames(&mut vm.frames, Some(&mut vm.conts))?)
-            });
-            self.registry.truncate(roots);
-            room?;
+            let room = |vm: &mut Vm| -> Result<(), RtError> {
+                if vm.frames.len() == vm.frames.capacity() || vm.conts.len() == vm.conts.capacity()
+                {
+                    vm.heap
+                        .mem
+                        .grow_frames(&mut vm.frames, Some(&mut vm.conts))?;
+                }
+                let owned = cont.owned();
+                if owned > 0 {
+                    vm.heap.mem.charge(owned)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = room(self) {
+                let roots = self.keep_values(|out| cont.values(out));
+                let result = self.second_try(e, None, room);
+                self.registry.truncate(roots);
+                result?;
+            }
         }
         let guards = self.guards().with(false, Some(&cont));
-        self.heap.mem.push_frame(
-            &mut self.frames,
-            Frame {
-                func,
-                base: func + 1,
-                pc: 0,
-                nres,
-                guards,
-                ret,
-                kind: Kind::Cont { at: at as u32 },
-            },
-        )?;
+        self.frames.push(Frame {
+            func,
+            base: func + 1,
+            pc: 0,
+            nres,
+            guards,
+            ret,
+            kind: Kind::Cont { at: at as u32 },
+        });
         self.conts.push(cont);
         Ok(())
     }
@@ -2172,16 +2267,19 @@ impl Vm {
             return Ok(Called::Done);
         };
         let cont = std::mem::replace(slot, Cont::Running);
+        let owned = cont.owned();
         let n = self.top.saturating_sub(at);
         let flow = match cont {
             Cont::Lib(lib) => {
                 // A callback can change even the library's arguments
                 // (debug.setlocal). Keep its own values visible until
                 // the next continuation takes over.
-                let roots = self.registry.len();
-                lib.values(&mut self.registry);
+                let roots = self.keep_values(|out| lib.values(out));
                 let flow = crate::stdlib::resume(self, lib, base, at, n);
                 self.registry.truncate(roots);
+                if !matches!(flow, Ok(Flow::Call(_))) {
+                    self.heap.mem.release(owned);
+                }
                 flow?
             }
             Cont::HookCall { .. } | Cont::HookRet { .. } => {
@@ -2211,6 +2309,24 @@ impl Vm {
                 }) = self.frames.last_mut()
                 {
                     *a = at as u32;
+                }
+                // A library can pass the same box straight on.
+                let next = self.then.owned();
+                if next < owned {
+                    self.heap.mem.release(owned - next);
+                }
+                if next > owned {
+                    let then = std::mem::replace(&mut self.then, Cont::Running);
+                    let roots = self.keep_values(|out| then.values(out));
+                    self.then = then;
+                    let result =
+                        self.or_collect(None, |vm| Ok(vm.heap.mem.charge(next - owned)?));
+                    self.registry.truncate(roots);
+                    if let Err(e) = result {
+                        self.heap.mem.release(owned);
+                        self.then = Cont::Running;
+                        return Err(e);
+                    }
                 }
                 // In its place comes the `Running` left there.
                 if let Some(c) = self.conts.last_mut() {
@@ -2350,20 +2466,19 @@ impl Vm {
         match &*e.0 {
             Raised::Value(v) | Raised::Handled { value: v, .. } => *v,
             Raised::Closing => Value::Nil,
-            Raised::Msg(m) => match self.heap.new_str(&crate::text::to_bytes(m)) {
-                Ok(s) => Value::Str(s),
-                Err(_) => self.memory_value(),
-            },
+            Raised::Msg(m) => {
+                let text = crate::text::to_bytes(m);
+                self.or_collect(None, |vm| vm.new_string(&text))
+                    .unwrap_or(self.memory_value())
+            }
             Raised::Memory => self.memory_value(),
             Raised::Steps => self
                 .new_string(b"too many steps")
                 .unwrap_or(self.memory_value()),
             Raised::Host(e) => {
                 let text = e.script_text();
-                match self.heap.new_str(text.as_bytes()) {
-                    Ok(s) => Value::Str(s),
-                    Err(_) => self.memory_value(),
-                }
+                self.or_collect(None, |vm| vm.new_string(text.as_bytes()))
+                    .unwrap_or(self.memory_value())
             }
         }
     }
@@ -2425,8 +2540,12 @@ impl Vm {
         self.frames.pop();
         if is_cont {
             // A `__close` that fails replaces the error it was called for.
-            if let Some(Cont::Unwind) = self.conts.pop() {
-                self.unwinding.pop();
+            match self.conts.pop() {
+                Some(Cont::Unwind) => {
+                    self.unwinding.pop();
+                }
+                Some(c) => self.heap.mem.release(c.owned()),
+                None => {}
             }
         }
     }
@@ -2647,6 +2766,16 @@ impl Vm {
         self.close_upvals(slot);
         let at = self.meta_slot();
         // The collector must find the error even while the frame grows.
+        if self.unwinding.len() == self.unwinding.capacity() {
+            let roots = self.keep_values(|out| e.values(out));
+            let more = self.unwinding.len().max(4);
+            let room = self.or_collect(None, |vm| {
+                Ok(vm.heap.mem.charge(more * size_of::<RtError>())?)
+            });
+            self.registry.truncate(roots);
+            room?;
+            self.unwinding.reserve_exact(more);
+        }
         self.unwinding.push(e);
         if let Err(e) = self.push_cont(at, 0, Ret::Discard, Cont::Unwind, at + 1) {
             self.unwinding.pop();
@@ -2656,10 +2785,12 @@ impl Vm {
         let Some(e) = self.unwinding.pop() else {
             return Ok(());
         };
+        // Making the message can collect and clear slots above the continuation.
+        let error = self.error_value_of(&e);
         let v = self.stack[slot];
         self.stack[at + 1] = self.metamethod(v, self.event(Event::Close));
         self.stack[at + 2] = v;
-        self.stack[at + 3] = self.error_value_of(&e);
+        self.stack[at + 3] = error;
         self.unwinding.push(e);
         self.call_or_collect(at + 4, move |vm| vm.call_value(at + 1, 2, -1, Ret::Values))?;
         Ok(())
@@ -2733,6 +2864,10 @@ impl Vm {
     /// has no `__gc` any more are passed over.
     fn next_finalizer(&mut self) -> Option<(Value, Value)> {
         while let Some(t) = self.heap.tobefnz.pop_front() {
+            if self.heap.tobefnz.is_empty() && self.heap.finobj.is_empty() {
+                self.heap.mem.reserved -= self.heap.tobefnz.capacity() * size_of::<TableRef>();
+                self.heap.tobefnz = Default::default();
+            }
             let o = Value::Table(t);
             let key = self.heap.gc_key?;
             let f = match self.heap.table(t).meta {
@@ -2881,10 +3016,22 @@ impl Vm {
     /// explicit one is charged. False past the step limit: then there is
     /// no collection, the error stands, and the next charge stops the
     /// script.
-    pub(crate) fn pay_for_emergency_collection(&mut self) -> bool {
-        let cost = self.heap.mem.total() / crate::stdlib::BYTES_PER_STEP;
-        self.steps = self.steps.saturating_sub(cost as i64);
-        self.steps >= -self.slack
+    pub(crate) fn emergency_collection(&mut self, end: Option<usize>) -> bool {
+        // As in collect_for_host, reclaim newly released roots once.
+        // Following a whole chain of callbacks would take a sweep per link.
+        for _ in 0..2 {
+            if self.host_depth != 0 {
+                let cost = self.heap.mem.total() / crate::stdlib::BYTES_PER_STEP;
+                self.steps = self.steps.saturating_sub(cost as i64);
+                if self.steps < -self.slack {
+                    return false;
+                }
+            }
+            if !self.collect_from(end) {
+                break;
+            }
+        }
+        true
     }
 
     /// What `f` gives; out of memory, once more after a collection. For
@@ -2950,15 +3097,11 @@ impl Vm {
     /// made what room there is. A second try that succeeds takes `no_retry`
     /// back.
     fn collected_for(&mut self, e: &RtError, end: Option<usize>) -> bool {
-        if !matches!(*e.0, Raised::Memory)
-            || std::mem::replace(&mut self.no_retry, true)
-            || !self.pay_for_emergency_collection()
-        {
+        if !matches!(*e.0, Raised::Memory) || std::mem::replace(&mut self.no_retry, true) {
             return false;
         }
         self.raised_by = None;
-        self.collect_from(end);
-        true
+        self.emergency_collection(end)
     }
 
     /// `run_lua` stopped with `e`. Out of memory, the instruction that
@@ -5802,30 +5945,39 @@ impl Vm {
 
     // ---- host entry ----
 
-    /// Prepares a call from the host of `f` with `args`: a boundary frame,
-    /// then the call. The caller then runs the loop.
-    pub(crate) fn start_call(&mut self, f: Value, args: &[Value]) -> Result<usize, RtError> {
+    /// Make room before importing any arguments. A retry can then
+    /// collect without copying a second set of roots for the arguments.
+    pub(crate) fn prepare_call(&mut self, nargs: usize) -> Result<usize, RtError> {
         let at = self.live_top(None);
-        self.ensure_stack(at + args.len() + 2 + MIN_NATIVE_STACK)?;
+        self.ensure_stack(at + nargs + 2 + MIN_NATIVE_STACK)?;
+        if self.frames.len() == self.frames.capacity() {
+            self.heap.mem.grow_frames(&mut self.frames, None)?;
+        }
+        Ok(at)
+    }
+
+    /// Enters the call with its arguments already at `at + 2`.
+    pub(crate) fn start_call(
+        &mut self,
+        at: usize,
+        f: Value,
+        nargs: usize,
+    ) -> Result<usize, RtError> {
         let guards = self.guards().with(true, None);
-        self.heap.mem.push_frame(
-            &mut self.frames,
-            Frame {
-                func: at,
-                base: at,
-                pc: 0,
-                nres: -1,
-                guards,
-                ret: Ret::Values,
-                kind: Kind::Boundary,
-            },
-        )?;
+        self.frames.push(Frame {
+            func: at,
+            base: at,
+            pc: 0,
+            nres: -1,
+            guards,
+            ret: Ret::Values,
+            kind: Kind::Boundary,
+        });
         let func = at + 1;
         self.stack[func] = f;
-        for (i, v) in args.iter().enumerate() {
-            self.stack[func + 1 + i] = *v;
-        }
-        if let Err(e) = self.call_value(func, args.len(), -1, Ret::Values) {
+        if let Err(e) = self.call_or_collect(func + 1 + nargs, |vm| {
+            vm.call_value(func, nargs, -1, Ret::Values)
+        }) {
             self.unwind_entry(e)?;
         }
         Ok(func)
@@ -5870,7 +6022,11 @@ impl Vm {
         };
         let f = f.clone();
         let args = self.stack[p.func + 1..p.func + 1 + p.nargs].to_vec();
-        self.host_floors.push((self.current, p.func + 1 + p.nargs));
+        crate::heap::push_kept!(
+            self.heap.mem,
+            self.host_floors,
+            (self.current, p.func + 1 + p.nargs)
+        );
         Some((p, f, args))
     }
 
@@ -5936,6 +6092,18 @@ impl Vm {
 }
 
 impl Cont {
+    pub(crate) fn owned(&self) -> usize {
+        use crate::stdlib::LibCont;
+        match self {
+            Cont::Lib(LibCont::Gsub(s)) => size_of_val(&**s),
+            Cont::Lib(LibCont::Print(s)) => size_of_val(&**s),
+            Cont::Lib(LibCont::Load(s)) => size_of_val(&**s),
+            Cont::Lib(LibCont::Format(s)) => size_of_val(&**s),
+            Cont::Lib(LibCont::Concat(s)) => size_of_val(&**s),
+            _ => 0,
+        }
+    }
+
     /// The values this continuation holds, for the collector.
     pub(crate) fn values(&self, out: &mut Vec<Value>) {
         match self {
@@ -6087,6 +6255,93 @@ mod frame_tests {
         lua.load("assert(host() == 0)").exec().unwrap();
     }
 
+    #[test]
+    fn waiting_stack_is_marked_in_place() {
+        let lua = Lua::new();
+        lua.load("local function f(n) if n==0 then coroutine.yield() return 1 end return 1+f(n-1) end co=coroutine.create(f) assert(coroutine.resume(co,500))").exec().unwrap();
+        let mut vm = lua.inner.vm.borrow_mut();
+        vm.heap.start_collection();
+        let mut held = Vec::new();
+        assert!(vm.mark_thread(1, &mut held) > 500);
+        assert!(held.capacity() < 16);
+    }
+
+    #[test]
+    fn concat_retries_before_and_between_callbacks() {
+        for request in (1..16).rev() {
+            let lua = Lua::new();
+            let f=lua.load("local t=setmetatable({}, {__index=function(_,i) return 'a' end}) return table.concat(t, '-', 1, 4)").into_function().unwrap();
+            f.call::<String>(()).unwrap();
+            lua.inner.vm.borrow_mut().heap.mem.refuse = request;
+            assert_eq!(f.call::<String>(()).unwrap(), "a-a-a-a");
+        }
+    }
+
+    #[test]
+    fn occasional_finalizers_leave_room_for_ordinary_garbage() {
+        let lua = Lua::new();
+        lua.load("live = {}; for i = 1, 20000 do live[i] = {i} end")
+            .exec()
+            .unwrap();
+        let f = lua
+            .load(
+                "local mt = {__gc = function() end}
+                 for i = 1, 100000 do
+                     local t = {i}
+                     if i % 1000 == 0 then setmetatable(t, mt) end
+                 end",
+            )
+            .into_function()
+            .unwrap();
+        lua.gc_collect().unwrap();
+        let before = lua.inner.vm.borrow().heap.epoch;
+        f.call::<()>(()).unwrap();
+        let cycles = lua.inner.vm.borrow().heap.epoch - before;
+        assert!((1..=6).contains(&cycles), "{cycles} cycles");
+    }
+
+    #[test]
+    fn full_collection_counts_ordinary_marking_too() {
+        let lua = Lua::new();
+        lua.load(
+            "live = {}
+             for i = 1, 10000 do live[i] = {i} end
+             collectgarbage('stop')
+             setmetatable({}, {__gc = function() end})",
+        )
+        .exec()
+        .unwrap();
+        lua.gc_collect().unwrap();
+        let mut vm = lua.inner.vm.borrow_mut();
+        let mem = &vm.heap.mem;
+        assert!(mem.threshold > mem.used + mem.used / 2);
+        assert!(mem.threshold < mem.used * 2);
+        vm.heap.pause = 50;
+        vm.collect();
+        let mem = &vm.heap.mem;
+        assert_eq!(mem.threshold, mem.used + (256 << 10));
+    }
+
+    #[test]
+    fn callback_chain_costs_at_most_two_collections() {
+        for host in [true, false] {
+            let lua = Lua::new();
+            let mut link = lua.create_function(|_, ()| Ok(())).unwrap();
+            for _ in 0..16 {
+                link = lua.create_function(move |_, ()| Ok(link.clone())).unwrap();
+            }
+            drop(link);
+            let before = lua.inner.vm.borrow().heap.epoch;
+            if host {
+                lua.set_memory_limit(lua.used_memory()).unwrap();
+                assert!(lua.create_string([0; 8192]).is_err());
+            } else {
+                assert!(lua.inner.vm.borrow_mut().emergency_collection(None));
+            }
+            assert_eq!(lua.inner.vm.borrow().heap.epoch - before, 2);
+        }
+    }
+
     fn inventory(lua: &Lua) {
         let vm = lua.inner.vm.borrow();
         let mut bytes = vm.resume_chain.capacity() * size_of::<u32>()
@@ -6103,7 +6358,43 @@ mod frame_tests {
                 + s.open_upvals.capacity() * size_of::<(usize, UpvalRef)>();
         }
         assert_eq!(vm.heap.mem.thread_bytes, bytes);
-        assert!(vm.heap.mem.used >= bytes);
+        bytes += (vm.unwinding.capacity()
+            + vm.saved
+                .iter()
+                .map(|s| s.unwinding.capacity())
+                .sum::<usize>())
+            * size_of::<RtError>();
+        bytes += vm.heap.inventory()
+            + vm.free_ids.capacity() * size_of::<u32>()
+            + vm.info.capacity() * size_of::<crate::coro::Info>()
+            + vm.saved.capacity() * size_of::<crate::coro::Saved>()
+            + vm.roots.capacity() * size_of::<Option<Value>>()
+            + vm.free_roots.capacity() * size_of::<u32>()
+            + vm.roots.iter().flatten().count()
+                * (size_of::<crate::api::Root>() + 2 * size_of::<usize>())
+            + (vm.events.capacity() + vm.arith_events.capacity()) * size_of::<StrRef>()
+            + vm.host_floors.capacity() * size_of::<(u32, usize)>()
+            + vm.helpers.capacity() * size_of::<Option<Value>>()
+            + vm.registry.capacity() * size_of::<Value>();
+        for c in vm
+            .conts
+            .iter()
+            .chain(vm.saved.iter().flat_map(|s| &s.conts))
+        {
+            bytes += c.owned();
+        }
+        assert_eq!(vm.heap.mem.total(), bytes);
+    }
+
+    #[test]
+    fn message_retries_after_collection() {
+        let mut vm = Vm::new().unwrap();
+        vm.heap.new_table(8192, 0).unwrap();
+        vm.heap.mem.limit = vm.heap.mem.total();
+        let Value::Str(s) = vm.error_value_of(&RtError::msg("x".repeat(512))) else {
+            panic!()
+        };
+        assert_eq!(vm.heap.bytes(s).len(), 512);
     }
 
     #[test]
@@ -6117,6 +6408,7 @@ mod frame_tests {
             .unwrap();
         lua.globals().set("check", check).unwrap();
         for script in [
+            "('x'):gsub('x', function() check() return 'y' end)",
             "function deep(n)
                  if n == 0 then check() return end
                  deep(n-1)
@@ -6162,6 +6454,11 @@ mod frame_tests {
             "co = coroutine.create(wait)
              assert(coroutine.resume(co, 128))
              co = nil",
+            "local t, mt = {}, {__mode = 'k'}
+             for i = 1, 256 do t[i] = setmetatable({[t] = i}, mt) end
+             collectgarbage()
+             check()
+             assert(t[256][t] == 256)",
             "local done = false
              setmetatable({}, {__gc = function() deep(256) done = true end})
              collectgarbage()

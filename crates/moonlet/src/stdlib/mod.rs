@@ -235,8 +235,7 @@ pub(crate) fn load_chunk_with_room(
 ) -> Result<Value, LoadError> {
     match load_chunk(vm, source, name, env) {
         // Outside a call there is nothing to pay.
-        Err(LoadError::Memory) if vm.host_depth == 0 || vm.pay_for_emergency_collection() => {
-            vm.collect_from(call_end);
+        Err(LoadError::Memory) if vm.emergency_collection(call_end) => {
             load_chunk(vm, source, name, env)
         }
         other => other,

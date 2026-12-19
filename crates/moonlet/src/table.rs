@@ -119,7 +119,8 @@ pub(crate) struct Table {
     /// Free nodes are looked for below this one.
     last_free: u32,
     pub meta: Option<TableRef>,
-    /// Bumped whenever entries move to other positions, so the collector
+    /// Low bits track collector registrations. The remaining bits are
+    /// bumped whenever entries move to other positions, so the collector
     /// knows when a table it traces in parts must be traced again.
     pub(crate) moves: u32,
 }
@@ -150,6 +151,10 @@ fn short_hash(s: StrRef, seed: u64) -> u64 {
 }
 
 impl Table {
+    pub(crate) const WEAK: u32 = 1;
+    pub(crate) const FINALIZER: u32 = 2;
+
+    #[inline]
     pub(crate) fn with_capacity(
         narr: usize,
         nhash: usize,
@@ -158,9 +163,15 @@ impl Table {
         let nodes = if nhash == 0 {
             0
         } else {
-            nhash.next_power_of_two()
+            nhash.checked_next_power_of_two().ok_or(MemoryError)?
         };
-        mem.charge(narr * size_of::<Value>() + nodes * size_of::<Node>())?;
+        if nodes > u32::MAX as usize || narr > u32::MAX as usize {
+            return Err(MemoryError);
+        }
+        let array = std::alloc::Layout::array::<Value>(narr).map_err(|_| MemoryError)?;
+        let hash = std::alloc::Layout::array::<Node>(nodes).map_err(|_| MemoryError)?;
+        let bytes = array.size() + hash.size();
+        mem.charge(bytes)?;
         // An array part of `narr` slots, as C Lua makes it: what `#` and
         // `table.unpack` see when a constructor lists nils depends on it.
         let mut arr = Vec::with_capacity(narr);
@@ -640,7 +651,7 @@ impl Table {
                 }
             }
         }
-        self.moves = self.moves.wrapping_add(1);
+        self.moves = self.moves.wrapping_add(4);
         Ok(())
     }
 
@@ -730,14 +741,15 @@ impl Table {
             self.arr.capacity()
         };
         mem.resize(self.arr.capacity(), arr_cap, size_of::<Value>())?;
-        if let Err(e) = mem.resize(self.nodes.len(), new_nodes, size_of::<Node>()) {
+        // Both capacities are live until the old keys have moved.
+        if let Err(e) = mem.charge(new_nodes.saturating_mul(size_of::<Node>())) {
             mem.resize(arr_cap, self.arr.capacity(), size_of::<Value>())
                 .ok();
             return Err(e.into());
         }
         // Rebuild: the new hash part, then every live entry moved in.
         crate::cov::hit_str("table: rehash");
-        self.moves = self.moves.wrapping_add(1);
+        self.moves = self.moves.wrapping_add(4);
         let old = std::mem::replace(&mut self.nodes, vec![EMPTY; new_nodes].into_boxed_slice());
         self.used = 0;
         self.last_free = new_nodes as u32;
@@ -773,6 +785,7 @@ impl Table {
                 self.arr[(k - 1) as usize] = node.val;
             }
         }
+        mem.release(size_of_val(&*old));
         Ok(())
     }
 

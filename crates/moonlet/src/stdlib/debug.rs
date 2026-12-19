@@ -133,7 +133,7 @@ fn setmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         _ => return Err(vm.type_error(&a, 1, "nil or table")),
     };
     let v = vm.arg(&a, 0);
-    vm.set_metatable(v, mt);
+    vm.set_metatable(v, mt)?;
     vm.ret(&a, &[v])
 }
 
@@ -537,7 +537,7 @@ mod inspect {
                 let mode = vm.new_string(b"__mode")?;
                 let k = vm.new_string(b"k")?;
                 vm.raw_set(t, mode, k)?;
-                vm.set_metatable(Value::Table(t), Some(t));
+                vm.set_metatable(Value::Table(t), Some(t))?;
                 let key = vm.new_string(b"_HOOKKEY")?;
                 vm.raw_set(registry, key, Value::Table(t))?;
                 t

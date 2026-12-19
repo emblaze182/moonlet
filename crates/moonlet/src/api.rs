@@ -16,7 +16,7 @@ pub(crate) type HostFn = dyn Fn(&Lua, MultiValue) -> Result<MultiValue>;
 pub(crate) struct Inner {
     pub vm: RefCell<Vm>,
     /// Root slots of dropped handles, to free at the next chance.
-    pub released: Rc<RefCell<Vec<u32>>>,
+    pub released: RefCell<Vec<u32>>,
     /// Bytes of buffers dropped while the state was in use, to stop
     /// counting at the next chance.
     pub freed: Cell<usize>,
@@ -308,23 +308,27 @@ pub struct String {
 #[derive(Clone)]
 enum Bytes {
     Inline(u8, [u8; 7]),
-    Shared(Rc<[u8]>),
+    Shared(Rc<[u8]>, u32),
 }
+// The slot beside the Rc avoids a second allocation on export. It fits
+// in Value's existing space even though String needs a third word.
 // The sizes with 64-bit pointers; with 32-bit ones they are smaller.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<String>() == 16 && size_of::<Value>() == 24);
+const _: () = assert!(size_of::<String>() == 24 && size_of::<Value>() == 24);
 
 impl String {
     /// The host's copy of a string of the state.
-    fn of(s: &LuaStr) -> String {
+    #[inline]
+    fn of(slot: u32, s: &LuaStr) -> String {
         match s.shared() {
             Some(rc) => String {
-                bytes: Bytes::Shared(rc.clone()),
+                bytes: Bytes::Shared(rc.clone(), slot),
             },
             None => String::copy(s.bytes()),
         }
     }
 
+    #[inline]
     fn copy(bytes: &[u8]) -> String {
         let mut inline = [0; 7];
         let bytes = match inline.get_mut(..bytes.len()) {
@@ -332,7 +336,7 @@ impl String {
                 to.copy_from_slice(bytes);
                 Bytes::Inline(bytes.len() as u8, inline)
             }
-            None => Bytes::Shared(Rc::from(bytes)),
+            None => Bytes::Shared(Rc::from(bytes), u32::MAX),
         };
         String { bytes }
     }
@@ -341,7 +345,7 @@ impl String {
     pub fn as_bytes(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Inline(len, bytes) => bytes.get(..usize::from(*len)).unwrap_or_default(),
-            Bytes::Shared(bytes) => bytes,
+            Bytes::Shared(s, _) => s,
         }
     }
 
@@ -396,7 +400,6 @@ impl PartialEq<&str> for String {
 /// A root slot: keeps a table or function alive while the host holds it.
 pub(crate) struct Root {
     lua: Weak<Inner>,
-    released: Weak<RefCell<Vec<u32>>>,
     slot: u32,
     /// The object in the slot: alive while the root is, so no other
     /// object has its reference meanwhile.
@@ -421,12 +424,17 @@ fn same_object(a: &Rc<Root>, b: &Rc<Root>) -> bool {
     }
 }
 
+const ROOT_BYTES: usize = size_of::<Root>() + 2 * size_of::<usize>();
+
 impl Drop for Root {
     fn drop(&mut self) {
-        // Never borrows the state, so it is safe at any time.
-        if let Some(released) = self.released.upgrade()
-            && let Ok(mut list) = released.try_borrow_mut()
-        {
+        let Some(inner) = self.lua.upgrade() else {
+            return;
+        };
+        if let Ok(mut vm) = inner.vm.try_borrow_mut() {
+            release_root(&mut vm, self.slot);
+        } else if let Ok(mut list) = inner.released.try_borrow_mut() {
+            // A finalizer or the collector can drop a host closure holding handles.
             list.push(self.slot);
         }
     }
@@ -589,6 +597,7 @@ impl Buffer {
     /// Room for `needed` bytes: twice the capacity if the limit allows,
     /// else just what is needed.
     fn grow(&mut self, vm: &mut Vm, needed: usize) -> Result<()> {
+        vm.check_gc();
         let doubled = self.bytes.capacity().saturating_mul(2).max(64);
         let target = if doubled > needed && vm.heap.mem.charge(doubled - self.counted).is_ok() {
             doubled
@@ -650,8 +659,9 @@ impl Buffer {
         let inner = self.state()?;
         let mut vm = inner.vm()?;
         let bytes = &self.bytes;
+        vm.check_gc();
         let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
-        let out = String::of(vm.heap.str(s));
+        let out = String::of(s.idx, vm.heap.str(s));
         self.bytes.clear();
         Ok(out)
     }
@@ -693,17 +703,39 @@ fn busy() -> Error {
     Error::StateUnavailable("the state is in use (called from inside one of its own operations)")
 }
 
+impl Vm {
+    fn keep_helper(&mut self, which: usize, v: V) {
+        let before = self.helpers.capacity();
+        if self.helpers.len() <= which {
+            self.helpers.resize(which + 1, None);
+        }
+        self.helpers[which] = Some(v);
+        self.heap.mem.reserved += (self.helpers.capacity() - before) * size_of::<Option<V>>();
+        self.keep_values(|out| out.push(v));
+    }
+}
+
 impl Inner {
     fn vm(&self) -> Result<std::cell::RefMut<'_, Vm>> {
         self.vm.try_borrow_mut().map_err(|_| busy())
     }
 }
 
-/// Stops counting the buffers dropped while the state was in use.
-fn release_buffers(vm: &mut Vm, inner: &Inner) {
-    let bytes = inner.freed.replace(0);
-    if bytes > 0 {
-        vm.heap.mem.release(bytes);
+impl Vm {
+    /// A callback dropped during a sweep cannot borrow the VM. Its
+    /// handles were roots of this cycle, so their objects need another.
+    pub(crate) fn release_dropped(&mut self) -> bool {
+        let Some(inner) = self.host.upgrade() else {
+            return false;
+        };
+        self.heap.mem.release(inner.freed.replace(0));
+        if inner.released.borrow().is_empty() {
+            return false;
+        }
+        for slot in inner.released.take() {
+            release_root(self, slot);
+        }
+        true
     }
 }
 
@@ -727,6 +759,7 @@ fn charge(vm: &mut Vm, steps: u64) -> Result<()> {
 /// Runs `f`; if the memory limit stops it, collects garbage and runs it
 /// once more, as the engine does for its own instructions. The collection
 /// costs steps as an explicit one does.
+#[inline(always)]
 fn with_room<T>(
     vm: &mut Vm,
     mut f: impl FnMut(&mut Vm) -> std::result::Result<T, MemoryError>,
@@ -734,44 +767,87 @@ fn with_room<T>(
     if let Ok(v) = f(vm) {
         return Ok(v);
     }
-    charge(
-        vm,
-        (vm.heap.mem.total() / crate::stdlib::BYTES_PER_STEP) as u64,
-    )?;
-    vm.collect();
+    collect_for_host(vm)?;
     f(vm).map_err(|_| memory_error())
 }
 
-/// Frees the root slots of dropped handles.
-fn release_roots(vm: &mut Vm, released: &RefCell<Vec<u32>>) {
-    if let Ok(mut list) = released.try_borrow_mut() {
-        for slot in list.drain(..) {
-            if let Some(r) = vm.roots.get_mut(slot as usize) {
-                *r = None;
-                vm.free_roots.push(slot);
-            }
+#[cold]
+fn collect_for_host(vm: &mut Vm) -> Result<()> {
+    for _ in 0..2 {
+        charge(
+            vm,
+            (vm.heap.mem.total() / crate::stdlib::BYTES_PER_STEP) as u64,
+        )?;
+        if !vm.collect_from(None) {
+            break;
         }
     }
+    Ok(())
+}
+
+#[inline]
+fn release_root(vm: &mut Vm, slot: u32) {
+    if slot as usize >= vm.roots.len() {
+        return;
+    }
+    vm.heap.mem.release(ROOT_BYTES);
+    if vm.roots.capacity() > 16 && vm.free_roots.len() + 1 == vm.roots.len() {
+        vm.heap.mem.reserved -= vm.free_roots.capacity() * size_of::<u32>()
+            + vm.roots.capacity() * size_of::<Option<V>>();
+        vm.free_roots = Vec::new();
+        vm.roots = Vec::new();
+        return;
+    }
+    if slot as usize + 1 == vm.roots.len() {
+        vm.roots.pop();
+        return;
+    }
+    vm.roots[slot as usize] = None;
+    let before = vm.free_roots.capacity();
+    vm.free_roots.push(slot);
+    vm.heap.mem.reserved += (vm.free_roots.capacity() - before) * size_of::<u32>();
 }
 
 impl Lua {
+    /// Keep room for the handle while making its object. A collection
+    /// between making the object and rooting it would lose the object.
+    #[inline(always)]
+    fn create_root(
+        &self,
+        mut make: impl FnMut(&mut Vm) -> std::result::Result<V, MemoryError>,
+    ) -> Result<Rc<Root>> {
+        let mut vm = self.inner.vm()?;
+        vm.check_gc();
+        let v = with_room(&mut vm, |vm| {
+            let mut need = ROOT_BYTES;
+            if vm.free_roots.is_empty() && vm.roots.len() == vm.roots.capacity() {
+                need += vm.roots.len().max(4) * size_of::<Option<V>>();
+            }
+            vm.heap.mem.charge(need)?;
+            let result = make(vm);
+            vm.heap.mem.release(need);
+            result
+        })?;
+        Ok(self.root(&mut vm, v))
+    }
+
+    #[inline]
     fn root(&self, vm: &mut Vm, v: V) -> Rc<Root> {
-        if vm.free_roots.is_empty() {
-            release_roots(vm, &self.inner.released);
-        }
         let slot = match vm.free_roots.pop() {
             Some(slot) => {
                 vm.roots[slot as usize] = Some(v);
                 slot
             }
             None => {
+                let before = vm.roots.capacity();
                 vm.roots.push(Some(v));
+                vm.heap.mem.reserved += (vm.roots.capacity() - before) * size_of::<Option<V>>();
                 (vm.roots.len() - 1) as u32
             }
         };
+        vm.heap.mem.used += ROOT_BYTES;
         Rc::new(Root {
             lua: Rc::downgrade(&self.inner),
-            released: Rc::downgrade(&self.inner.released),
             slot,
             obj: v,
         })
@@ -784,7 +860,7 @@ impl Lua {
             V::Bool(b) => Value::Boolean(b),
             V::Int(i) => Value::Integer(i),
             V::Float(f) => Value::Number(f),
-            V::Str(s) => Value::String(String::of(vm.heap.str(s))),
+            V::Str(s) => Value::String(String::of(s.idx, vm.heap.str(s))),
             V::Table(_) => Value::Table(Table {
                 root: self.root(vm, v),
             }),
@@ -797,18 +873,45 @@ impl Lua {
         }
     }
 
+    #[inline]
     fn rooted(&self, vm: &Vm, root: &Root) -> Result<V> {
-        if !Weak::ptr_eq(&root.lua, &Rc::downgrade(&self.inner)) {
+        if root.lua.as_ptr() != Rc::as_ptr(&self.inner) {
             return Err(Error::StateUnavailable("a value of another Lua state"));
         }
-        vm.roots
-            .get(root.slot as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::StateUnavailable("a released value"))
+        // Only the last owner's drop can release this slot.
+        debug_assert!(vm.roots[root.slot as usize].is_some());
+        Ok(root.obj)
+    }
+
+    /// Reimport both values on retry. An inline string has no root
+    /// between the failed store and the second attempt.
+    #[inline(always)]
+    fn store(
+        &self,
+        vm: &mut Vm,
+        t: crate::value::TableRef,
+        key: &Value,
+        value: &Value,
+    ) -> Result<()> {
+        if matches!(key, Value::String(_)) || matches!(value, Value::String(_)) {
+            vm.check_gc();
+        }
+        let k = self.engine_value(vm, key)?;
+        let v = self.engine_value(vm, value)?;
+        match vm.raw_set(t, k, v) {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(*e.0, Raised::Memory) => {
+                collect_for_host(vm)?;
+                let k = self.engine_value(vm, key)?;
+                let v = self.engine_value(vm, value)?;
+                vm.raw_set(t, k, v).map_err(|e| to_error(vm, e))
+            }
+            Err(e) => Err(to_error(vm, e)),
+        }
     }
 
     /// The engine's value for a host value.
+    #[inline]
     pub(crate) fn engine_value(&self, vm: &mut Vm, v: &Value) -> Result<V> {
         Ok(match v {
             Value::Nil => V::Nil,
@@ -817,7 +920,7 @@ impl Lua {
             Value::Number(f) => V::Float(*f),
             Value::String(s) => V::Str(
                 match &s.bytes {
-                    Bytes::Shared(rc) => vm.heap.new_str_rc(rc.clone()),
+                    Bytes::Shared(s, slot) => vm.heap.host_string(*slot, s),
                     Bytes::Inline(..) => vm.heap.new_str(s.as_bytes()),
                 }
                 .map_err(|_| memory_error())?,
@@ -868,12 +971,14 @@ impl Lua {
     pub fn new_with(libs: StdLib, _options: LuaOptions) -> Result<Lua> {
         let mut vm = Vm::new().map_err(|_| memory_error())?;
         crate::stdlib::open(&mut vm, libs).map_err(|e| to_error(&mut vm, e))?;
-        let released = Rc::new(RefCell::new(Vec::new()));
         Ok(Lua {
-            inner: Rc::new(Inner {
-                vm: RefCell::new(vm),
-                released,
-                freed: Cell::new(0),
+            inner: Rc::new_cyclic(|host| {
+                vm.host = host.clone();
+                Inner {
+                    vm: RefCell::new(vm),
+                    released: RefCell::new(Vec::new()),
+                    freed: Cell::new(0),
+                }
             }),
         })
     }
@@ -916,7 +1021,6 @@ impl Lua {
                 return Table {
                     root: Rc::new(Root {
                         lua: Weak::new(),
-                        released: Weak::new(),
                         slot: u32::MAX,
                         obj: V::Nil,
                     }),
@@ -930,31 +1034,28 @@ impl Lua {
     }
 
     /// A string with these bytes.
+    #[inline(always)]
     pub fn create_string(&self, bytes: impl AsRef<[u8]>) -> Result<String> {
         let mut vm = self.inner.vm()?;
-        let s = vm
-            .heap
-            .new_str(bytes.as_ref())
-            .map_err(|_| memory_error())?;
-        Ok(String::of(vm.heap.str(s)))
+        let bytes = bytes.as_ref();
+        vm.check_gc();
+        let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
+        Ok(String::of(s.idx, vm.heap.str(s)))
     }
 
     /// An empty table.
+    #[inline]
     pub fn create_table(&self) -> Result<Table> {
-        let mut vm = self.inner.vm()?;
-        let t = vm.heap.new_table(0, 0).map_err(|_| memory_error())?;
         Ok(Table {
-            root: self.root(&mut vm, V::Table(t)),
+            root: self.create_root(|vm| vm.heap.new_table(0, 0).map(V::Table))?,
         })
     }
 
     /// A new table with room for `narr` items in its array part and
     /// `nrec` other entries.
     pub fn create_table_with_capacity(&self, narr: usize, nrec: usize) -> Result<Table> {
-        let mut vm = self.inner.vm()?;
-        let t = vm.heap.new_table(narr, nrec).map_err(|_| memory_error())?;
         Ok(Table {
-            root: self.root(&mut vm, V::Table(t)),
+            root: self.create_root(|vm| vm.heap.new_table(narr, nrec).map(V::Table))?,
         })
     }
 
@@ -990,23 +1091,31 @@ impl Lua {
         R: IntoLuaMulti,
         F: Fn(&Lua, A) -> Result<R> + 'static,
     {
-        let wrapped: Rc<HostFn> = Rc::new(move |lua: &Lua, args: MultiValue| {
+        let callback = move |lua: &Lua, args: MultiValue| {
             let args = A::from_lua_args(args, lua)?;
             f(lua, args)?.into_lua_multi(lua)
-        });
-        let mut vm = self.inner.vm()?;
-        let n = vm
-            .heap
-            .new_native(Native {
-                kind: NativeKind::Host(wrapped),
-                upvals: Box::new([]),
-                shown: 0,
-                name: std::borrow::Cow::Borrowed("?"),
-            })
-            .map_err(|_| memory_error())?;
-        Ok(Function {
-            root: self.root(&mut vm, V::Native(n)),
-        })
+        };
+        let bytes = Native::callback_bytes(&callback);
+        let mut callback = Some(callback);
+        let mut wrapped = None;
+        let root = self.create_root(|vm| {
+            vm.heap.mem.charge(bytes)?;
+            if let Some(f) = callback.take() {
+                wrapped = Some(Rc::new(f) as Rc<HostFn>);
+            }
+            vm.heap
+                .insert_native(
+                    Native {
+                        kind: NativeKind::Host(wrapped.clone().ok_or(MemoryError)?),
+                        upvals: Box::new([]),
+                        shown: 0,
+                        name: std::borrow::Cow::Borrowed("?"),
+                    },
+                    bytes,
+                )
+                .map(V::Native)
+        })?;
+        Ok(Function { root })
     }
 
     /// A chunk of Lua source to load.
@@ -1040,7 +1149,7 @@ impl Lua {
         self.inner
             .vm()
             .map(|mut vm| {
-                release_buffers(&mut vm, &self.inner);
+                vm.release_dropped();
                 vm.heap.mem.total()
             })
             .unwrap_or(0)
@@ -1140,12 +1249,10 @@ impl Lua {
     /// Outside a pausable call (or coroutine) it is an error, as
     /// `coroutine.yield` is.
     pub fn yield_function(&self) -> Result<Function> {
-        let mut vm = self.inner.vm()?;
-        let f = vm
-            .builtin_named(std::borrow::Cow::Borrowed("yield"), crate::coro::yield_)
-            .map_err(|_| memory_error())?;
         Ok(Function {
-            root: self.root(&mut vm, f),
+            root: self.create_root(|vm| {
+                vm.builtin_named(std::borrow::Cow::Borrowed("yield"), crate::coro::yield_)
+            })?,
         })
     }
 
@@ -1168,10 +1275,7 @@ impl Lua {
     /// A full garbage collection.
     pub fn gc_collect(&self) -> Result<()> {
         let mut vm = self.inner.vm()?;
-        release_roots(&mut vm, &self.inner.released);
         vm.collect();
-        // Buffers the collection freed (held by host functions).
-        release_buffers(&mut vm, &self.inner);
         Ok(())
     }
 
@@ -1212,18 +1316,6 @@ impl Lua {
 
     /// Calls `f` with `args` and returns its results.
     pub(crate) fn call_raw(&self, f: &Root, args: MultiValue) -> Result<MultiValue> {
-        let mut vm = self.inner.vm()?;
-        let fv = self.rooted(&vm, f)?;
-        let mut argv = Vec::with_capacity(args.len());
-        for a in args.iter() {
-            argv.push(self.engine_value(&mut vm, a)?);
-        }
-        drop(vm);
-        self.call_internal(fv, &argv)
-    }
-
-    /// Runs a call to completion, making the host calls it asks for.
-    fn call_internal(&self, f: V, args: &[V]) -> Result<MultiValue> {
         self.call_with(|vm| {
             // close stops registration immediately. Its callbacks may
             // still enter Lua until the outermost call returns.
@@ -1232,7 +1324,19 @@ impl Lua {
                     "the state is closed",
                 )));
             }
-            vm.start_call(f, args)
+            let fv = self.rooted(vm, f).map_err(RtError::host)?;
+            vm.check_gc();
+            let at = vm.or_collect(None, |vm| {
+                let at = vm.prepare_call(args.len())?;
+                for (i, arg) in args.iter().enumerate() {
+                    vm.stack[at + 2 + i] = self.engine_value(vm, arg).map_err(|e| match e {
+                        Error::MemoryError(_) => RtError::memory(),
+                        other => RtError::host(other),
+                    })?;
+                }
+                Ok(at)
+            })?;
+            vm.start_call(at, fv, args.len())
         })
     }
 
@@ -1267,8 +1371,7 @@ impl Lua {
             // Long strings the host read through between calls are not the
             // script's to pay for.
             vm.heap.strings.work.set(0);
-            release_roots(&mut vm, &self.inner.released);
-            release_buffers(&mut vm, &self.inner);
+            vm.release_dropped();
         } else if vm.guard.is_some_and(|g| g.exhausted()) {
             return Err(Error::RuntimeError("C stack overflow".into()));
         }
@@ -1457,6 +1560,7 @@ impl Chunk<'_> {
             None => std::string::String::from_utf8_lossy(&self.source).into_owned(),
         };
         let mut vm = self.lua.inner.vm()?;
+        vm.check_gc();
         let env = match &self.env {
             Some(t) => Some(self.lua.rooted(&vm, &t.root)?),
             None => None,
@@ -1521,28 +1625,19 @@ impl Function {
     pub fn start(&self, args: impl IntoLuaMulti) -> Result<Call> {
         let lua = self.lua()?;
         let args = args.into_lua_multi(&lua)?;
-        let mut vm = lua.inner.vm()?;
-        let f = lua.rooted(&vm, &self.root)?;
-        let co = match vm.new_coroutine(f) {
-            Ok(co) => co,
-            Err(e) => return Err(to_error(&mut vm, e)),
-        };
-        let wrapper = vm
-            .heap
-            .new_native(Native {
-                kind: NativeKind::Builtin(crate::coro::wrapped),
-                upvals: Box::new([V::Thread(co)]),
-                shown: 0,
-                name: std::borrow::Cow::Borrowed("call"),
-            })
-            .map_err(|_| memory_error())?;
-        let thread = Thread {
-            root: lua.root(&mut vm, V::Thread(co)),
-        };
+        let thread = lua.create_thread(self.clone())?;
         let wrapper = Function {
-            root: lua.root(&mut vm, V::Native(wrapper)),
+            root: lua.create_root(|vm| {
+                vm.heap
+                    .new_native(Native {
+                        kind: NativeKind::Builtin(crate::coro::wrapped),
+                        upvals: Box::new([thread.root.obj]),
+                        shown: 0,
+                        name: std::borrow::Cow::Borrowed("call"),
+                    })
+                    .map(V::Native)
+            })?,
         };
-        drop(vm);
         Ok(Call {
             lua,
             wrapper,
@@ -1683,6 +1778,9 @@ impl Table {
         let v = {
             let mut vm = lua.inner.vm()?;
             let t = lua.rooted(&vm, &self.root)?;
+            if matches!(key, Value::String(_)) {
+                vm.check_gc();
+            }
             let k = lua.engine_value(&mut vm, &key)?;
             match (t, vm.metatable(t)) {
                 (V::Table(tr), None) => {
@@ -1713,9 +1811,7 @@ impl Table {
             let t = lua.rooted(&vm, &self.root)?;
             match (t, vm.metatable(t)) {
                 (V::Table(tr), None) => {
-                    let k = lua.engine_value(&mut vm, &key)?;
-                    let v = lua.engine_value(&mut vm, &value)?;
-                    vm.raw_set(tr, k, v).map_err(|e| to_error(&mut vm, e))?;
+                    lua.store(&mut vm, tr, &key, &value)?;
                     true
                 }
                 _ => false,
@@ -1735,6 +1831,9 @@ impl Table {
         let v = {
             let mut vm = lua.inner.vm()?;
             let t = lua.rooted(&vm, &self.root)?;
+            if matches!(key, Value::String(_)) {
+                vm.check_gc();
+            }
             let k = lua.engine_value(&mut vm, &key)?;
             let V::Table(tr) = t else {
                 return Err(Error::runtime("not a table"));
@@ -1752,12 +1851,10 @@ impl Table {
         let value = value.into_lua(&lua)?;
         let mut vm = lua.inner.vm()?;
         let t = lua.rooted(&vm, &self.root)?;
-        let k = lua.engine_value(&mut vm, &key)?;
-        let v = lua.engine_value(&mut vm, &value)?;
         let V::Table(tr) = t else {
             return Err(Error::runtime("not a table"));
         };
-        vm.raw_set(tr, k, v).map_err(|e| to_error(&mut vm, e))
+        lua.store(&mut vm, tr, &key, &value)
     }
 
     /// The table's metatable, read raw as C Lua's `lua_getmetatable`
@@ -1800,8 +1897,8 @@ impl Table {
                 _ => return Err(Error::runtime("not a table")),
             },
         };
-        vm.set_metatable(V::Table(t), mt);
-        Ok(())
+        vm.set_metatable(V::Table(t), mt)
+            .map_err(|e| to_error(&mut vm, e))
     }
 
     /// `#t`, with `__len`.
@@ -2016,11 +2113,7 @@ impl Lua {
                     })
                     .map_err(|_| memory_error())?;
                 let v = V::Native(n);
-                if vm.helpers.len() <= WHICH {
-                    vm.helpers.resize(WHICH + 1, None);
-                }
-                vm.helpers[WHICH] = Some(v);
-                vm.registry.push(v);
+                vm.keep_helper(WHICH, v);
                 v
             }
         };
@@ -2032,14 +2125,9 @@ impl Lua {
     /// A coroutine that will run `f`, as `coroutine.create` makes one; the
     /// host runs it with `Thread::resume`.
     pub fn create_thread(&self, f: Function) -> Result<Thread> {
-        let mut vm = self.inner.vm()?;
-        let fv = self.rooted(&vm, &f.root)?;
-        let co = match vm.new_coroutine(fv) {
-            Ok(co) => co,
-            Err(e) => return Err(to_error(&mut vm, e)),
-        };
+        let fv = self.rooted(&*self.inner.vm()?, &f.root)?;
         Ok(Thread {
-            root: self.root(&mut vm, V::Thread(co)),
+            root: self.create_root(|vm| vm.new_coroutine(fv).map(V::Thread))?,
         })
     }
 
@@ -2057,11 +2145,7 @@ impl Lua {
         let f: Function = self.load(source).set_name("=helper").eval()?;
         let mut vm = self.inner.vm()?;
         let v = self.rooted(&vm, &f.root)?;
-        if vm.helpers.len() <= which {
-            vm.helpers.resize(which + 1, None);
-        }
-        vm.helpers[which] = Some(v);
-        vm.registry.push(v);
+        vm.keep_helper(which, v);
         Ok(f)
     }
 }
@@ -2203,6 +2287,7 @@ macro_rules! float_conversions {
 float_conversions!(f32, f64);
 
 impl IntoLua for &str {
+    #[inline(always)]
     fn into_lua(self, lua: &Lua) -> Result<Value> {
         Ok(Value::String(lua.create_string(self)?))
     }

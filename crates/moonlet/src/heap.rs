@@ -23,7 +23,10 @@ pub(crate) struct Mem {
     /// The part of `used` to check against the thread inventory.
     #[cfg(test)]
     pub thread_bytes: usize,
-    /// Bytes of arena slots that hold no object: allocated, not in use.
+    /// In tests, refuse exactly the nth nonempty charge.
+    #[cfg(test)]
+    pub refuse: usize,
+    /// Spare arena slots and the actual storage of bookkeeping lists.
     pub reserved: usize,
     /// The most `used + reserved` may be.
     pub limit: usize,
@@ -35,22 +38,37 @@ impl Mem {
     /// All the bytes held: what the limit bounds.
     #[inline]
     pub(crate) fn total(&self) -> usize {
-        self.used.saturating_add(self.reserved)
+        self.used + self.reserved
     }
 
     /// Counts `bytes` more, if the limit allows.
     #[inline]
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), MemoryError> {
-        if self.total().saturating_add(bytes) > self.limit {
+        #[cfg(test)]
+        if bytes != 0 && self.refuse > 0 {
+            self.refuse -= 1;
+            if self.refuse == 0 {
+                return Err(MemoryError);
+            }
+        }
+        if self
+            .total()
+            .checked_add(bytes)
+            .is_none_or(|n| n > self.limit)
+        {
             return Err(MemoryError);
         }
         self.used += bytes;
         Ok(())
     }
 
-    /// Counts new free arena slots, if the limit allows.
-    fn reserve(&mut self, bytes: usize) -> Result<(), MemoryError> {
-        if self.total().saturating_add(bytes) > self.limit {
+    /// Checks storage for arena slots and bookkeeping before growth.
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<(), MemoryError> {
+        if self
+            .total()
+            .checked_add(bytes)
+            .is_none_or(|n| n > self.limit)
+        {
             return Err(MemoryError);
         }
         self.reserved += bytes;
@@ -76,14 +94,14 @@ impl Mem {
 
     /// An object takes a free slot.
     #[inline]
-    fn take(&mut self, bytes: usize) {
+    pub(crate) fn take(&mut self, bytes: usize) {
         self.reserved = self.reserved.saturating_sub(bytes);
         self.used += bytes;
     }
 
     /// An object leaves its slot.
     #[inline]
-    fn give_back(&mut self, bytes: usize) {
+    pub(crate) fn give_back(&mut self, bytes: usize) {
         debug_assert!(self.used >= bytes);
         self.used = self.used.saturating_sub(bytes);
         self.reserved += bytes;
@@ -115,13 +133,14 @@ impl Mem {
 
 struct Slot<T> {
     generation: u32,
-    obj: Option<T>,
+    // A vacant slot links to the next one, last freed first.
+    obj: Result<T, u32>,
 }
 
 /// Objects of one kind, in slots reused after they are freed.
 pub(crate) struct Arena<T> {
     slots: Vec<Slot<T>>,
-    free: Vec<u32>,
+    free: u32,
     /// During a sweep, the slots below this one are done.
     swept: u32,
     /// For the strings' arena: bytes of long strings read through since
@@ -144,13 +163,12 @@ impl<T> Arena<T> {
         self.work.set(self.work.get().saturating_add(bytes));
     }
 
-    /// The bytes of a slot: the slot, its place in the free list, its mark.
-    const SLOT: usize = size_of::<Slot<T>>() + size_of::<u32>() + 1;
+    const SLOT: usize = size_of::<Slot<T>>();
 
     fn new() -> Self {
         Arena {
             slots: Vec::new(),
-            free: Vec::new(),
+            free: NONE,
             swept: 0,
             work: std::cell::Cell::new(0),
         }
@@ -158,24 +176,43 @@ impl<T> Arena<T> {
 
     /// Stores `obj`, counting the arena's own growth; returns index and
     /// generation.
-    fn insert(&mut self, obj: T, mem: &mut Mem) -> Result<(u32, u32), MemoryError> {
-        if let Some(idx) = self.free.pop() {
+    #[inline]
+    fn insert(
+        &mut self,
+        obj: T,
+        mem: &mut Mem,
+        marks: &mut Vec<bool>,
+    ) -> Result<(u32, u32), MemoryError> {
+        let idx = self.free;
+        if idx != NONE {
             let slot = &mut self.slots[idx as usize];
-            slot.obj = Some(obj);
+            self.free = slot.obj.as_ref().err().copied().unwrap_or(NONE);
+            slot.obj = Ok(obj);
             mem.take(Self::SLOT);
             return Ok((idx, slot.generation));
         }
         if self.slots.len() == self.slots.capacity() {
             let before = self.slots.capacity();
             let after = (before * 2).max(16);
-            mem.reserve((after - before).saturating_mul(Self::SLOT))?;
-            self.slots.reserve_exact(after - before);
+            if after > u32::MAX as usize || after > isize::MAX as usize / Self::SLOT {
+                return Err(MemoryError);
+            }
+            let bytes = (after - before) * (Self::SLOT + 1);
+            mem.reserve(bytes)?;
+            if self.slots.try_reserve_exact(after - before).is_err() {
+                mem.reserved -= bytes;
+                return Err(MemoryError);
+            }
+            // Touch one mark per insertion. Initializing the whole next
+            // block here would pause a large state for millions of slots.
+            marks.reserve_exact(after - before);
         }
         mem.take(Self::SLOT);
+        marks.push(false);
         let idx = self.slots.len() as u32;
         self.slots.push(Slot {
             generation: 0,
-            obj: Some(obj),
+            obj: Ok(obj),
         });
         Ok((idx, 0))
     }
@@ -187,7 +224,7 @@ impl<T> Arena<T> {
         match self.slots.get(idx as usize) {
             Some(Slot {
                 generation: g,
-                obj: Some(obj),
+                obj: Ok(obj),
             }) => {
                 debug_assert_eq!(*g, generation, "stale reference");
                 let _ = (g, generation);
@@ -202,7 +239,7 @@ impl<T> Arena<T> {
         match self.slots.get_mut(idx as usize) {
             Some(Slot {
                 generation: g,
-                obj: Some(obj),
+                obj: Ok(obj),
             }) => {
                 debug_assert_eq!(*g, generation, "stale reference");
                 let _ = (g, generation);
@@ -214,13 +251,15 @@ impl<T> Arena<T> {
 
     /// The object at `idx`, whatever its generation; for the collector.
     fn at(&self, idx: u32) -> Option<&T> {
-        self.slots.get(idx as usize).and_then(|s| s.obj.as_ref())
+        self.slots
+            .get(idx as usize)
+            .and_then(|s| s.obj.as_ref().ok())
     }
 
     fn at_mut(&mut self, idx: u32) -> Option<&mut T> {
         self.slots
             .get_mut(idx as usize)
-            .and_then(|s| s.obj.as_mut())
+            .and_then(|s| s.obj.as_mut().ok())
     }
 
     /// Sweeps on from where the sweep is, a slot per unit of `budget`:
@@ -233,27 +272,23 @@ impl<T> Arena<T> {
         budget: &mut usize,
         mut freed: impl FnMut(u32, &T) -> usize,
     ) -> bool {
-        while let Some(slot) = self.slots.get_mut(self.swept as usize) {
-            if *budget == 0 {
-                return false;
+        let start = self.swept as usize;
+        let end = start.saturating_add(*budget).min(self.slots.len());
+        *budget -= end - start;
+        for (i, mark) in marks.iter_mut().enumerate().take(end).skip(start) {
+            if std::mem::take(mark) {
+                continue;
             }
-            *budget -= 1;
-            let i = self.swept as usize;
-            self.swept += 1;
-            match marks.get_mut(i) {
-                Some(mark) if *mark => *mark = false,
-                _ => {
-                    if let Some(obj) = slot.obj.take() {
-                        // What the object owned, then its slot.
-                        mem.release(freed(i as u32, &obj));
-                        mem.give_back(Self::SLOT);
-                        slot.generation = (slot.generation + 1) & 0x7fff_ffff;
-                        self.free.push(i as u32);
-                    }
-                }
-            }
+            let slot = &mut self.slots[i];
+            let Ok(obj) = &slot.obj else { continue };
+            mem.release(freed(i as u32, obj));
+            mem.give_back(Self::SLOT);
+            slot.generation = (slot.generation + 1) & 0x7fff_ffff;
+            slot.obj = Err(self.free);
+            self.free = i as u32;
         }
-        true
+        self.swept = end as u32;
+        end == self.slots.len()
     }
 }
 
@@ -262,16 +297,12 @@ impl<T> Arena<T> {
 /// still to come (the sweep then clears the mark). True when the collector
 /// must still trace what the object holds.
 #[inline]
-fn mark_new(marks: &mut Vec<bool>, swept: u32, idx: u32, phase: Phase) -> bool {
-    let i = idx as usize;
-    if marks.len() <= i {
-        marks.resize(i + 1, false);
+fn mark_new(marks: &mut [bool], swept: u32, idx: u32, phase: Phase) -> bool {
+    // The sweep clears old marks and new slots start clear.
+    if phase == Phase::Pause {
+        return false;
     }
-    marks[i] = match phase {
-        Phase::Pause => false,
-        Phase::Mark => true,
-        Phase::Sweep => idx >= swept,
-    };
+    marks[idx as usize] = phase == Phase::Mark || idx >= swept;
     phase == Phase::Mark
 }
 
@@ -321,6 +352,10 @@ pub(crate) enum LuaStr {
 const _: () = assert!(size_of::<Slot<LuaStr>>() == 32);
 
 impl LuaStr {
+    fn block(len: usize) -> usize {
+        2 * size_of::<usize>() + len.next_multiple_of(align_of::<usize>())
+    }
+
     #[inline]
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
@@ -395,7 +430,7 @@ impl LuaStr {
     fn heap_size(&self) -> usize {
         match self {
             LuaStr::Inline { .. } => 0,
-            LuaStr::Shared { rc, .. } => rc.len() + 2 * size_of::<usize>(),
+            LuaStr::Shared { rc, .. } => Self::block(rc.len()),
         }
     }
 }
@@ -481,6 +516,26 @@ pub(crate) struct Native {
     /// the loaded modules, as C Lua does.
     #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
     pub name: std::borrow::Cow<'static, str>,
+}
+
+impl Native {
+    fn heap_size(&self) -> usize {
+        let name = match &self.name {
+            std::borrow::Cow::Borrowed(_) => 0,
+            std::borrow::Cow::Owned(s) => s.capacity(),
+        };
+        let callback = match &self.kind {
+            NativeKind::Builtin(_) => 0,
+            NativeKind::Host(f) => Self::callback_bytes(&**f),
+        };
+        size_of_val(&*self.upvals) + name + callback
+    }
+
+    pub(crate) fn callback_bytes(f: &crate::api::HostFn) -> usize {
+        // The Rc header precedes the capture, with padding for its alignment.
+        let align = align_of_val(f).max(align_of::<usize>());
+        (2 * size_of::<usize>()).next_multiple_of(align) + size_of_val(f).next_multiple_of(align)
+    }
 }
 
 #[derive(Clone)]
@@ -597,7 +652,8 @@ pub(crate) enum Phase {
 
 /// Tables with more entries than this are traced a part at a time, so
 /// one large table does not make one long step.
-const TABLE_PART: usize = 1024;
+const BATCH: usize = 16;
+const GRAY: usize = 64;
 
 /// An object to trace.
 #[derive(Clone, Copy)]
@@ -628,44 +684,63 @@ pub(crate) struct Gc {
     natives: Vec<bool>,
     threads: Vec<bool>,
     gray: Vec<Gray>,
-    /// Per table slot: registered for finalization (`__gc`).
-    fin: Vec<bool>,
 }
 
+// Marking cannot refuse a push. Charge the actual growth immediately.
+macro_rules! push_kept {
+    ($mem:expr, $list:expr, $value:expr) => {{
+        let value = $value;
+        if $list.len() == $list.capacity() {
+            let before = $list.capacity();
+            $list.reserve(1);
+            $mem.reserved += ($list.capacity() - before) * size_of_val(&value);
+        }
+        $list.push(value);
+    }};
+}
+
+pub(crate) use push_kept;
+
 impl Gc {
+    #[inline(always)]
+    fn enqueue(&mut self, mem: &mut Mem, gray: Gray) {
+        push_kept!(mem, self.gray, gray);
+    }
+
     /// Marks a value; an object holding others becomes gray.
-    pub(crate) fn mark(&mut self, v: Value) {
+    #[inline(always)]
+    pub(crate) fn mark(&mut self, mem: &mut Mem, v: Value) {
         match v {
             Value::Str(s) => {
                 set_mark(&mut self.strings, s.idx);
             }
             Value::Table(t) => {
                 if set_mark(&mut self.tables, t.idx) {
-                    self.gray.push(Gray::Table(t.idx));
+                    self.enqueue(mem, Gray::Table(t.idx));
                 }
             }
             Value::Closure(c) => {
                 if set_mark(&mut self.closures, c.idx) {
-                    self.gray.push(Gray::Closure(c.idx));
+                    self.enqueue(mem, Gray::Closure(c.idx));
                 }
             }
             Value::Native(n) => {
                 if set_mark(&mut self.natives, n.idx) {
-                    self.gray.push(Gray::Native(n.idx));
+                    self.enqueue(mem, Gray::Native(n.idx));
                 }
             }
             Value::Thread(t) => {
                 if set_mark(&mut self.threads, t.idx) {
-                    self.gray.push(Gray::Thread(t.idx));
+                    self.enqueue(mem, Gray::Thread(t.idx));
                 }
             }
             Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
         }
     }
 
-    pub(crate) fn mark_upval(&mut self, u: UpvalRef) {
+    pub(crate) fn mark_upval(&mut self, mem: &mut Mem, u: UpvalRef) {
         if set_mark(&mut self.upvals, u.idx) {
-            self.gray.push(Gray::Upval(u.idx));
+            self.enqueue(mem, Gray::Upval(u.idx));
         }
     }
 
@@ -673,9 +748,9 @@ impl Gc {
     /// table the collector has reached is reached too, so a traced table
     /// never holds an object the sweep would free.
     #[inline(always)]
-    pub(crate) fn barrier_table(&mut self, t: TableRef, k: Value, v: Value) {
+    pub(crate) fn barrier_table(&mut self, mem: &mut Mem, t: TableRef, k: Value, v: Value) {
         if self.phase == Phase::Mark {
-            self.barrier_table_marking(t, k, v);
+            self.barrier_table_marking(mem, t, k, v);
         }
     }
 
@@ -712,26 +787,26 @@ impl Gc {
 
     #[cold]
     #[inline(never)]
-    fn barrier_table_marking(&mut self, t: TableRef, k: Value, v: Value) {
+    fn barrier_table_marking(&mut self, mem: &mut Mem, t: TableRef, k: Value, v: Value) {
         if is_set(&self.tables, t.idx) {
-            self.mark(k);
-            self.mark(v);
+            self.mark(mem, k);
+            self.mark(mem, v);
         }
     }
 
     /// The write barrier of upvalues, as for tables.
     #[inline(always)]
-    pub(crate) fn barrier_upval(&mut self, u: UpvalRef, v: Value) {
+    pub(crate) fn barrier_upval(&mut self, mem: &mut Mem, u: UpvalRef, v: Value) {
         if self.phase == Phase::Mark {
-            self.barrier_upval_marking(u, v);
+            self.barrier_upval_marking(mem, u, v);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn barrier_upval_marking(&mut self, u: UpvalRef, v: Value) {
+    fn barrier_upval_marking(&mut self, mem: &mut Mem, u: UpvalRef, v: Value) {
         if is_set(&self.upvals, u.idx) {
-            self.mark(v);
+            self.mark(mem, v);
         }
     }
 
@@ -757,13 +832,9 @@ pub(crate) struct Heap {
     pub upvals: Arena<Upval>,
     pub natives: Arena<Native>,
     pub threads: Arena<Coroutine>,
-    /// Coroutine objects marked since the VM last looked: it traces their
-    /// stacks, which the heap cannot see.
+    /// During marking, object indices whose stacks need tracing. During
+    /// sweep, the ids of dead threads. Each thread can occur only once.
     pub thread_queue: Vec<u32>,
-    /// Threads that open upvalues traced so far live on.
-    pub upval_threads: Vec<u32>,
-    /// Ids of coroutines the last sweep freed.
-    pub freed_threads: Vec<u32>,
     /// The string `__mode`, to find weak tables.
     pub mode_key: Option<StrRef>,
     /// The string `__gc`, to find finalizers.
@@ -775,6 +846,7 @@ pub(crate) struct Heap {
     pub tobefnz: std::collections::VecDeque<TableRef>,
     /// Weak tables found while marking: index, weak keys, weak values.
     weak: Vec<(u32, bool, bool)>,
+    weak_count: usize,
     /// The interned strings: the first of each chain (`NONE` for none), by
     /// the low bits of the hash, the chains running through the strings'
     /// links. Each string keeps its hash, so growing hashes nothing again.
@@ -794,6 +866,9 @@ pub(crate) struct Heap {
     /// The speed of the collector relative to allocation, in percent
     /// (`collectgarbage("setstepmul")`).
     pub stepmul: u32,
+    /// Marking done before and after separating unreachable finalizers.
+    pub mark_work: usize,
+    pub revival_work: usize,
 }
 
 impl Heap {
@@ -804,7 +879,9 @@ impl Heap {
                 used: 0,
                 #[cfg(test)]
                 thread_bytes: 0,
-                reserved: 0,
+                #[cfg(test)]
+                refuse: 0,
+                reserved: GRAY * size_of::<Gray>(),
                 limit: usize::MAX,
                 threshold: 256 << 10,
             },
@@ -816,8 +893,7 @@ impl Heap {
                 upvals: Vec::new(),
                 natives: Vec::new(),
                 threads: Vec::new(),
-                gray: Vec::new(),
-                fin: Vec::new(),
+                gray: Vec::with_capacity(GRAY),
             },
             seed,
             strings: Arena::new(),
@@ -827,19 +903,20 @@ impl Heap {
             natives: Arena::new(),
             threads: Arena::new(),
             thread_queue: Vec::new(),
-            upval_threads: Vec::new(),
-            freed_threads: Vec::new(),
             mode_key: None,
             gc_key: None,
             finobj: Vec::new(),
             tobefnz: std::collections::VecDeque::new(),
             weak: Vec::new(),
+            weak_count: 0,
             intern: Vec::new(),
             interned: 0,
             compiled: Vec::new(),
             epoch: 0,
             pause: 200,
             stepmul: 100,
+            mark_work: 0,
+            revival_work: 0,
         }
     }
 
@@ -847,6 +924,8 @@ impl Heap {
 
     pub(crate) fn new_str(&mut self, bytes: &[u8]) -> Result<StrRef, MemoryError> {
         if bytes.len() > SHORT_STRING {
+            let size = LuaStr::block(bytes.len());
+            self.mem.charge(size)?;
             return self.insert_long(Rc::from(bytes));
         }
         let h = intern_hash(self.seed, bytes);
@@ -856,12 +935,26 @@ impl Heap {
         self.insert_short(bytes, h)
     }
 
-    /// A string from bytes the host holds: a long one shares them.
-    pub(crate) fn new_str_rc(&mut self, rc: Rc<[u8]>) -> Result<StrRef, MemoryError> {
-        if rc.len() <= SHORT_STRING {
-            return self.new_str(&rc);
+    /// A slot number alone may belong to another state. Only the same
+    /// allocation can revive the original slot.
+    #[inline]
+    pub(crate) fn host_string(
+        &mut self,
+        idx: u32,
+        bytes: &Rc<[u8]>,
+    ) -> Result<StrRef, MemoryError> {
+        if let Some(slot) = self.strings.slots.get(idx as usize)
+            && let Some(rc) = slot.obj.as_ref().ok().and_then(LuaStr::shared)
+            && Rc::ptr_eq(rc, bytes)
+        {
+            mark_new(&mut self.gc.strings, self.strings.swept, idx, self.gc.phase);
+            return Ok(StrRef::new(
+                idx,
+                slot.generation,
+                bytes.len() > SHORT_STRING,
+            ));
         }
-        self.insert_long(rc)
+        self.new_str(bytes)
     }
 
     /// The interned string with these bytes and hash `h`, given its mark
@@ -884,7 +977,7 @@ impl Heap {
             .intern
             .get(h as usize & self.intern.len().wrapping_sub(1))?;
         while let Some(slot) = self.strings.slots.get(at as usize) {
-            let s = slot.obj.as_ref()?;
+            let s = slot.obj.as_ref().ok()?;
             if s.bytes() == bytes {
                 return Some(StrRef::new(at, slot.generation, false));
             }
@@ -896,9 +989,7 @@ impl Heap {
     /// A long string and the buffer it comes from coexist briefly.
     pub(crate) fn check_str_buffer(&self, bytes: &Vec<u8>) -> Result<(), MemoryError> {
         if bytes.len() > SHORT_STRING {
-            let both = bytes
-                .capacity()
-                .saturating_add(bytes.len() + 2 * size_of::<usize>());
+            let both = bytes.capacity().saturating_add(LuaStr::block(bytes.len()));
             if self.mem.total().saturating_add(both) > self.mem.limit {
                 return Err(MemoryError);
             }
@@ -917,7 +1008,12 @@ impl Heap {
         }
         let bucket = hash as usize & (self.intern.len() - 1);
         let link = self.intern[bucket];
+        let size;
         let s = if bytes.len() <= INLINE {
+            size = 0;
+            if self.mem.total() > self.mem.limit {
+                return Err(MemoryError);
+            }
             let mut inline = [0; INLINE];
             inline[..bytes.len()].copy_from_slice(bytes);
             LuaStr::Inline {
@@ -926,14 +1022,14 @@ impl Heap {
                 bytes: inline,
             }
         } else {
+            size = LuaStr::block(bytes.len());
+            self.mem.charge(size)?;
             LuaStr::Shared {
                 word: Cell::new(link),
                 rc: Rc::from(bytes),
             }
         };
-        let size = s.heap_size();
-        self.mem.charge(size)?;
-        let (idx, generation) = match self.strings.insert(s, &mut self.mem) {
+        let (idx, generation) = match self.strings.insert(s, &mut self.mem, &mut self.gc.strings) {
             Ok(at) => at,
             Err(e) => {
                 self.mem.release(size);
@@ -952,20 +1048,20 @@ impl Heap {
         let before = self.intern.len();
         let after = (before * 2).max(64);
         self.mem.resize(before, after, size_of::<u32>())?;
-        let mut heads = vec![NONE; after];
-        for head in std::mem::take(&mut self.intern) {
-            let mut at = head;
+        self.intern.resize(after, NONE);
+        // Doubling splits each chain between its old bucket and a new one.
+        for i in 0..before {
+            let mut at = std::mem::replace(&mut self.intern[i], NONE);
             while let Some(s) = self.strings.at_mut(at) {
                 let Some(next) = s.link() else {
                     break;
                 };
                 let bucket = intern_hash(self.seed, s.bytes()) as usize & (after - 1);
-                s.set_link(heads[bucket]);
-                heads[bucket] = at;
+                s.set_link(self.intern[bucket]);
+                self.intern[bucket] = at;
                 at = next;
             }
         }
-        self.intern = heads;
         Ok(())
     }
 
@@ -975,8 +1071,7 @@ impl Heap {
             rc: bytes,
         };
         let size = s.heap_size();
-        self.mem.charge(size)?;
-        match self.strings.insert(s, &mut self.mem) {
+        match self.strings.insert(s, &mut self.mem, &mut self.gc.strings) {
             Ok((idx, generation)) => {
                 mark_new(&mut self.gc.strings, self.strings.swept, idx, self.gc.phase);
                 Ok(StrRef::new(idx, generation, true))
@@ -1031,16 +1126,17 @@ impl Heap {
 
     // ---- other objects ----
 
+    #[inline]
     pub(crate) fn new_table(&mut self, narr: usize, nhash: usize) -> Result<TableRef, MemoryError> {
         let table = Table::with_capacity(narr, nhash, &mut self.mem)?;
         let size = table.heap_size();
-        match self.tables.insert(table, &mut self.mem) {
+        match self
+            .tables
+            .insert(table, &mut self.mem, &mut self.gc.tables)
+        {
             Ok((idx, generation)) => {
                 // Empty: what is stored in it later passes the barrier.
                 mark_new(&mut self.gc.tables, self.tables.swept, idx, self.gc.phase);
-                if let Some(f) = self.gc.fin.get_mut(idx as usize) {
-                    *f = false;
-                }
                 Ok(TableRef { idx, generation })
             }
             Err(e) => {
@@ -1067,10 +1163,11 @@ impl Heap {
     ) -> Result<ClosureRef, MemoryError> {
         let size = Closure::upval_bytes(upvals.len());
         self.mem.charge(size)?;
-        match self
-            .closures
-            .insert(Closure { proto, upvals }, &mut self.mem)
-        {
+        match self.closures.insert(
+            Closure { proto, upvals },
+            &mut self.mem,
+            &mut self.gc.closures,
+        ) {
             Ok((idx, generation)) => {
                 if mark_new(
                     &mut self.gc.closures,
@@ -1078,7 +1175,7 @@ impl Heap {
                     idx,
                     self.gc.phase,
                 ) {
-                    self.gc.gray.push(Gray::Closure(idx));
+                    self.gc.enqueue(&mut self.mem, Gray::Closure(idx));
                 }
                 Ok(ClosureRef { idx, generation })
             }
@@ -1095,9 +1192,11 @@ impl Heap {
     }
 
     pub(crate) fn new_upval(&mut self, upval: Upval) -> Result<UpvalRef, MemoryError> {
-        let (idx, generation) = self.upvals.insert(upval, &mut self.mem)?;
+        let (idx, generation) = self
+            .upvals
+            .insert(upval, &mut self.mem, &mut self.gc.upvals)?;
         if mark_new(&mut self.gc.upvals, self.upvals.swept, idx, self.gc.phase) {
-            self.gc.gray.push(Gray::Upval(idx));
+            self.gc.enqueue(&mut self.mem, Gray::Upval(idx));
         }
         Ok(UpvalRef { idx, generation })
     }
@@ -1113,9 +1212,17 @@ impl Heap {
     }
 
     pub(crate) fn new_thread(&mut self, id: u32) -> Result<ThreadRef, MemoryError> {
-        let (idx, generation) = self.threads.insert(Coroutine { id }, &mut self.mem)?;
+        if self.threads.free == NONE && self.threads.slots.len() == self.thread_queue.capacity() {
+            let more = self.thread_queue.capacity().max(4);
+            self.mem.reserve(more * size_of::<u32>())?;
+            self.thread_queue
+                .reserve_exact(self.thread_queue.capacity() + more - self.thread_queue.len());
+        }
+        let (idx, generation) =
+            self.threads
+                .insert(Coroutine { id }, &mut self.mem, &mut self.gc.threads)?;
         if mark_new(&mut self.gc.threads, self.threads.swept, idx, self.gc.phase) {
-            self.gc.gray.push(Gray::Thread(idx));
+            self.gc.enqueue(&mut self.mem, Gray::Thread(idx));
         }
         Ok(ThreadRef { idx, generation })
     }
@@ -1130,13 +1237,26 @@ impl Heap {
         self.threads.at(idx).map(|c| c.id)
     }
 
+    #[inline]
     pub(crate) fn new_native(&mut self, native: Native) -> Result<NativeRef, MemoryError> {
-        let size = native.upvals.len() * size_of::<Value>();
+        let size = native.heap_size();
         self.mem.charge(size)?;
-        match self.natives.insert(native, &mut self.mem) {
+        self.insert_native(native, size)
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert_native(
+        &mut self,
+        native: Native,
+        size: usize,
+    ) -> Result<NativeRef, MemoryError> {
+        match self
+            .natives
+            .insert(native, &mut self.mem, &mut self.gc.natives)
+        {
             Ok((idx, generation)) => {
                 if mark_new(&mut self.gc.natives, self.natives.swept, idx, self.gc.phase) {
-                    self.gc.gray.push(Gray::Native(idx));
+                    self.gc.enqueue(&mut self.mem, Gray::Native(idx));
                 }
                 Ok(NativeRef { idx, generation })
             }
@@ -1161,18 +1281,23 @@ impl Heap {
     /// they share, each with its entry here.
     pub(crate) fn add_proto(&mut self, proto: &Rc<Proto>) -> Result<(), MemoryError> {
         // Past a `u32`, a part is past any limit worth keeping.
-        fn charge(mem: &mut Mem, size: usize) -> Result<u32, MemoryError> {
-            let size = u32::try_from(size + size_of::<Compiled>()).map_err(|_| MemoryError)?;
-            mem.charge(size as usize)?;
+        fn charge(heap: &mut Heap, size: usize) -> Result<u32, MemoryError> {
+            let size = u32::try_from(size).map_err(|_| MemoryError)?;
+            if heap.compiled.len() == heap.compiled.capacity() {
+                let more = heap.compiled.len().max(4);
+                heap.mem.reserve(more * size_of::<Compiled>())?;
+                heap.compiled.reserve_exact(more);
+            }
+            heap.mem.charge(size as usize)?;
             Ok(size)
         }
         fn each(heap: &mut Heap, p: &Rc<Proto>) -> Result<(), MemoryError> {
-            let size = charge(&mut heap.mem, p.heap_size())?;
+            let size = charge(heap, p.heap_size())?;
             heap.compiled
                 .push(Compiled::Function(Rc::downgrade(p), size));
             p.protos.iter().try_for_each(|inner| each(heap, inner))
         }
-        let size = charge(&mut self.mem, proto.chunk.heap_size())?;
+        let size = charge(self, proto.chunk.heap_size())?;
         self.compiled
             .push(Compiled::Chunk(Rc::downgrade(&proto.chunk), size));
         each(self, proto)
@@ -1203,17 +1328,20 @@ impl Heap {
     /// Starts a cycle: clears all marks. The caller then marks the roots.
     pub(crate) fn start_collection(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.mark_work = 0;
+        self.revival_work = 0;
         let gc = &mut self.gc;
-        for (marks, len) in [
-            (&mut gc.strings, self.strings.slots.len()),
-            (&mut gc.tables, self.tables.slots.len()),
-            (&mut gc.closures, self.closures.slots.len()),
-            (&mut gc.upvals, self.upvals.slots.len()),
-            (&mut gc.natives, self.natives.slots.len()),
-            (&mut gc.threads, self.threads.slots.len()),
-        ] {
-            marks.clear();
-            marks.resize(len, false);
+        if gc.phase != Phase::Pause {
+            for marks in [
+                &mut gc.strings,
+                &mut gc.tables,
+                &mut gc.closures,
+                &mut gc.upvals,
+                &mut gc.natives,
+                &mut gc.threads,
+            ] {
+                marks.fill(false);
+            }
         }
         self.strings.swept = 0;
         self.tables.swept = 0;
@@ -1224,23 +1352,22 @@ impl Heap {
         gc.gray.clear();
         gc.phase = Phase::Mark;
         self.thread_queue.clear();
-        self.upval_threads.clear();
         self.weak.clear();
     }
 
     #[inline]
     pub(crate) fn barrier_table(&mut self, t: TableRef, k: Value, v: Value) {
-        self.gc.barrier_table(t, k, v);
+        self.gc.barrier_table(&mut self.mem, t, k, v);
     }
 
     #[inline]
     pub(crate) fn barrier_upval(&mut self, u: UpvalRef, v: Value) {
-        self.gc.barrier_upval(u, v);
+        self.gc.barrier_upval(&mut self.mem, u, v);
     }
 
     /// Marks a root.
     pub(crate) fn mark(&mut self, v: Value) {
-        self.gc.mark(v);
+        self.gc.mark(&mut self.mem, v);
     }
 
     /// The barrier for what the debug library stores into an object the
@@ -1248,9 +1375,9 @@ impl Heap {
     /// upvalue): while marking, it is reached too.
     pub(crate) fn barrier_stored(&mut self, v: Value, u: Option<UpvalRef>) {
         if self.gc.phase == Phase::Mark {
-            self.gc.mark(v);
+            self.gc.mark(&mut self.mem, v);
             if let Some(u) = u {
-                self.gc.mark_upval(u);
+                self.gc.mark_upval(&mut self.mem, u);
             }
         }
     }
@@ -1260,17 +1387,31 @@ impl Heap {
     }
 
     pub(crate) fn mark_upval(&mut self, u: UpvalRef) {
-        self.gc.mark_upval(u);
+        self.gc.mark_upval(&mut self.mem, u);
     }
 
     pub(crate) fn mark_table(&mut self, t: TableRef) {
-        self.gc.mark(Value::Table(t));
+        self.gc.mark(&mut self.mem, Value::Table(t));
+    }
+
+    /// Bound the gray stack when roots alone can fill it.
+    pub(crate) fn trace_batch(&mut self, info: &[crate::coro::Info]) -> usize {
+        if self.gc.gray.len() < BATCH {
+            return 0;
+        }
+        let mut budget = BATCH;
+        self.propagate_some(info, &mut budget);
+        BATCH - budget
     }
 
     /// Traces gray objects until `budget` units of work are spent (a unit
     /// is about one value looked at). Stacks are left to the VM, through
-    /// `thread_queue` and `upval_threads`. True when nothing is gray.
-    pub(crate) fn propagate_some(&mut self, budget: &mut usize) -> bool {
+    /// `thread_queue`. False if the budget ran out.
+    pub(crate) fn propagate_some(
+        &mut self,
+        info: &[crate::coro::Info],
+        budget: &mut usize,
+    ) -> bool {
         let mut scratch: Vec<Value> = Vec::new();
         while *budget > 0 {
             let Some(gray) = self.gc.gray.pop() else {
@@ -1280,7 +1421,15 @@ impl Heap {
             match gray {
                 Gray::Table(i) | Gray::TablePart { idx: i, .. } => {
                     if let Some(t) = self.tables.at(i) {
-                        let (weak_keys, weak_values) = self.weakness(t);
+                        if t.meta.is_none() && t.positions() == 0 {
+                            *budget -= 1;
+                            continue;
+                        }
+                        let (weak_keys, weak_values) = if t.meta.is_none() {
+                            (false, false)
+                        } else {
+                            self.weakness(t)
+                        };
                         if !(weak_keys || weak_values) {
                             // Entries that moved may have moved behind the
                             // position reached: then trace again from 0.
@@ -1293,26 +1442,35 @@ impl Heap {
                             };
                             // Positions are kept as u32: a table with more
                             // is traced whole.
-                            let part = if t.positions() <= u32::MAX as usize {
-                                TABLE_PART
-                            } else {
+                            let part = if t.positions() > u32::MAX as usize {
                                 usize::MAX
+                            } else if t.positions() <= BATCH
+                                || self.mem.limit.saturating_sub(self.mem.total()) >= 128 << 10
+                            {
+                                // Amortize the continuation on large tables when
+                                // there is room for a larger scratch buffer.
+                                1024
+                            } else {
+                                BATCH
                             };
                             if let Some(next) = t.values_for_gc_part(from, part, &mut scratch) {
-                                self.gc.gray.push(Gray::TablePart {
-                                    idx: i,
-                                    from: next as u32,
-                                    moves: t.moves,
-                                });
+                                self.gc.enqueue(
+                                    &mut self.mem,
+                                    Gray::TablePart {
+                                        idx: i,
+                                        from: next as u32,
+                                        moves: t.moves,
+                                    },
+                                );
                             }
                         } else {
                             // Strings are never removed from weak tables, so
                             // they stay alive; objects only through strong
                             // parts (and an ephemeron's value through its key).
                             // Dead entries keep nothing alive.
-                            self.weak.push((i, weak_keys, weak_values));
+                            push_kept!(self.mem, self.weak, (i, weak_keys, weak_values));
                             if let Some(m) = t.meta {
-                                scratch.push(Value::Table(m));
+                                self.gc.mark(&mut self.mem, Value::Table(m));
                             }
                             // A table weak both ways keeps nothing alive; the
                             // strings of the entries that stay are marked
@@ -1323,14 +1481,15 @@ impl Heap {
                                 usize::MAX
                             });
                             for (k, v) in entries {
+                                *budget = budget.saturating_sub(2);
                                 if !weak_keys || !is_collectable(k) {
-                                    scratch.push(k);
+                                    self.gc.mark(&mut self.mem, k);
                                 }
                                 let key_alive = !is_collectable(k) || self.gc.is_marked(k);
                                 if (!weak_values || !is_collectable(v))
                                     && (!weak_keys || key_alive || !is_collectable(v))
                                 {
-                                    scratch.push(v);
+                                    self.gc.mark(&mut self.mem, v);
                                 }
                             }
                         }
@@ -1344,15 +1503,21 @@ impl Heap {
                     }
                     *budget = budget.saturating_sub(ups.len());
                     for u in ups {
-                        self.gc.mark_upval(u);
+                        self.gc.mark_upval(&mut self.mem, u);
                     }
                 }
                 Gray::Upval(i) => match self.upvals.at(i) {
                     Some(Upval::Closed(v)) => scratch.push(*v),
-                    Some(Upval::Open { thread, .. }) => self.upval_threads.push(*thread),
+                    Some(Upval::Open { thread, .. }) => {
+                        if let Some(o) = info.get(*thread as usize).and_then(|i| i.object) {
+                            self.gc.mark(&mut self.mem, Value::Thread(o));
+                        }
+                    }
                     None => {}
                 },
-                Gray::Thread(i) => self.thread_queue.push(i),
+                Gray::Thread(i) => {
+                    self.thread_queue.push(i);
+                }
                 Gray::Native(i) => {
                     if let Some(n) = self.natives.at(i) {
                         scratch.extend_from_slice(&n.upvals);
@@ -1361,7 +1526,12 @@ impl Heap {
             }
             *budget = budget.saturating_sub(1 + scratch.len());
             for &v in &scratch {
-                self.gc.mark(v);
+                if !matches!(
+                    v,
+                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                ) {
+                    self.gc.mark(&mut self.mem, v);
+                }
             }
         }
         self.gc.gray.is_empty()
@@ -1369,13 +1539,16 @@ impl Heap {
 
     /// Traces everything still gray, and the values of ephemerons whose
     /// keys turn out to be alive.
-    /// Marks until nothing is gray; the units of work done.
-    pub(crate) fn propagate(&mut self) -> usize {
+    /// Stops when the VM needs to trace stacks. Returns the units of work done.
+    pub(crate) fn propagate(&mut self, info: &[crate::coro::Info]) -> usize {
         let mut work = 0usize;
         loop {
             let mut all = usize::MAX;
-            self.propagate_some(&mut all);
+            self.propagate_some(info, &mut all);
             work = work.saturating_add(usize::MAX - all);
+            if !self.thread_queue.is_empty() {
+                break;
+            }
             self.mark_ephemerons();
             if self.gc.gray.is_empty() {
                 break;
@@ -1413,7 +1586,6 @@ impl Heap {
 
     /// Marks the values of weak-key tables whose keys are alive.
     fn mark_ephemerons(&mut self) {
-        let mut found = Vec::new();
         for &(i, weak_keys, weak_values) in &self.weak {
             if !weak_keys || weak_values {
                 continue;
@@ -1421,12 +1593,9 @@ impl Heap {
             let Some(t) = self.tables.at(i) else { continue };
             for (k, v) in t.entries() {
                 if is_collectable(v) && !self.gc.is_marked(v) && self.gc.is_marked(k) {
-                    found.push(v);
+                    self.gc.mark(&mut self.mem, v);
                 }
             }
-        }
-        for v in found {
-            self.gc.mark(v);
         }
     }
 
@@ -1491,17 +1660,48 @@ impl Heap {
 
     // ---- finalizers ----
 
-    /// Registers a table for finalization, once: `setmetatable` with a
-    /// metatable that has a `__gc` field.
-    pub(crate) fn register_finalizer(&mut self, t: TableRef) {
-        let i = t.idx as usize;
-        if self.gc.fin.len() <= i {
-            self.gc.fin.resize(i + 1, false);
+    /// Reserve weak and finalization storage before changing the table.
+    /// Pending finalizers must fit even during an emergency collection.
+    #[inline]
+    pub(crate) fn register(
+        &mut self,
+        t: TableRef,
+        weak: bool,
+        fin: bool,
+    ) -> Result<(), MemoryError> {
+        let flags = self.table(t).moves;
+        let add = weak && flags & Table::WEAK == 0;
+        let fin = fin && flags & Table::FINALIZER == 0;
+        macro_rules! room {
+            ($list:expr,$len:expr,$ty:ty) => {
+                if $len == $list.capacity() {
+                    let more = $list.capacity().max(4);
+                    self.mem.reserve(more * size_of::<$ty>())?;
+                    $list.reserve_exact($list.capacity() + more - $list.len());
+                }
+            };
         }
-        if !self.gc.fin[i] {
-            self.gc.fin[i] = true;
+        if add {
+            room!(self.weak, self.weak_count, (u32, bool, bool));
+        }
+        if fin {
+            room!(self.finobj, self.finobj.len(), TableRef);
+            room!(
+                self.tobefnz,
+                self.tobefnz.len() + self.finobj.len(),
+                TableRef
+            );
             self.finobj.push(t);
+            self.table_mut(t).moves |= Table::FINALIZER;
         }
+        if add {
+            self.weak_count += 1;
+            self.table_mut(t).moves |= Table::WEAK;
+        } else if !weak && flags & Table::WEAK != 0 {
+            self.weak_count -= 1;
+            self.table_mut(t).moves &= !Table::WEAK;
+        }
+        Ok(())
     }
 
     /// At the end of marking: registered tables not reached are to be
@@ -1509,57 +1709,57 @@ impl Heap {
     /// marked again (resurrected) until their finalizers have run. True if
     /// any was found.
     pub(crate) fn separate_unreached(&mut self) -> bool {
-        let mut kept = Vec::with_capacity(self.finobj.len());
-        let mut found = false;
-        for t in std::mem::take(&mut self.finobj).into_iter().rev() {
-            if self.gc.is_marked(Value::Table(t)) {
-                kept.push(t);
-            } else {
-                if let Some(f) = self.gc.fin.get_mut(t.idx as usize) {
-                    *f = false;
-                }
-                self.tobefnz.push_back(t);
-                found = true;
+        let before = self.tobefnz.len();
+        self.finobj.reverse();
+        self.finobj.retain(|&t| {
+            if self.gc.tables[t.idx as usize] {
+                return true;
             }
-        }
-        kept.reverse();
-        self.finobj = kept;
-        for i in 0..self.tobefnz.len() {
-            let t = self.tobefnz[i];
-            self.gc.mark(Value::Table(t));
-        }
-        found
+            self.tables.get_mut(t.idx, t.generation).moves &= !Table::FINALIZER;
+            self.tobefnz.push_back(t);
+            false
+        });
+        self.finobj.reverse();
+        self.tobefnz.len() != before
     }
 
     /// When the state closes: every registered table is to be finalized,
     /// reachable or not, the last registered first, after those already
     /// waiting.
     pub(crate) fn separate_all(&mut self) {
-        for t in std::mem::take(&mut self.finobj).into_iter().rev() {
-            if let Some(f) = self.gc.fin.get_mut(t.idx as usize) {
-                *f = false;
-            }
+        for t in self.finobj.drain(..).rev() {
+            self.tables.get_mut(t.idx, t.generation).moves &= !Table::FINALIZER;
             self.tobefnz.push_back(t);
             // While marking, a root found late is marked as a barrier
             // would (the roots are marked again at the end anyway).
             if self.gc.phase == Phase::Mark {
-                self.gc.mark(Value::Table(t));
+                self.gc.mark(&mut self.mem, Value::Table(t));
             }
         }
     }
 
     /// Tables waiting for their finalizers are roots.
-    pub(crate) fn mark_finalizing(&mut self) {
+    pub(crate) fn mark_finalizing(&mut self, info: &[crate::coro::Info]) -> usize {
+        let mut work = 0usize;
         for i in 0..self.tobefnz.len() {
             let t = self.tobefnz[i];
-            self.gc.mark(Value::Table(t));
+            self.gc.mark(&mut self.mem, Value::Table(t));
+            work = work.saturating_add(self.trace_batch(info));
         }
+        work
     }
 
-    /// Sweeps on for about `budget` units (a slot each). When the sweep is
-    /// over, frees unused prototypes, sets the threshold of the next cycle
-    /// and returns true.
+    /// Sweeps up to `budget` slots. True after the last arena.
     pub(crate) fn sweep_some(&mut self, budget: &mut usize) -> bool {
+        // Drop captured host strings before testing their sharing counts.
+        if !self
+            .natives
+            .sweep_some(&mut self.gc.natives, &mut self.mem, budget, |_, n| {
+                n.heap_size()
+            })
+        {
+            return false;
+        }
         // Interned strings are weak: the dead ones this step frees leave
         // their chains first, while their neighbours can still be reached.
         let swept = self.strings.swept;
@@ -1573,6 +1773,12 @@ impl Heap {
             let Some(s) = self.strings.at(idx) else {
                 continue;
             };
+            // A host handle or a waiting library call shares this block.
+            // Reimport never makes another slot with the same Rc.
+            if s.shared().is_some_and(|rc| Rc::strong_count(rc) > 1) {
+                self.gc.strings[idx as usize] = true;
+                continue;
+            }
             let Some(next) = s.link() else {
                 continue;
             };
@@ -1607,32 +1813,29 @@ impl Heap {
             tables,
             closures,
             upvals,
-            natives,
             threads,
-            freed_threads,
+            thread_queue,
+            weak_count,
             ..
         } = self;
-        let done = strings.sweep_some(&mut gc.strings, mem, budget, |_, s| s.heap_size())
-            && tables.sweep_some(&mut gc.tables, mem, budget, |_, t| t.heap_size())
+        strings.sweep_some(&mut gc.strings, mem, budget, |_, s| s.heap_size())
+            && tables.sweep_some(&mut gc.tables, mem, budget, |_, t| {
+                *weak_count -= usize::from(t.moves & Table::WEAK != 0);
+                t.heap_size()
+            })
             && closures.sweep_some(&mut gc.closures, mem, budget, |_, c| {
                 Closure::upval_bytes(c.upvals.len())
             })
             && upvals.sweep_some(&mut gc.upvals, mem, budget, |_, _| 0)
-            && natives.sweep_some(&mut gc.natives, mem, budget, |_, n| {
-                n.upvals.len() * size_of::<Value>()
-            })
             && threads.sweep_some(&mut gc.threads, mem, budget, |_, c| {
-                freed_threads.push(c.id);
+                thread_queue.push(c.id);
                 0
-            });
-        if done {
-            self.finish_cycle();
-        }
-        done
+            })
     }
 
-    /// The end of a cycle: what the sweep left is alive.
-    fn finish_cycle(&mut self) {
+    /// The VM has returned the dead threads' stacks and released the
+    /// handles and buffers owned by dead callbacks.
+    pub(crate) fn finish_cycle(&mut self) {
         crate::cov::hit_str("gc: finish");
         let mem = &mut self.mem;
         self.compiled.retain(|c| {
@@ -1645,24 +1848,186 @@ impl Heap {
             }
             alive
         });
-        // The next cycle when the heap has grown by the pause (by default
-        // doubled), but well before the limit, so garbage rarely causes a
-        // memory error.
-        let live = mem.used;
-        let grown = (live as u128 * self.pause as u128 / 100).min(usize::MAX as u128) as usize;
-        let mut next = grown.max(live + (256 << 10));
+        macro_rules! trim {
+            ($list:expr,$need:expr,$ty:ty) => {{
+                let before = $list.capacity();
+                let need = $need;
+                if need <= before / 4 && before != 0 {
+                    $list.shrink_to(need);
+                    mem.reserved -= (before - $list.capacity()) * size_of::<$ty>();
+                }
+            }};
+        }
+        trim!(
+            self.gc.gray,
+            GRAY.max(mem.used / 256 / size_of::<Gray>()),
+            Gray
+        );
+        self.weak.clear();
+        trim!(self.weak, self.weak_count, (u32, bool, bool));
+        trim!(self.compiled, self.compiled.len(), Compiled);
+        let registered = self.finobj.len() + self.tobefnz.len();
+        trim!(self.finobj, registered, TableRef);
+        trim!(self.tobefnz, registered, TableRef);
+        self.gc.phase = Phase::Pause;
+        // Estimate the share held only for finalization from the work
+        // tracing it. All bytes still count, but only ordinary survivors
+        // earn room to grow before the next cycle.
+        let used = mem.used;
+        let mut live = used as u128;
+        if self.revival_work != 0 {
+            live = live * self.mark_work as u128
+                / (self.mark_work as u128 + self.revival_work as u128);
+        }
+        let growth = live * self.pause.saturating_sub(100) as u128 / 100;
+        let mut next = (used as u128 + growth.max(256 << 10)).min(usize::MAX as u128) as usize;
         if mem.limit != usize::MAX {
             let headroom = (mem.limit.saturating_sub(mem.total())) / 2;
-            next = next.min(live + headroom);
+            next = next.min(used + headroom);
         }
         mem.threshold = next;
-        self.gc.phase = Phase::Pause;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inventory(&self) -> usize {
+        let mut bytes = self.gc.gray.capacity() * size_of::<Gray>()
+            + (self.thread_queue.capacity() + self.intern.capacity()) * size_of::<u32>()
+            + (self.finobj.capacity() + self.tobefnz.capacity()) * size_of::<TableRef>()
+            + self.weak.capacity() * size_of::<(u32, bool, bool)>()
+            + self.compiled.capacity() * size_of::<Compiled>();
+        for entry in &self.compiled {
+            let size = match entry {
+                Compiled::Chunk(_, size) | Compiled::Function(_, size) => *size,
+            };
+            bytes += size as usize;
+        }
+        macro_rules! arena {
+            ($name:ident, $ty:ty, $owned:expr) => {{
+                let arena = &self.$name;
+                bytes += arena.slots.capacity() * size_of::<Slot<$ty>>();
+                bytes += self.gc.$name.capacity();
+                for obj in arena.slots.iter().filter_map(|slot| slot.obj.as_ref().ok()) {
+                    bytes += ($owned)(obj);
+                }
+            }};
+        }
+        arena!(strings, LuaStr, LuaStr::heap_size);
+        arena!(tables, Table, Table::heap_size);
+        arena!(closures, Closure, |c: &Closure| Closure::upval_bytes(
+            c.upvals.len()
+        ));
+        arena!(natives, Native, Native::heap_size);
+        arena!(threads, Coroutine, |_| 0usize);
+        arena!(upvals, Upval, |_| 0usize);
+        bytes
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_threads_do_not_end_marking() {
+        let mut h = Heap::new();
+        h.start_collection();
+        for i in 0..32 {
+            let t = h.new_thread(i).unwrap();
+            h.mark(Value::Thread(t));
+        }
+        assert!(h.propagate_some(&[], &mut 128));
+    }
+
+    #[test]
+    fn sweep_needs_no_extra_room() {
+        let mut h = Heap::new();
+        for _ in 0..64 {
+            h.new_table(0, 0).unwrap();
+        }
+        h.mem.limit = h.mem.total();
+        h.start_collection();
+        let mut all = usize::MAX;
+        h.sweep_some(&mut all);
+        assert!(h.mem.total() <= h.mem.limit);
+    }
+
+    #[test]
+    fn small_root_lists_are_reused() {
+        let lua = crate::Lua::new();
+        drop(lua.globals());
+        assert!(lua.inner.vm.borrow().roots.capacity() > 0);
+    }
+
+    #[test]
+    fn a_limit_with_room_keeps_large_marking_steps() {
+        let mut h = Heap::new();
+        h.mem.limit = 1 << 26;
+        let t = h.new_table(1024, 0).unwrap();
+        h.start_collection();
+        h.mark_table(t);
+        h.propagate_some(&[], &mut 1);
+        assert!(h.gc.gray.is_empty());
+    }
+
+    #[test]
+    fn queued_finalizers_have_room_at_registration() {
+        let mut h = Heap::new();
+        for _ in 0..2048 {
+            let t = h.new_table(0, 0).unwrap();
+            h.register(t, false, true).unwrap();
+        }
+        h.start_collection();
+        h.mark_table(h.finobj[0]);
+        let before = h.mem.total();
+        assert!(h.separate_unreached());
+        h.mark_finalizing(&[]);
+        assert_eq!(h.inventory(), h.mem.total());
+        assert!(h.mem.total() <= before + 4096);
+    }
+
+    #[test]
+    fn starting_a_cycle_does_not_trace_host_roots() {
+        let lua = crate::Lua::new();
+        let f = lua.load("return 1").into_function().unwrap();
+        let threads: Vec<_> = (0..64)
+            .map(|_| lua.create_thread(f.clone()).unwrap())
+            .collect();
+        let mut vm = lua.inner.vm.borrow_mut();
+        vm.gc_work(0, None);
+        assert!(vm.heap.thread_queue.is_empty());
+        drop(vm);
+        drop(threads);
+    }
+
+    #[test]
+    fn arena_and_collector_storage() {
+        let mut h = Heap::new();
+        let t = h.new_table(0, 0).unwrap();
+        let slots = h.tables.slots.capacity() * size_of::<Slot<Table>>();
+        assert_eq!(
+            h.mem.total(),
+            slots + h.gc.tables.capacity() + GRAY * size_of::<Gray>()
+        );
+        let before = h.mem.total();
+        h.register(t, false, true).unwrap();
+        h.start_collection();
+        h.mark_table(t);
+        assert_eq!(
+            h.mem.total() - before,
+            (h.finobj.capacity() + h.tobefnz.capacity()) * size_of::<TableRef>()
+        );
+    }
+
+    #[test]
+    fn compiled_storage_is_released() {
+        let lua = crate::Lua::new_with(crate::StdLib::NONE, crate::LuaOptions::new()).unwrap();
+        let fs: Vec<_> = (0..100)
+            .map(|_| lua.load("return 1").into_function().unwrap())
+            .collect();
+        drop(fs);
+        lua.gc_collect().unwrap();
+        assert_eq!(lua.inner.vm.borrow().heap.compiled.capacity(), 0);
+    }
 
     #[test]
     fn even_an_empty_upvalue_list_has_an_rc_header() {
@@ -1678,6 +2043,7 @@ mod tests {
             .find_map(|s| {
                 s.obj
                     .as_ref()
+                    .ok()
                     .filter(|c| c.upvals.is_empty())
                     .map(|c| c.proto.clone())
             })
@@ -1733,7 +2099,7 @@ mod tests {
             let grown = (heap.intern.len() - buckets) * size_of::<u32>();
             assert_eq!(
                 heap.mem.used - used,
-                slot + block + grown,
+                slot + block.next_multiple_of(align_of::<usize>()) + grown,
                 "{}",
                 bytes.len()
             );

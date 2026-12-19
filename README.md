@@ -12,7 +12,7 @@
 [Site](https://emblaze182.github.io/moonlet/) · [Get started](https://emblaze182.github.io/moonlet/manual/01-getting-started.html) · [Recipes](https://emblaze182.github.io/moonlet/recipes.html) · [API](https://emblaze182.github.io/moonlet/api/moonlet/) · [Will my scripts run?](https://emblaze182.github.io/moonlet/compatibility.html) · [Can I trust it?](https://emblaze182.github.io/moonlet/trust.html) · [Speed](https://emblaze182.github.io/moonlet/speed.html)
 
 - **Pure safe Rust.** `#![forbid(unsafe_code)]`, no C, no build script and no dependencies, so it builds wherever Rust's standard library does. CI tests it on 32-bit ARM too.
-- **Limits for scripts you do not trust.** You say how much memory a state may hold, counted exactly, and how many steps a call may run. The engine holds scripts to both, and bounds how deep calls go. No panic is reachable from a script or from source text, and fuzzing checks it.
+- **Limits for scripts you do not trust.** You say how much memory a state may hold and how many steps a call may run. The engine holds scripts to both, and bounds how deep calls go. No panic is reachable from a script or from source text, and fuzzing checks it.
 - **Calls that pause.** A call can run in slices, or wait for the host (an event, a reply), without threads or async.
 - **C Lua's results.** 24 of the 32 files of the official test suite pass; most of the others need `io`, binary chunks or the module system. Scripts and generated programs are compared with C Lua 5.4.7, output byte for byte.
 
@@ -38,7 +38,7 @@ use moonlet::{Function, Lua, LuaOptions, StdLib};
 
 fn main() -> moonlet::Result<()> {
     let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE | StdLib::MATH, LuaOptions::new())?;
-    lua.set_memory_limit(16 << 20)?; // bytes, counted exactly
+    lua.set_memory_limit(16 << 20)?; // bytes
     lua.set_step_limit(Some(1_000_000)); // per call from the host; pcall cannot catch it
 
     // A Rust closure becomes a Lua function, its arguments converted.
@@ -99,7 +99,9 @@ fn main() -> moonlet::Result<()> {
 ## What it promises
 
 - **A script cannot crash its host, take more memory than allowed, or run on without end.** No panic is reachable from a script or from source bytes. Deep recursion is a Lua "stack overflow" error. Deeply nested source is refused. The engine itself holds scripts to the limits you set on memory and steps, and fuzzing (`./run fuzz`) checks it.
-  - **One known exception:** unwinding a very deep stack can hold the host up for seconds, work the step limit does not count. [What triggers it, and for how long](https://emblaze182.github.io/moonlet/trust.html#a-known-exception).
+  - **Two known exceptions:**
+    - unwinding a very deep stack can hold the host up for seconds, work the step limit does not count. [What triggers it, and for how long](https://emblaze182.github.io/moonlet/trust.html#a-known-exception);
+    - compiling, and some library functions on large values, can pass the memory limit for a time. [How far](https://emblaze182.github.io/moonlet/trust.html#memory-past-the-limit).
 - **Lua calls never use the Rust stack.** The VM keeps its own frames. That is what makes deep recursion safe, and coroutines and pausable calls cheap.
 - **The results are C Lua's.** The official test suite, and differential tests against C Lua 5.4.7, many of them generated (`./run gendiff`), are the judges. [The known differences](https://emblaze182.github.io/moonlet/compatibility.html#where-it-differs-from-c-lua) are listed.
 - **A state is used from one thread.** It is neither `Send` nor `Sync`.

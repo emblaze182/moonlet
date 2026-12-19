@@ -4,7 +4,7 @@
 //! so a yield works from anywhere Lua code runs, across `pcall`,
 //! metamethods and iterators.
 
-use crate::heap::Upval;
+use crate::heap::{MemoryError, Upval};
 use crate::value::*;
 use crate::vm::{Args, Cont, Flow, Frame, Kind, MAX_HOST_DEPTH, Raised, Request, Ret, RtError, Vm};
 
@@ -48,6 +48,10 @@ impl Saved {
             + self.open_upvals.capacity() * size_of::<(usize, UpvalRef)>()
     }
 }
+
+/// What a thread's number takes: in use while the thread lives, room for
+/// the next one after it, as an object's slot.
+const HOME: usize = size_of::<Info>() + size_of::<Saved>() + size_of::<u32>();
 
 /// What every thread has, running or not.
 pub(crate) struct Info {
@@ -139,19 +143,16 @@ impl Vm {
     }
 
     /// A new coroutine for `f`.
-    pub(crate) fn new_coroutine(&mut self, f: Value) -> Result<ThreadRef, RtError> {
+    pub(crate) fn new_coroutine(&mut self, f: Value) -> Result<ThreadRef, MemoryError> {
         let id = match self.free_ids.pop() {
             Some(id) => id,
             None => {
-                // The two lists of thread states are counted as they grow.
+                // Every id has a home and space to return to on sweep.
                 if self.info.len() == self.info.capacity() {
-                    let more = self.info.capacity().max(4);
-                    self.heap.mem.charge(more * size_of::<Info>())?;
+                    let more = self.info.len().max(4);
+                    self.heap.mem.reserve(more * HOME)?;
+                    self.free_ids.reserve_exact(self.info.len() + more - 1);
                     self.info.reserve_exact(more);
-                }
-                if self.saved.len() == self.saved.capacity() {
-                    let more = self.saved.capacity().max(4);
-                    self.heap.mem.charge(more * size_of::<Saved>())?;
                     self.saved.reserve_exact(more);
                 }
                 self.info.push(Info {
@@ -165,7 +166,14 @@ impl Vm {
                 (self.info.len() - 1) as u32
             }
         };
-        let object = self.heap.new_thread(id)?;
+        let object = match self.heap.new_thread(id) {
+            Ok(object) => object,
+            Err(e) => {
+                self.free_ids.push(id);
+                return Err(e);
+            }
+        };
+        self.heap.mem.take(HOME);
         // Slot 0 below its base frame, its function at slot 1: all it
         // holds until it first runs, when its stack grows once (see
         // `do_resume`).
@@ -185,18 +193,16 @@ impl Vm {
             },
         ) {
             self.heap.mem.release_thread(bytes);
-            return Err(e.into());
+            return Err(e);
         }
         let stack = vec![Value::Nil, f];
         let hook = self.hook.inherited();
         if let Some(s) = self.saved_mut(id) {
-            *s = Saved {
-                stack,
-                frames,
-                top: 2,
-                hook,
-                ..Saved::default()
-            };
+            // New and recycled homes are both empty.
+            s.stack = stack;
+            s.frames = frames;
+            s.top = 2;
+            s.hook = hook;
         }
         let info = &mut self.info[id as usize];
         info.status = Status::Fresh;
@@ -324,6 +330,9 @@ impl Vm {
     /// Copies `n` values from `base` on the stack of thread `from`, which
     /// is not running, to `to` on the running one's (which has the room).
     fn take_values(&mut self, from: u32, base: usize, n: usize, to: usize) {
+        if n == 0 {
+            return;
+        }
         let src = match self.info.get(from as usize) {
             Some(i) => self
                 .saved
@@ -638,12 +647,15 @@ impl Vm {
     fn release_thread_stack(&mut self, id: u32) {
         if let Some(s) = self.saved_mut(id) {
             let bytes = s.stack_bytes();
+            let owned: usize = s.conts.iter().map(Cont::owned).sum();
+            let unwinding = s.unwinding.capacity() * size_of::<RtError>();
             // Its hook stays, as C Lua's does (`debug.gethook`).
             *s = Saved {
                 hook: s.hook,
                 ..Saved::default()
             };
             self.heap.mem.release_thread(bytes);
+            self.heap.mem.release(owned + unwinding);
         }
     }
 
@@ -724,7 +736,13 @@ impl Vm {
             // in place, the old block's rest would be a hole too small for
             // the next coroutine's window, and the process would grow with
             // every coroutine though the count did not.
-            s.stack = s.stack[..keep].to_vec();
+            if keep * size_of::<Value>() > self.heap.mem.limit.saturating_sub(self.heap.mem.total())
+            {
+                s.stack.truncate(keep);
+                s.stack.shrink_to_fit();
+            } else {
+                s.stack = s.stack[..keep].to_vec();
+            }
             s.frames.shrink_to_fit();
             s.conts.shrink_to_fit();
             s.open_upvals.shrink_to_fit();
@@ -734,43 +752,15 @@ impl Vm {
         }
     }
 
-    /// For the collector: the values a thread that is not running holds.
-    pub(crate) fn thread_values(&self, id: u32, out: &mut Vec<Value>, upvals: &mut Vec<UpvalRef>) {
-        if let Some(info) = self.info.get(id as usize) {
-            out.extend(info.error);
-            if let Some(o) = info.object {
-                out.push(Value::Thread(o));
-            }
-        }
-        let Some(s) = self.saved(id) else {
-            return;
-        };
-        let extent = self.extent(&s.frames, s.top, s.stack.len());
-        out.extend_from_slice(&s.stack[..extent]);
-        for f in &s.frames {
-            if let Kind::Lua { closure, .. } = f.kind {
-                out.push(Value::Closure(closure));
-            }
-        }
-        for c in &s.conts {
-            c.values(out);
-        }
-        for e in &s.unwinding {
-            e.values(out);
-        }
-        upvals.extend(s.open_upvals.iter().map(|(_, u)| *u));
-    }
-
     /// After a sweep: frees the threads whose objects were collected.
     pub(crate) fn free_collected_threads(&mut self) {
-        let freed = std::mem::take(&mut self.heap.freed_threads);
-        for id in freed {
+        while let Some(id) = self.heap.thread_queue.pop() {
             if id == 0 || id == self.current || self.resume_chain.contains(&id) {
                 continue;
             }
             self.release_thread_stack(id);
             if let Some(s) = self.saved_mut(id) {
-                *s = Saved::default();
+                s.hook = Default::default();
             }
             if let Some(info) = self.info.get_mut(id as usize) {
                 info.status = Status::Dead;
@@ -779,6 +769,7 @@ impl Vm {
                 info.closing = None;
             }
             self.free_ids.push(id);
+            self.heap.mem.give_back(HOME);
         }
     }
 

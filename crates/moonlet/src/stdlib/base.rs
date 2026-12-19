@@ -408,16 +408,17 @@ fn setmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         _ => return Err(vm.type_error(&a, 1, "nil or table")),
     };
     if let Some(old) = vm.heap.table(t).meta {
-        let protected =
-            vm.heap
-                .table(old)
-                .get_str(vm.event(Event::Metatable), &vm.heap.strings, vm.heap.seed);
+        let protected = vm
+            .heap
+            .table(old)
+            .get_short(vm.event(Event::Metatable), vm.heap.seed);
         if !protected.is_nil() {
             return Err(vm.rt_msg("cannot change a protected metatable"));
         }
     }
-    vm.set_metatable(Value::Table(t), mt);
-    vm.ret(&a, &[Value::Table(t)])
+    vm.set_metatable(Value::Table(t), mt)?;
+    // The first argument is already the result.
+    Ok(Flow::Return(1))
 }
 
 fn getmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {

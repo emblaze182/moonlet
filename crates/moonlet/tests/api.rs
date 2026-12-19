@@ -39,6 +39,8 @@ fn raw_set_reserves_the_whole_run_before_moving_hash_entries() {
         t.raw_set(k, k).unwrap();
     }
     let value = lua.create_table().unwrap();
+    // The store now retries. Remove setup garbage before fixing its room.
+    lua.gc_collect().unwrap();
     let before = lua.used_memory();
     // Enough for the first four slots, but not the whole run.
     lua.set_memory_limit(before + 64).unwrap();
@@ -3614,4 +3616,309 @@ fn host_stack_floor_stays_on_its_thread() {
         .eval::<i64>()
         .unwrap();
     assert_eq!(seen, 1);
+}
+
+#[test]
+fn impossible_capacities_are_memory_errors() {
+    let lua = Lua::new();
+    for n in [usize::MAX, 1 << (usize::BITS - 1), 1 << (usize::BITS - 4)] {
+        for (a, h) in [(n, 0), (0, n)] {
+            assert!(matches!(
+                lua.create_table_with_capacity(a, h),
+                Err(Error::MemoryError(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn host_roots_release_their_storage() {
+    let lua = Lua::new();
+    let tables: Vec<_> = (0..4096).map(|_| lua.create_table().unwrap()).collect();
+    let held = lua.used_memory();
+    drop(tables);
+    assert!(lua.used_memory() + 4096 * 32 <= held);
+}
+
+#[test]
+fn host_allocations_retry_after_collection() {
+    for which in 0..3 {
+        let lua = Lua::new();
+        drop(lua.create_table_with_capacity(8192, 0).unwrap());
+        lua.set_memory_limit(lua.used_memory()).unwrap();
+        match which {
+            0 => drop(lua.create_string([0; 4096]).unwrap()),
+            1 => drop(lua.create_table_with_capacity(256, 0).unwrap()),
+            _ => {
+                let mut functions = Vec::new();
+                for _ in 0..128 {
+                    functions.push(lua.create_function(|_, ()| Ok(())).unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_free_table_slot_still_needs_room_for_a_handle() {
+    let lua = Lua::new();
+    let _live = lua.create_table().unwrap();
+    drop(lua.create_table().unwrap());
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory()).unwrap();
+    assert!(matches!(lua.create_table(), Err(Error::MemoryError(_))));
+}
+
+#[test]
+fn a_host_function_counts_its_capture() {
+    let lua = Lua::new();
+    lua.gc_collect().unwrap();
+    let data = [0u8; 8192];
+    lua.set_memory_limit(lua.used_memory() + 4096).unwrap();
+    let result = lua.create_function(move |_, i: usize| Ok(data.get(i).copied()));
+    assert!(matches!(result, Err(Error::MemoryError(_))));
+}
+
+#[test]
+fn collecting_for_a_message_keeps_the_close_arguments() {
+    let lua = Lua::new();
+    let fail = lua
+        .create_function(|lua, ()| -> moonlet::Result<()> {
+            drop(lua.create_table_with_capacity(8192, 0)?);
+            lua.set_memory_limit(lua.used_memory() + 2048)?;
+            Err(Error::runtime("x".repeat(4096)))
+        })
+        .unwrap();
+    lua.globals().set("fail", fail).unwrap();
+    let closed: bool = lua
+        .load(
+            r#"
+        local closed = false
+        local mt = {__close = function(v, e) closed = v.ok and #e >= 4096 end}
+        pcall(function()
+            local v <close> = setmetatable({ok = true}, mt)
+            fail()
+        end)
+        return closed
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(closed);
+}
+
+#[test]
+fn a_shared_string_counts_once_in_either_drop_order() {
+    for host_first in [true, false] {
+        let lua = Lua::new();
+        let table = lua.create_table_with_capacity(1, 0).unwrap();
+        lua.gc_collect().unwrap();
+        let base = lua.used_memory();
+        let s = lua.create_string(vec![1; 100_000]).unwrap();
+        table.raw_set(1, s.clone()).unwrap();
+        assert!(lua.used_memory() < base + 110_000);
+        if host_first {
+            drop(s);
+            lua.gc_collect().unwrap();
+            assert!(lua.used_memory() >= base + 100_000);
+            table.raw_set(1, Value::Nil).unwrap();
+        } else {
+            table.raw_set(1, Value::Nil).unwrap();
+            lua.gc_collect().unwrap();
+            assert!(lua.used_memory() >= base + 100_000);
+            drop(s);
+        }
+        lua.gc_collect().unwrap();
+        assert!(lua.used_memory() < base + 10_000);
+    }
+}
+
+#[test]
+fn hash_capacity_must_fit_while_the_old_nodes_are_live() {
+    let lua = Lua::new();
+    let t = lua.create_table_with_capacity(0, 512).unwrap();
+    for k in 1..=512 {
+        t.raw_set(-k, k).unwrap();
+    }
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 20_000).unwrap();
+    assert!(matches!(t.raw_set(-513, 513), Err(Error::MemoryError(_))));
+    lua.set_memory_limit(0).unwrap();
+    t.raw_set(-513, 513).unwrap();
+    assert_eq!(t.raw_get::<i64>(-1).unwrap(), 1);
+}
+
+#[test]
+fn refused_registration_preserves_metatable() {
+    let lua = Lua::new();
+    let t = lua.create_table().unwrap();
+    let old = lua.create_table().unwrap();
+    let new = lua.create_table().unwrap();
+    new.raw_set("__gc", true).unwrap();
+    t.set_metatable(Some(old.clone())).unwrap();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory()).unwrap();
+    assert!(matches!(
+        t.set_metatable(Some(new)),
+        Err(Error::MemoryError(_))
+    ));
+    lua.set_memory_limit(0).unwrap();
+    assert_eq!(t.metatable().unwrap(), Some(old));
+}
+
+#[test]
+fn thread_handle_retries_after_collection() {
+    let lua = Lua::new();
+    let f = lua.load("return 42").into_function().unwrap();
+    drop(lua.create_table_with_capacity(8192, 0).unwrap());
+    lua.set_memory_limit(lua.used_memory()).unwrap();
+    lua.create_thread(f).unwrap();
+}
+
+#[test]
+fn weak_room_belongs_to_tables() {
+    let lua = Lua::new();
+    lua.load("weak={__mode='v'} t={} setmetatable(t,weak)")
+        .exec()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    let before = lua.used_memory();
+    lua.load("for i=1,20000 do setmetatable(t,weak) setmetatable(t,nil) setmetatable(t,weak) end")
+        .exec()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    assert!(lua.used_memory() < before + 8192);
+}
+
+#[test]
+fn dropped_callbacks_release_their_handles_before_retry() {
+    let lua = Lua::new();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 8192).unwrap();
+    for _ in 0..256 {
+        let t = lua.create_table().unwrap();
+        t.set(1, "x".repeat(1000)).unwrap();
+        lua.create_function(move |_, ()| Ok(t.clone())).unwrap();
+    }
+}
+
+#[test]
+fn dropped_callbacks_release_their_buffers_before_retry() {
+    let lua = Lua::new();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 8192).unwrap();
+    for _ in 0..256 {
+        let mut b = lua.create_buffer().unwrap();
+        b.push(&[0; 1000]).unwrap();
+        lua.create_function(move |_, ()| Ok(b.len())).unwrap();
+    }
+}
+
+#[test]
+fn host_allocations_advance_collection_without_a_limit() {
+    let lua = Lua::new();
+    for _ in 0..10000 {
+        lua.create_string([0; 1000]).unwrap();
+    }
+    assert!(lua.used_memory() < 2_000_000);
+}
+
+#[test]
+fn host_writes_and_calls_retry_with_their_arguments() {
+    for call in [true, false] {
+        let lua = Lua::new();
+        let t = lua.create_table().unwrap();
+        let f = lua.load("return ...").into_function().unwrap();
+        let s = lua.create_string("abc").unwrap();
+        lua.gc_collect().unwrap();
+        drop(lua.create_table_with_capacity(8192, 0).unwrap());
+        lua.set_memory_limit(lua.used_memory()).unwrap();
+        if call {
+            let args = moonlet::MultiValue::from_vec(vec![Value::String(s); 1024]);
+            assert_eq!(f.call::<String>(args).unwrap(), "abc");
+        } else {
+            t.set(1, s).unwrap();
+            assert_eq!(t.get::<String>(1).unwrap(), "abc");
+        }
+    }
+}
+
+#[test]
+fn keeping_host_tables_does_not_postpone_script_collection() {
+    let lua = Lua::new();
+    let f = lua.load("x = ('x'):rep(100000)").into_function().unwrap();
+    let mut tables = Vec::new();
+    for _ in 0..100 {
+        f.call::<()>(()).unwrap();
+        tables.push(lua.create_table().unwrap());
+    }
+    assert!(lua.used_memory() < 2_000_000);
+}
+
+#[test]
+fn imported_lookup_keys_do_not_accumulate() {
+    let source = Lua::new();
+    let key = source.create_string(vec![0; 100_000]).unwrap();
+    let lua = Lua::new();
+    let table = lua.create_table().unwrap();
+    for _ in 0..50 {
+        assert!(table.get::<Value>(&key).unwrap().is_nil());
+        assert!(table.raw_get::<Value>(&key).unwrap().is_nil());
+    }
+    assert!(lua.used_memory() < 2_000_000);
+}
+
+#[test]
+fn dead_coroutines_do_not_extend_the_gc_pause() {
+    let lua = Lua::new();
+    let kb: f64 = lua
+        .load(
+            "
+        local function f() end
+        for i = 1, 20000 do coroutine.resume(coroutine.create(f)) end
+        return collectgarbage('count')
+    ",
+        )
+        .eval()
+        .unwrap();
+    assert!(kb < 512., "{kb} KB");
+}
+
+#[test]
+fn pending_finalizers_do_not_extend_the_gc_pause() {
+    let lua = Lua::new();
+    let kb: f64 = lua
+        .load(
+            "
+        local mt = {__gc = function() end}
+        for i = 1, 30000 do setmetatable({('x'):rep(1000)}, mt) end
+        return collectgarbage('count')
+    ",
+        )
+        .eval()
+        .unwrap();
+    assert!(kb < 1200., "{kb} KB");
+}
+
+#[test]
+fn marking_host_functions_stays_within_the_limit() {
+    let lua = Lua::new();
+    lua.gc_collect().unwrap();
+    let limit = lua.used_memory() + (1 << 20);
+    lua.set_memory_limit(limit).unwrap();
+    let mut kept = Vec::new();
+    for i in 0..20000 {
+        match lua.create_function(move |_, ()| Ok(i)) {
+            Ok(f) => kept.push(f),
+            Err(Error::MemoryError(_)) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!((1000..20000).contains(&kept.len()));
+    assert!(
+        lua.used_memory() <= limit,
+        "{} excess bytes",
+        lua.used_memory() - limit
+    );
 }
