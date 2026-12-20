@@ -1,5 +1,6 @@
 //! `string.pack`, `string.unpack`, `string.packsize` (manual §6.4.2).
 
+use super::Bytes;
 use crate::value::*;
 use crate::vm::{Args, Flow, RtError, Vm};
 
@@ -181,10 +182,12 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         little: cfg!(target_endian = "little"),
         max_align: 1,
     };
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Bytes::default();
     let mut arg = 0;
     while let Some((kind, size, pad)) = r.details(vm, &mut h, out.len())? {
-        out.extend(std::iter::repeat_n(0u8, pad));
+        out.reserve(vm, pad + size)?;
+        let data = &mut out.data;
+        data.extend(std::iter::repeat_n(0u8, pad));
         match kind {
             Kind::Int | Kind::Uint => {
                 arg += 1;
@@ -200,13 +203,7 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                         return Err(vm.arg_error(&a, arg, "unsigned overflow"));
                     }
                 }
-                pack_int(
-                    &mut out,
-                    n as u64,
-                    h.little,
-                    size,
-                    kind == Kind::Int && n < 0,
-                );
+                pack_int(data, n as u64, h.little, size, kind == Kind::Int && n < 0);
             }
             Kind::Float | Kind::Double => {
                 arg += 1;
@@ -219,7 +216,7 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                 if !h.little {
                     bytes.reverse();
                 }
-                out.extend_from_slice(&bytes);
+                data.extend_from_slice(&bytes);
             }
             Kind::Char => {
                 arg += 1;
@@ -227,8 +224,8 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                 if s.len() > size {
                     return Err(vm.arg_error(&a, arg, "string longer than given size"));
                 }
-                out.extend_from_slice(&s);
-                out.extend(std::iter::repeat_n(0u8, size - s.len()));
+                data.extend_from_slice(&s);
+                data.extend(std::iter::repeat_n(0u8, size - s.len()));
             }
             Kind::String => {
                 arg += 1;
@@ -236,8 +233,8 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                 if size < 8 && (s.len() as u64) >= (1u64 << (size * 8)) {
                     return Err(vm.arg_error(&a, arg, "string length does not fit in given size"));
                 }
-                pack_int(&mut out, s.len() as u64, h.little, size, false);
-                out.extend_from_slice(&s);
+                pack_int(data, s.len() as u64, h.little, size, false);
+                out.append(vm, &s)?;
             }
             Kind::Zstr => {
                 arg += 1;
@@ -245,16 +242,15 @@ pub(super) fn pack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                 if s.contains(&0) {
                     return Err(vm.arg_error(&a, arg, "string contains zeros"));
                 }
-                out.extend_from_slice(&s);
-                out.push(0);
+                out.append(vm, &s)?;
+                out.push(vm, 0)?;
             }
-            Kind::Padding => out.push(0),
+            Kind::Padding => data.push(0),
             Kind::PadAlign | Kind::Nop => {}
         }
-        vm.check_room(out.capacity())?;
     }
     vm.charge_bytes(out.len())?;
-    let v = Value::Str(vm.heap.new_str_vec(out)?);
+    let v = vm.new_string(&out)?;
     vm.ret(&a, &[v])
 }
 
@@ -340,12 +336,14 @@ pub(super) fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         little: cfg!(target_endian = "little"),
         max_align: 1,
     };
-    let mut results: Vec<Value> = Vec::new();
+    let start = a.base + a.n;
+    let mut end = start;
     while let Some((kind, size, pad)) = r.details(vm, &mut h, pos)? {
         if pad > data.len() - pos || size > data.len() - pos - pad {
             return Err(vm.arg_error(&a, 1, "data string too short"));
         }
         pos += pad;
+        vm.ensure_stack(end + 2)?;
         match kind {
             Kind::Int | Kind::Uint => {
                 let n = unpack_int(
@@ -355,7 +353,8 @@ pub(super) fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                     size,
                     kind == Kind::Int,
                 )?;
-                results.push(Value::Int(n));
+                vm.stack[end] = Value::Int(n);
+                end += 1;
             }
             Kind::Float | Kind::Double => {
                 let mut bytes = data[pos..pos + size].to_vec();
@@ -369,10 +368,12 @@ pub(super) fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                     b.copy_from_slice(&bytes);
                     f64::from_le_bytes(b)
                 };
-                results.push(Value::Float(f));
+                vm.stack[end] = Value::Float(f);
+                end += 1;
             }
             Kind::Char => {
-                results.push(vm.new_string(&data[pos..pos + size])?);
+                vm.stack[end] = vm.new_string(&data[pos..pos + size])?;
+                end += 1;
             }
             Kind::String => {
                 let len = unpack_int(vm, &data[pos..pos + size], h.little, size, false)? as u64;
@@ -380,24 +381,28 @@ pub(super) fn unpack(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
                     return Err(vm.arg_error(&a, 1, "data string too short"));
                 }
                 let from = pos + size;
-                results.push(vm.new_string(&data[from..from + len as usize])?);
+                vm.stack[end] = vm.new_string(&data[from..from + len as usize])?;
+                end += 1;
                 pos += len as usize;
             }
             Kind::Zstr => {
-                let Some(end) = data[pos..].iter().position(|&b| b == 0) else {
+                let Some(len) = data[pos..].iter().position(|&b| b == 0) else {
                     return Err(vm.arg_error(&a, 1, "unfinished string for format 'z'"));
                 };
-                results.push(vm.new_string(&data[pos..pos + end])?);
-                pos += end + 1;
+                vm.stack[end] = vm.new_string(&data[pos..pos + len])?;
+                end += 1;
+                pos += len + 1;
             }
             Kind::Padding | Kind::PadAlign | Kind::Nop => {}
         }
         pos += size;
-        if results.len() > 1_000_000 {
+        if end - start > 1_000_000 {
             return Err(vm.rt_msg("too many results"));
         }
     }
-    results.push(Value::Int(pos as i64 + 1));
-    vm.ensure_stack(a.base + results.len() + 1)?;
-    vm.ret(&a, &results)
+    vm.ensure_stack(end + 1)?;
+    vm.stack[end] = Value::Int(pos as i64 + 1);
+    end += 1;
+    vm.stack.copy_within(start..end, a.base);
+    Ok(Flow::Return(end - start))
 }

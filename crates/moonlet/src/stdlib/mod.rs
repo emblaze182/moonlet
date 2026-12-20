@@ -311,29 +311,37 @@ impl Vm {
     /// "bad argument #i to 'name' (msg)", as C Lua's `luaL_argerror` words
     /// it: the name the caller used (not counting `self` for a method), or
     /// when the caller gave none, `func`'s name among the loaded modules.
-    pub(crate) fn arg_message(
-        &self,
-        called_as: Option<(crate::proto::NameKind, &[u8])>,
+    pub(crate) fn arg_message<'a>(
+        &'a self,
+        called_as: Option<(crate::proto::NameKind, &'a [u8])>,
         func: Option<NativeRef>,
         i: usize,
-        msg: impl std::fmt::Display,
-    ) -> String {
-        let mut pos = i + 1;
-        let name = match called_as {
-            Some((crate::proto::NameKind::Method, m)) => {
+        msg: impl std::fmt::Display + 'a,
+    ) -> impl std::fmt::Display + 'a {
+        std::fmt::from_fn(move |out| {
+            let mut pos = i + 1;
+            if let Some((crate::proto::NameKind::Method, m)) = called_as {
                 pos -= 1;
-                let m = crate::text::name(m);
                 if pos == 0 {
-                    return format!("calling '{m}' on bad self ({msg})");
+                    return write!(
+                        out,
+                        "calling '{}' on bad self ({msg})",
+                        crate::text::quoted_name(m)
+                    );
                 }
-                m
             }
-            Some((crate::proto::NameKind::Constant, _)) | None => func
-                .and_then(|f| self.global_name(f))
-                .unwrap_or_else(|| "?".to_string()),
-            Some((_, n)) => crate::text::name(n),
-        };
-        format!("bad argument #{pos} to '{name}' ({msg})")
+            write!(out, "bad argument #{pos} to '")?;
+            match called_as {
+                Some((crate::proto::NameKind::Constant, _)) | None => {
+                    match func.and_then(|f| self.global_name(f)) {
+                        Some(name) => write!(out, "{name}")?,
+                        None => out.write_str("?")?,
+                    }
+                }
+                Some((_, n)) => write!(out, "{}", crate::text::quoted_name(n))?,
+            }
+            write!(out, "' ({msg})")
+        })
     }
 
     /// Where C Lua's messages and tracebacks find a function its caller
@@ -346,7 +354,7 @@ impl Vm {
     /// it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn global_name(&self, f: NativeRef) -> Option<String> {
+    pub(crate) fn global_name(&self, f: NativeRef) -> Option<impl std::fmt::Display + '_> {
         let is_f = |v: Value| matches!(v, Value::Native(n) if n == f);
         let key = self.heap.str_ref(b"_LOADED")?;
         let Value::Table(loaded) = self.raw_get(self.registry_table?, Value::Str(key)) else {
@@ -358,7 +366,7 @@ impl Vm {
         for (k, v) in loaded.entries() {
             let Value::Str(k) = k else { continue };
             if is_f(v) {
-                found = Some(self.heap.bytes(k).to_vec());
+                found = Some((self.heap.bytes(k), None));
                 break;
             }
             let Value::Table(module) = v else { continue };
@@ -369,17 +377,32 @@ impl Vm {
                 _ => None,
             });
             if let Some(field) = field {
-                found = Some([self.heap.bytes(k), b".", self.heap.bytes(field)].concat());
+                found = Some((self.heap.bytes(k), Some(self.heap.bytes(field))));
                 break;
             }
         }
         self.heap
             .strings
             .add_work(slots.saturating_mul(crate::table::SLOT_WORK));
-        let name = found?;
-        Some(crate::text::name(
-            name.strip_prefix(b"_G.").unwrap_or(&name),
-        ))
+        let (module, field) = found?;
+        Some(std::fmt::from_fn(move |out| {
+            if module == b"_G"
+                && let Some(field) = field
+            {
+                return write!(out, "{}", crate::text::quoted_name(field));
+            }
+            write!(
+                out,
+                "{}",
+                crate::text::quoted_name(module.strip_prefix(b"_G.").unwrap_or(module))
+            )?;
+            if !module.contains(&0)
+                && let Some(field) = field
+            {
+                write!(out, ".{}", crate::text::quoted_name(field))?;
+            }
+            Ok(())
+        }))
     }
 
     /// "bad argument #i to 'f' (T expected, got U)"; out of line and
@@ -388,11 +411,11 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn type_error(&self, a: &Args, i: usize, expected: &str) -> RtError {
         let got = if i >= a.n {
-            "no value".to_string()
+            crate::text::Lossy(b"no value")
         } else {
             self.type_name_of(self.arg(a, i))
         };
-        self.arg_error(a, i, format!("{expected} expected, got {got}"))
+        self.arg_error(a, i, format_args!("{expected} expected, got {got}"))
     }
 
     #[inline]
@@ -563,20 +586,42 @@ impl Vm {
 
     /// Finish a library buffer after a callback. Charge the work once
     /// and keep the bytes until the string has its slot.
-    fn finish_string(&mut self, out: &Vec<u8>) -> Result<Value, RtError> {
+    fn finish_string(&mut self, out: &[u8]) -> Result<Value, RtError> {
         self.charge_bytes(out.len())?;
-        self.or_collect(None, move |vm| {
-            vm.heap.check_str_buffer(out)?;
-            vm.new_string(out)
-        })
+        self.or_collect(None, move |vm| vm.new_string(out))
+    }
+}
+
+pub(crate) use crate::heap::Bytes;
+
+impl Bytes {
+    #[inline]
+    pub fn reserve(&mut self, vm: &mut Vm, extra: usize) -> Result<(), RtError> {
+        if extra > self.data.capacity() - self.data.len() {
+            self.grow_for(vm, extra)?;
+        }
+        Ok(())
     }
 
-    /// Fails with a memory error if `bytes` more would pass the limit; for
-    /// library functions to check before they build something large.
-    pub(crate) fn check_room(&self, bytes: usize) -> Result<(), RtError> {
-        if self.heap.mem.total().saturating_add(bytes) > self.heap.mem.limit {
-            return Err(RtError::memory());
-        }
+    #[inline(never)]
+    fn grow_for(&mut self, vm: &mut Vm, extra: usize) -> Result<(), RtError> {
+        let need = self.len().checked_add(extra).ok_or_else(RtError::memory)?;
+        let buf = &*self;
+        let growth = vm.or_collect(None, move |vm| Ok(buf.growth(&vm.heap.mem, need)?))?;
+        Ok(self.grow(growth)?)
+    }
+
+    #[inline]
+    pub fn append(&mut self, vm: &mut Vm, bytes: &[u8]) -> Result<(), RtError> {
+        self.reserve(vm, bytes.len())?;
+        self.data.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push(&mut self, vm: &mut Vm, byte: u8) -> Result<(), RtError> {
+        self.reserve(vm, 1)?;
+        self.data.push(byte);
         Ok(())
     }
 }

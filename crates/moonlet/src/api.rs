@@ -6,7 +6,7 @@ use crate::heap::{LuaStr, MemoryError, Native, NativeKind};
 use crate::stack::StackGuard;
 use crate::value::Value as V;
 use crate::vm::{Exit, MAX_HOST_DEPTH, Raised, RtError, Vm};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -18,9 +18,6 @@ pub(crate) struct Inner {
     globals: Table,
     /// Root slots of dropped handles, to free at the next chance.
     pub released: RefCell<Vec<u32>>,
-    /// Bytes of buffers dropped while the state was in use, to stop
-    /// counting at the next chance.
-    pub freed: Cell<usize>,
 }
 
 /// A Lua state.
@@ -318,14 +315,41 @@ enum Bytes {
 const _: () = assert!(size_of::<String>() == 24 && size_of::<Value>() == 24);
 
 impl String {
+    #[inline(always)]
+    fn create(vm: &mut Vm, bytes: &[u8]) -> Result<String> {
+        vm.check_gc();
+        // Long strings have a fresh slot. Keep the host's reference
+        // directly instead of looking the allocation up again.
+        if bytes.len() > crate::heap::SHORT_STRING {
+            return with_room(vm, |vm| {
+                let rc = vm.heap.long_bytes(bytes)?;
+                let s = vm.heap.insert_long(rc.clone())?;
+                Ok(String {
+                    bytes: Bytes::Shared(rc, s.idx),
+                })
+            });
+        }
+        let s = with_room(vm, |vm| vm.heap.new_str(bytes))?;
+        Ok(String::of(s.idx, vm.heap.str(s)))
+    }
+
     /// The host's copy of a string of the state.
     #[inline]
     fn of(slot: u32, s: &LuaStr) -> String {
-        match s.shared() {
-            Some(rc) => String {
+        match s {
+            LuaStr::Shared { rc, .. } => String {
                 bytes: Bytes::Shared(rc.clone(), slot),
             },
-            None => String::copy(s.bytes()),
+            // The inline slot already has zeroes past the end. Copy its
+            // first seven bytes in one piece even for a shorter string.
+            LuaStr::Inline { len, bytes, .. } if *len <= 7 => {
+                let mut inline = [0; 7];
+                inline.copy_from_slice(&bytes[..7]);
+                String {
+                    bytes: Bytes::Inline(*len, inline),
+                }
+            }
+            LuaStr::Inline { .. } => String::copy(s.bytes()),
         }
     }
 
@@ -544,9 +568,7 @@ impl PartialEq for Thread {
 /// ```
 pub struct Buffer {
     lua: Weak<Inner>,
-    bytes: Vec<u8>,
-    /// Bytes counted in the state's memory: the capacity of `bytes`.
-    counted: usize,
+    bytes: crate::heap::Bytes,
     /// Bytes pushed since a step was last charged for them.
     uncharged: usize,
 }
@@ -566,11 +588,11 @@ impl Buffer {
     /// was.
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
         let uncharged = self.uncharged + bytes.len();
-        if bytes.len() <= self.bytes.capacity() - self.bytes.len()
+        if bytes.len() <= self.bytes.data.capacity() - self.bytes.data.len()
             && uncharged < crate::stdlib::BYTES_PER_STEP
             && self.lua.strong_count() > 0
         {
-            self.bytes.extend_from_slice(bytes);
+            self.bytes.data.extend_from_slice(bytes);
             self.uncharged = uncharged;
             return Ok(());
         }
@@ -586,13 +608,13 @@ impl Buffer {
             .len()
             .checked_add(bytes.len())
             .ok_or_else(memory_error)?;
-        if needed > self.bytes.capacity() {
+        if needed > self.bytes.data.capacity() {
             self.grow(&mut vm, needed)?;
         }
         let uncharged = self.uncharged + bytes.len();
         charge(&mut vm, (uncharged / crate::stdlib::BYTES_PER_STEP) as u64)?;
         self.uncharged = uncharged % crate::stdlib::BYTES_PER_STEP;
-        self.bytes.extend_from_slice(bytes);
+        self.bytes.data.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -600,27 +622,8 @@ impl Buffer {
     /// else just what is needed.
     fn grow(&mut self, vm: &mut Vm, needed: usize) -> Result<()> {
         vm.check_gc();
-        let doubled = self.bytes.capacity().saturating_mul(2).max(64);
-        let target = if doubled > needed && vm.heap.mem.charge(doubled - self.counted).is_ok() {
-            doubled
-        } else {
-            let more = needed - self.counted;
-            with_room(vm, |vm| vm.heap.mem.charge(more))?;
-            needed
-        };
-        if self
-            .bytes
-            .try_reserve_exact(target - self.bytes.len())
-            .is_err()
-        {
-            vm.heap.mem.release(target - self.counted);
-            return Err(memory_error());
-        }
-        // The allocator may give more than asked for; that counts too.
-        let capacity = self.bytes.capacity();
-        vm.heap.mem.used = vm.heap.mem.used.saturating_add(capacity - target);
-        self.counted = capacity;
-        Ok(())
+        let growth = with_room(vm, |vm| self.bytes.growth(&vm.heap.mem, needed))?;
+        self.bytes.grow(growth).map_err(|_| memory_error())
     }
 
     /// The bytes pushed so far; none once the state is gone.
@@ -632,8 +635,13 @@ impl Buffer {
     }
 
     /// The number of bytes pushed so far; 0 once the state is gone.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.as_bytes().len()
+        if self.lua.strong_count() == 0 {
+            0
+        } else {
+            self.bytes.data.len()
+        }
     }
 
     /// Whether the buffer holds no bytes.
@@ -644,12 +652,12 @@ impl Buffer {
     /// Keeps the first `len` bytes, or all if there are fewer. The
     /// capacity stays, and is still counted.
     pub fn truncate(&mut self, len: usize) {
-        self.bytes.truncate(len);
+        self.bytes.data.truncate(len);
     }
 
     /// Takes all the bytes away. The capacity stays, and is still counted.
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        self.bytes.data.clear();
     }
 
     /// The bytes as a Lua string; the buffer is empty afterwards, keeps its
@@ -659,31 +667,9 @@ impl Buffer {
     /// it was.
     pub fn take_string(&mut self) -> Result<String> {
         let inner = self.state()?;
-        let mut vm = inner.vm()?;
-        let bytes = &self.bytes;
-        vm.check_gc();
-        let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
-        let out = String::of(s.idx, vm.heap.str(s));
-        self.bytes.clear();
+        let out = String::create(&mut *inner.vm()?, &self.bytes)?;
+        self.bytes.data.clear();
         Ok(out)
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if self.counted == 0 {
-            return;
-        }
-        if let Some(inner) = self.lua.upgrade() {
-            match inner.vm.try_borrow_mut() {
-                Ok(mut vm) => vm.heap.mem.release(self.counted),
-                // In use: a collection freed the function that held the
-                // buffer. Released at the next chance.
-                Err(_) => inner
-                    .freed
-                    .set(inner.freed.get().saturating_add(self.counted)),
-            }
-        }
     }
 }
 
@@ -738,7 +724,6 @@ impl Vm {
         let Some(inner) = self.host.upgrade() else {
             return false;
         };
-        self.heap.mem.release(inner.freed.replace(0));
         if inner.released.borrow().is_empty() {
             return false;
         }
@@ -963,6 +948,9 @@ fn to_error(vm: &mut Vm, e: RtError) -> Error {
     match *e.0 {
         Raised::Memory => memory_error(),
         Raised::Steps => Error::StepLimit,
+        Raised::Formatted(b) => {
+            Error::RuntimeError(std::string::String::from_utf8_lossy(&b).into_owned())
+        }
         Raised::Msg(m) => Error::RuntimeError(crate::text::for_host(m)),
         Raised::Host(e) => *e,
         Raised::Handled { value, .. } => to_error(vm, RtError::value(value)),
@@ -1007,7 +995,6 @@ impl Lua {
                     },
                     vm: RefCell::new(vm),
                     released: RefCell::new(Vec::new()),
-                    freed: Cell::new(0),
                 }
             }),
         })
@@ -1049,11 +1036,7 @@ impl Lua {
     /// A string with these bytes.
     #[inline(always)]
     pub fn create_string(&self, bytes: impl AsRef<[u8]>) -> Result<String> {
-        let mut vm = self.inner.vm()?;
-        let bytes = bytes.as_ref();
-        vm.check_gc();
-        let s = with_room(&mut vm, |vm| vm.heap.new_str(bytes))?;
-        Ok(String::of(s.idx, vm.heap.str(s)))
+        String::create(&mut *self.inner.vm()?, bytes.as_ref())
     }
 
     /// An empty table.
@@ -1215,8 +1198,7 @@ impl Lua {
     pub fn create_buffer(&self) -> Result<Buffer> {
         Ok(Buffer {
             lua: Rc::downgrade(&self.inner),
-            bytes: Vec::new(),
-            counted: 0,
+            bytes: crate::heap::Bytes::default(),
             uncharged: 0,
         })
     }

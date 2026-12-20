@@ -2,6 +2,7 @@
 //! six-byte extension of UTF-8; strict decoding (the default) refuses
 //! surrogates and values above U+10FFFF, as the manual says.
 
+use super::Bytes;
 use super::{new_lib, set_field};
 use crate::heap::{Native, NativeKind};
 use crate::lexer::utf8_encode;
@@ -81,13 +82,14 @@ fn posrelat(pos: i64, len: usize) -> i64 {
 }
 
 fn char(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let mut out = Vec::new();
+    let mut out = Bytes::default();
     for i in 0..a.n {
         let code = vm.check_int(&a, i)? as u64;
         if code > u64::from(MAX_UTF) {
             return Err(vm.arg_error(&a, i, "value out of range"));
         }
-        utf8_encode(code as u32, &mut out);
+        out.reserve(vm, 6)?;
+        utf8_encode(code as u32, &mut out.data);
     }
     let s = vm.new_string(&out)?;
     vm.ret(&a, &[s])

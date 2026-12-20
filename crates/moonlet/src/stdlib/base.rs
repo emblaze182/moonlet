@@ -1,8 +1,9 @@
 //! The base library (manual §6.1).
 
+use super::Bytes;
 use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
-use crate::number::{float_to_int, float_to_string};
+use crate::number::float_to_int;
 use crate::value::*;
 use crate::vm::{Args, Builtin, Cont, Event, Flow, RtError, Vm};
 use std::io::Write;
@@ -90,9 +91,10 @@ fn error(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         // Finding the level looks at the frames down to it.
         vm.charge_frames(level as usize, vm.frames.len())?;
         if let Some(at) = vm.position(level as usize) {
-            let mut text = at.into_bytes();
-            text.push(b' ');
-            text.extend_from_slice(vm.heap.bytes(s));
+            let mut text = Bytes::default();
+            text.append(vm, at.as_bytes())?;
+            text.push(vm, b' ')?;
+            text.append(vm, &vm.heap.str(s).held())?;
             return Err(RtError::value(vm.new_string(&text)?));
         }
     }
@@ -131,25 +133,44 @@ pub(crate) fn address(v: Value) -> Option<String> {
     ))
 }
 
-/// `tostring` without `__tostring`: `None` if the value has one.
-pub(crate) fn plain_tostring(vm: &Vm, v: Value) -> Option<Vec<u8>> {
-    if !vm.metamethod(v, vm.event(Event::Tostring)).is_nil() {
-        return None;
-    }
-    Some(match v {
-        Value::Nil => b"nil".to_vec(),
-        Value::Bool(b) => {
-            if b {
-                b"true".to_vec()
-            } else {
-                b"false".to_vec()
-            }
+pub(super) enum Plain {
+    String(HeldStr),
+    Object(Bytes),
+}
+
+impl std::ops::Deref for Plain {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::String(s) => s,
+            Self::Object(b) => b,
         }
-        Value::Int(i) => i.to_string().into_bytes(),
-        Value::Float(f) => float_to_string(f).into_bytes(),
-        Value::Str(s) => vm.heap.bytes(s).to_vec(),
-        _ => format!("{}: {}", vm.type_name_of(v), address(v).unwrap_or_default()).into_bytes(),
-    })
+    }
+}
+
+/// `tostring` without `__tostring`: `None` if the value has one.
+pub(super) fn plain_tostring(vm: &mut Vm, v: Value) -> Result<Option<Plain>, RtError> {
+    if !vm.metamethod(v, vm.event(Event::Tostring)).is_nil() {
+        return Ok(None);
+    }
+    let text = match v {
+        Value::Nil => HeldStr::new(b"nil"),
+        Value::Bool(true) => HeldStr::new(b"true"),
+        Value::Bool(false) => HeldStr::new(b"false"),
+        Value::Int(_) | Value::Float(_) => HeldStr::new(&vm.tostring_basic(v).unwrap_or_default()),
+        Value::Str(s) => vm.heap.str(s).held(),
+        _ => {
+            let addr = address(v).unwrap_or_default();
+            let bytes = vm.or_collect(None, |vm| {
+                Ok(Bytes::utf8(
+                    &vm.heap.mem,
+                    format_args!("{}: {addr}", vm.type_name_of(v)),
+                )?)
+            })?;
+            return Ok(Some(Plain::Object(bytes)));
+        }
+    };
+    Ok(Some(Plain::String(text)))
 }
 
 fn tostring(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -159,7 +180,7 @@ fn tostring(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     {
         return Ok(Flow::Return(1));
     }
-    match plain_tostring(vm, v) {
+    match plain_tostring(vm, v)? {
         Some(text) => {
             let s = vm.new_string(&text)?;
             vm.ret(&a, &[s])
@@ -182,18 +203,18 @@ fn write_out(out: &[u8]) {
 
 /// `print` while a `__tostring` runs: the next argument to write, of `n`,
 /// and the text so far.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct PrintState {
     next: usize,
     n: usize,
-    out: Vec<u8>,
+    out: Bytes,
 }
 
 fn print(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let mut st = PrintState {
         next: 0,
         n: a.n,
-        out: Vec::new(),
+        out: Bytes::default(),
     };
     if print_args(vm, a.base, &mut st)? {
         return Ok(Flow::Return(0));
@@ -207,19 +228,19 @@ fn print_args(vm: &mut Vm, base: usize, st: &mut PrintState) -> Result<bool, RtE
     while st.next < st.n {
         let v = vm.stack[base + st.next];
         if st.next > 0 {
-            st.out.push(b'\t');
+            st.out.push(vm, b'\t')?;
         }
         st.next += 1;
-        let Some(text) = plain_tostring(vm, v) else {
+        let Some(text) = plain_tostring(vm, v)? else {
             let at = base + st.n;
             vm.ensure_stack(at + 3)?;
             vm.stack[at] = vm.metamethod(v, vm.event(Event::Tostring));
             vm.stack[at + 1] = v;
             return Ok(false);
         };
-        st.out.extend_from_slice(&text);
+        st.out.append(vm, &text)?;
     }
-    st.out.push(b'\n');
+    st.out.push(vm, b'\n')?;
     write_out(&st.out);
     Ok(true)
 }
@@ -233,10 +254,10 @@ pub(super) fn print_resume(
     mut st: Box<PrintState>,
 ) -> Result<Flow, RtError> {
     match if n > 0 { vm.stack[at] } else { Value::Nil } {
-        Value::Str(s) => st.out.extend_from_slice(vm.heap.bytes(s)),
+        Value::Str(s) => st.out.append(vm, &vm.heap.str(s).held())?,
         v @ (Value::Int(_) | Value::Float(_)) => st
             .out
-            .extend_from_slice(&vm.tostring_basic(v).unwrap_or_default()),
+            .append(vm, &vm.tostring_basic(v).unwrap_or_default())?,
         _ => return Err(vm.rt_msg("'__tostring' must return a string")),
     }
     if print_args(vm, base, &mut st)? {
@@ -445,7 +466,7 @@ fn getmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 #[derive(Debug)]
 pub(crate) struct LoadState {
     reader: Value,
-    pieces: Vec<u8>,
+    pieces: Bytes,
     name: Option<HeldStr>,
     mode: Option<HeldStr>,
     env: Option<Value>,
@@ -477,13 +498,13 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         Value::Str(s) => {
             let source = vm.heap.str(s).held();
             // C Lua takes the name as a C string: up to its first zero byte.
-            let name = name.map_or_else(|| crate::text::name(&source), |n| crate::text::name(&n));
+            let name = name.as_deref().unwrap_or(&source);
             finish_load(
                 vm,
                 a.base,
                 a.base + a.n,
                 &source,
-                &name,
+                name,
                 mode.as_deref(),
                 env,
             )
@@ -492,7 +513,7 @@ fn load(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             // Call the reader until it gives nil or an empty string.
             let state = LoadState {
                 reader,
-                pieces: Vec::new(),
+                pieces: Bytes::default(),
                 name,
                 mode,
                 env,
@@ -521,29 +542,24 @@ pub(super) fn load_resume(
     let piece = if n > 0 { vm.stack[at] } else { Value::Nil };
     // Numbers count as their text, as everywhere a string is expected.
     let text = match piece {
-        Value::Str(s) => Some(vm.heap.bytes(s).to_vec()),
-        Value::Int(_) | Value::Float(_) => vm.tostring_basic(piece),
+        Value::Str(s) => Some(vm.heap.str(s).held()),
+        Value::Int(_) | Value::Float(_) => vm.tostring_basic(piece).map(|b| HeldStr::new(&b)),
         _ => None,
     };
     match (piece, text) {
         (_, Some(bytes)) if !bytes.is_empty() => {
-            state.pieces.extend_from_slice(&bytes);
-            let len = state.pieces.len();
-            vm.or_collect(Some(at), move |vm| vm.check_room(len))?;
+            state.pieces.append(vm, &bytes)?;
             call_reader(vm, at, state)
         }
         (Value::Nil, _) | (_, Some(_)) => {
-            let name = state
-                .name
-                .as_ref()
-                .map_or_else(|| "=(load)".to_string(), |n| crate::text::name(n));
+            let name = state.name.as_deref().unwrap_or(b"=(load)");
             let source = std::mem::take(&mut state.pieces);
             finish_load(
                 vm,
                 base,
                 at,
                 &source,
-                &name,
+                name,
                 state.mode.as_deref(),
                 state.env,
             )
@@ -565,15 +581,14 @@ fn finish_load(
     base: usize,
     call_end: usize,
     source: &[u8],
-    name: &str,
+    name: &[u8],
     mode: Option<&[u8]>,
     env: Option<Value>,
 ) -> Result<Flow, RtError> {
-    let fail = |vm: &mut Vm, msg: String| -> Result<Flow, RtError> {
-        let text = crate::text::to_bytes(&msg);
+    let fail = |vm: &mut Vm, text: &str| -> Result<Flow, RtError> {
         let m = vm.or_collect(Some(call_end), |vm| {
             vm.ensure_stack(base + 2)?;
-            vm.new_string(&text)
+            vm.message_string(text)
         })?;
         vm.stack[base] = Value::Nil;
         vm.stack[base + 1] = m;
@@ -587,27 +602,44 @@ fn finish_load(
             ("text", b't')
         };
         if !mode.contains(&letter) {
+            let msg = vm.or_collect(Some(call_end), |vm| {
+                Ok(Bytes::utf8(
+                    &vm.heap.mem,
+                    format_args!(
+                        "attempt to load a {kind} chunk (mode is '{}')",
+                        crate::text::quoted_name(mode)
+                    ),
+                )?)
+            })?;
             return fail(
                 vm,
-                format!(
-                    "attempt to load a {kind} chunk (mode is '{}')",
-                    crate::text::name(mode)
-                ),
+                std::str::from_utf8(&msg).map_err(|_| RtError::memory())?,
             );
         }
     }
     if binary {
-        return fail(vm, "attempt to load a binary chunk (not supported)".into());
+        return fail(vm, "attempt to load a binary chunk (not supported)");
     }
     // Compiling costs up to about 100 ns a byte (a table of names): one
     // step per byte keeps a step's time bounded.
     vm.charge_steps(source.len())?;
+    let name = crate::text::quoted_name(name);
+    let encoded;
+    let name = match std::str::from_utf8(name.0) {
+        Ok(s) if !s.chars().any(crate::text::is_byte) => s,
+        _ => {
+            encoded = vm.or_collect(Some(call_end), |vm| {
+                Ok(Bytes::utf8(&vm.heap.mem, format_args!("{name}"))?)
+            })?;
+            std::str::from_utf8(&encoded).map_err(|_| RtError::memory())?
+        }
+    };
     match super::load_chunk_with_room(vm, source, name, env, Some(call_end)) {
         Ok(f) => {
             vm.stack[base] = f;
             Ok(Flow::Return(1))
         }
-        Err(LoadError::Syntax(message, _)) => fail(vm, message),
+        Err(LoadError::Syntax(message, _)) => fail(vm, &message),
         Err(LoadError::Memory) => Err(RtError::memory()),
     }
 }
@@ -641,7 +673,7 @@ fn collectgarbage(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             vm.ret(&a, &[Value::Int(0)])
         }
         b"count" => {
-            let kb = vm.heap.mem.used as f64 / 1024.0;
+            let kb = vm.heap.mem.live() as f64 / 1024.0;
             vm.ret(&a, &[Value::Float(kb)])
         }
         b"step" => {
@@ -665,12 +697,12 @@ fn collectgarbage(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         b"isrunning" => vm.ret(&a, &[Value::Bool(!vm.gc_stopped)]),
         b"stop" => {
             vm.gc_stopped = true;
-            vm.heap.mem.threshold = usize::MAX;
+            vm.heap.mem.set_threshold(usize::MAX);
             vm.ret(&a, &[Value::Int(0)])
         }
         b"restart" => {
             vm.gc_stopped = false;
-            vm.heap.mem.threshold = vm.heap.mem.used;
+            vm.heap.mem.set_threshold(vm.heap.mem.live());
             vm.ret(&a, &[Value::Int(0)])
         }
         b"setpause" => {
@@ -704,7 +736,7 @@ fn collectgarbage(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             vm.ret(&a, &[s])
         }
         other => {
-            let msg = format!("invalid option '{}'", crate::text::lossless(other));
+            let msg = format_args!("invalid option '{}'", crate::text::Quoted(other));
             Err(vm.arg_error(&a, 0, msg))
         }
     }
@@ -719,10 +751,10 @@ fn gc_param(vm: &mut Vm, a: &Args, n: usize, default: u32) -> Result<u32, RtErro
 /// `warn(msg1, ...)`: the pieces joined, to the host's warning function;
 /// `@on` and `@off` alone turn warnings on and off.
 fn warn(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let mut msg = Vec::new();
+    let mut msg = Bytes::default();
     for i in 0..a.n.max(1) {
         let piece = vm.check_str(&a, i)?;
-        msg.extend_from_slice(&piece);
+        msg.append(vm, &piece)?;
     }
     if a.n == 1 && msg.first() == Some(&b'@') {
         match &msg[..] {
@@ -731,7 +763,7 @@ fn warn(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             _ => {}
         }
     } else {
-        vm.warning(&msg);
+        vm.warning(&msg)?;
     }
     vm.ret(&a, &[])
 }

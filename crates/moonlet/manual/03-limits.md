@@ -1,6 +1,6 @@
 # Limits
 
-A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. Two cases are not mended yet: [unwinding a deep stack](#unwinding-a-deep-stack) can hold the program up after a limit was reached, and [working memory](#memory) can pass the memory limit for a time.
+A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. Two cases are not mended yet: [unwinding a deep stack](#unwinding-a-deep-stack) can hold the program up after a limit was reached, and [compiling](#memory) can pass the memory limit for a time.
 
 ```rust
 use moonlet::{Error, Lua};
@@ -38,10 +38,10 @@ fn main() -> moonlet::Result<()> {
 
 `set_memory_limit(bytes)` bounds what the state holds, counted as below; 0 means no limit. It returns the limit before. `used_memory()` says what the state holds now.
 
-- **What is counted:** every object, what it owns (a string's bytes, a table's parts, a coroutine's stack), the handles the host keeps, the collector's own lists, and the host's buffers ([Writing a library](07-libraries.md)). Compiled code counts too, so source whose code needs more than the limit leaves is a memory error.
+- **What is counted:** every object, what it owns (a string's bytes, a table's parts, a coroutine's stack), the handles the host keeps, the collector's own lists, what a library function gathers while it works, and the host's buffers ([Writing a library](07-libraries.md)). Compiled code counts too, so source whose code needs more than the limit leaves is a memory error.
 - **What freeing gives back:** when the collector frees an object, what the object owned is given back. Its slot, a few dozen bytes, is kept for the next object and still counts. So a state that once held a million tables keeps a million slots. A script's `collectgarbage("count")` shows what is in use, the host's handles and buffers included; `used_memory()` shows the kept slots as well.
 - **What is never counted:** Rust memory that a host function or a captured value points to ([Writing a library](07-libraries.md)), and the source while `Lua::load` holds it.
-- **What is not counted yet:** part of the working memory of the compiler and of some library functions (`string.format`, `string.unpack` and `table.sort` among them), or it is counted only when their work is done. Compiling a long list of constants went 11 MB past the limit, library functions on large values up to 2 MB (measured on 2026-12-19). It is given back when the work is done. So limit the size of the source you accept, and do not give a state the machine's last megabytes.
+- **What is not counted yet:** part of the working memory of the compiler, or it is counted only when the work is done. Compiling a long list of constants went 11 MB past the limit (measured on 2026-12-19). It is given back when the work is done. So limit the size of the source you accept, and do not give a state the machine's last megabytes.
 - **Reaching the limit** is the error "not enough memory". Before an allocation fails, moonlet collects garbage and tries again, compiling and the host's own operations included. Under a step limit the collection is paid for in steps; if too few are left, the operation fails. A handle to an object is refused in the same way, so a function whose result finds no room has run, though its call fails. A script may catch the error with `pcall`, and the state goes on.
 
 ## Steps

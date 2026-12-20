@@ -1,5 +1,6 @@
 //! `string.find`, `match`, `gmatch` and `gsub` (manual §6.4.1).
 
+use super::Bytes;
 use super::LibCont;
 use super::pattern::{Capture, Matcher, PatError, SPECIALS, first_byte};
 use crate::heap::{HeldStr, Native, NativeKind};
@@ -173,7 +174,7 @@ pub(super) fn gmatch(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 fn gmatch_next(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    let up = vm.heap.native(a.func).upvals.to_vec();
+    let up = &vm.heap.native(a.func).upvals;
     let (Value::Str(sr), Value::Str(pr), Value::Int(pos), Value::Int(last)) =
         (up[0], up[1], up[2], up[3])
     else {
@@ -227,7 +228,7 @@ pub(crate) struct Gsub {
     last: Option<usize>,
     n: i64,
     max_n: i64,
-    out: Vec<u8>,
+    out: Bytes,
     /// Whether any replacement changed something; if none did, the
     /// subject itself is returned.
     changed: bool,
@@ -271,7 +272,7 @@ pub(super) fn gsub(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         last: None,
         n: 0,
         max_n,
-        out: Vec::new(),
+        out: Bytes::default(),
         changed: false,
         pending: (0, 0),
         at: a.base + a.n.max(4),
@@ -282,8 +283,8 @@ pub(super) fn gsub(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 /// Adds a replacement string with `%0`..`%9` and `%%` for the match from
 /// `s` to `e`.
 fn add_string(
-    vm: &Vm,
-    out: &mut Vec<u8>,
+    vm: &mut Vm,
+    out: &mut Bytes,
     src: &[u8],
     m: &Matcher,
     repl: &[u8],
@@ -295,7 +296,7 @@ fn add_string(
         let c = repl[i];
         i += 1;
         if c != b'%' {
-            out.push(c);
+            out.push(vm, c)?;
             continue;
         }
         let Some(&d) = repl.get(i) else {
@@ -303,16 +304,16 @@ fn add_string(
         };
         i += 1;
         if d == b'%' {
-            out.push(b'%');
+            out.push(vm, b'%')?;
         } else if d == b'0' {
-            out.extend_from_slice(&src[s..e]);
+            out.append(vm, &src[s..e])?;
         } else if d.is_ascii_digit() {
             match m
                 .get_capture((d - b'1') as usize, s, e)
                 .map_err(|err| pattern_error(vm, err))?
             {
-                Capture::Str(bytes) => out.extend_from_slice(bytes),
-                Capture::Position(n) => out.extend_from_slice(n.to_string().as_bytes()),
+                Capture::Str(bytes) => out.append(vm, bytes)?,
+                Capture::Position(n) => out.append(vm, n.to_string().as_bytes())?,
             }
         } else {
             return Err(vm.rt_msg("invalid use of '%' in replacement string"));
@@ -322,19 +323,19 @@ fn add_string(
 }
 
 /// False or nil keeps the match. Returns whether it was replaced.
-fn add_result(vm: &Vm, out: &mut Vec<u8>, v: Value, matched: &[u8]) -> Result<bool, RtError> {
+fn add_result(vm: &mut Vm, out: &mut Bytes, v: Value, matched: &[u8]) -> Result<bool, RtError> {
     match v {
         Value::Nil | Value::Bool(false) => {
-            out.extend_from_slice(matched);
+            out.append(vm, matched)?;
             return Ok(false);
         }
-        Value::Str(r) => out.extend_from_slice(vm.heap.bytes(r)),
+        Value::Str(r) => out.append(vm, &vm.heap.str(r).held())?,
         Value::Int(_) | Value::Float(_) => {
-            out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
+            out.append(vm, &vm.tostring_basic(v).unwrap_or_default())?
         }
         other => {
             let t = vm.type_name_of(other);
-            return Err(vm.rt_msg(format!("invalid replacement value (a {t})")));
+            return Err(vm.rt_msg(format_args!("invalid replacement value (a {t})")));
         }
     }
     Ok(true)
@@ -352,7 +353,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
         if let Some(b) = first {
             // The bytes before the next place a match can start are kept.
             let next = m.skip_to(st.pos, b);
-            st.out.extend_from_slice(&src[st.pos..next]);
+            st.out.append(vm, &src[st.pos..next])?;
             st.pos = next;
             if st.pos >= src.len() {
                 vm.set_step_budget(m.budget);
@@ -368,7 +369,7 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
                 match st.repl {
                     Value::Str(r) => {
                         st.changed = true;
-                        add_string(vm, &mut st.out, src, &m, vm.heap.bytes(r), s, e)?;
+                        add_string(vm, &mut st.out, src, &m, &vm.heap.str(r).held(), s, e)?;
                     }
                     v @ (Value::Int(_) | Value::Float(_)) => {
                         let repl = vm.tostring_basic(v).unwrap_or_default();
@@ -405,15 +406,13 @@ fn run(vm: &mut Vm, base: usize, mut st: Box<Gsub>) -> Result<Flow, RtError> {
             }
             _ => {
                 if st.pos < src.len() {
-                    st.out.push(src[st.pos]);
+                    st.out.push(vm, src[st.pos])?;
                     st.pos += 1;
                 } else {
                     break;
                 }
             }
         }
-        let capacity = st.out.capacity();
-        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
         if st.anchor {
             break;
         }
@@ -429,8 +428,7 @@ fn finish(vm: &mut Vm, base: usize, st: &mut Gsub) -> Result<Flow, RtError> {
         vm.stack[base + 1] = Value::Int(st.n);
         return Ok(Flow::Return(2));
     }
-    st.out
-        .extend_from_slice(&st.src[st.pos.min(st.src.len())..]);
+    st.out.append(vm, &st.src[st.pos.min(st.src.len())..])?;
     vm.stack[base] = vm.finish_string(&st.out)?;
     vm.stack[base + 1] = Value::Int(st.n);
     Ok(Flow::Return(2))

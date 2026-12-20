@@ -89,6 +89,6 @@ Error messages carry the chunk's name, and any script can read the names of the 
 
 ## Finalizers, warnings and closing
 
-- **Finalizers:** a table's `__gc` finalizer runs Lua code, but only inside a call from the host, under that call's limits. `gc_collect` frees tables, and leaves their finalizers for the next call.
+- **Finalizers:** a table's `__gc` finalizer runs Lua code, but only inside a call from the host, under that call's limits. Host allocations and `gc_collect` can queue finalizers. They never invoke Lua themselves. With automatic collection running, the VM runs queued finalizers when it next enters Lua or resumes the script after a host function returns. A host function that calls Lua can therefore see finalizers run during that nested call. A host function that makes many finalizable objects in one call needs room for them until it returns.
 - **Dropping a state** runs no Lua code at all. `Lua::close()` runs every finalizer once, under the limits, as C Lua's `lua_close` does.
 - **Warnings** (`warn`, and errors in finalizers) go nowhere until the host sets a function for them with `set_warning_function`. They start off; scripts turn them on with `warn("@on")`.

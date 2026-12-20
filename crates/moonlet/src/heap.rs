@@ -20,6 +20,7 @@ pub(crate) struct MemoryError;
 pub(crate) struct Mem {
     /// Bytes of the live objects (each its arena slot) and what they own.
     pub used: usize,
+    temporary: Rc<Cell<usize>>,
     /// The part of `used` to check against the thread inventory.
     #[cfg(test)]
     pub thread_bytes: usize,
@@ -28,17 +29,190 @@ pub(crate) struct Mem {
     pub refuse: usize,
     /// Spare arena slots and the actual storage of bookkeeping lists.
     pub reserved: usize,
-    /// The most `used + reserved` may be.
+    /// The most `total()` may be.
     pub limit: usize,
-    /// When `used` passes this, the next safe point collects a step.
+    /// Live bytes at which the collector is due.
     pub threshold: usize,
+    /// The same threshold in ordinary heap bytes. A drop can only
+    /// make this early, so recheck on the slow path before doing work.
+    pub trigger: Cell<usize>,
+}
+
+/// A temporary can outlive a call, even the thread that started it.
+/// Keep its part of the total reachable when a continuation is dropped.
+#[derive(Debug)]
+pub(crate) struct Temporary {
+    total: Rc<Cell<usize>>,
+    bytes: usize,
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Bytes {
+    pub data: Vec<u8>,
+    charge: Option<Temporary>,
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Bytes {
+    pub(crate) fn copy(mem: &Mem, bytes: &[u8]) -> Result<Self, MemoryError> {
+        Ok(Self {
+            charge: Some(mem.temporary(bytes.len())?),
+            data: bytes.to_vec(),
+        })
+    }
+
+    /// Double if there is room. Otherwise take only the bytes required.
+    #[inline]
+    pub(crate) fn growth(&self, mem: &Mem, need: usize) -> Result<(usize, Temporary), MemoryError> {
+        let old = self.data.capacity();
+        let target = old.saturating_mul(2).max(64);
+        if target > need
+            && target <= isize::MAX as usize
+            && let Ok(c) = mem.temporary(target - old)
+        {
+            return Ok((target, c));
+        }
+        Ok((need, mem.temporary(need - old)?))
+    }
+
+    #[inline]
+    pub(crate) fn grow(
+        &mut self,
+        (size, mut charge): (usize, Temporary),
+    ) -> Result<(), MemoryError> {
+        self.data
+            .try_reserve_exact(size - self.len())
+            .map_err(|_| MemoryError)?;
+        // An allocator may return more space than requested.
+        let extra = self.data.capacity() - size;
+        if extra != 0 {
+            charge.total.set(charge.total.get().saturating_add(extra));
+            charge.bytes += extra;
+        }
+        if let Some(held) = &mut self.charge {
+            held.bytes += charge.bytes;
+            charge.bytes = 0;
+        } else {
+            self.charge = Some(charge);
+        }
+        Ok(())
+    }
+}
+
+/// Formatting can borrow the heap (a name, or an entire traceback).
+/// Its caller retries the operation as a whole if it runs out of room.
+struct Writer<'a> {
+    buf: &'a mut Bytes,
+    mem: &'a Mem,
+    decode: bool,
+}
+
+impl std::fmt::Write for Writer<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let buf = &mut self.buf;
+        if s.len() > buf.data.capacity() - buf.len() {
+            let need = buf.len().checked_add(s.len()).ok_or(std::fmt::Error)?;
+            let growth = buf.growth(self.mem, need).map_err(|_| std::fmt::Error)?;
+            buf.grow(growth).map_err(|_| std::fmt::Error)?;
+        }
+        if self.decode && s.chars().any(crate::text::is_byte) {
+            crate::text::decode_into(s, &mut buf.data);
+        } else {
+            buf.data.extend_from_slice(s.as_bytes());
+        }
+        Ok(())
+    }
+}
+
+impl Bytes {
+    pub(crate) fn write(
+        &mut self,
+        mem: &Mem,
+        args: std::fmt::Arguments<'_>,
+    ) -> Result<(), MemoryError> {
+        std::fmt::write(
+            &mut Writer {
+                buf: self,
+                mem,
+                decode: true,
+            },
+            args,
+        )
+        .map_err(|_| MemoryError)
+    }
+
+    pub(crate) fn utf8(mem: &Mem, args: std::fmt::Arguments<'_>) -> Result<Self, MemoryError> {
+        let mut out = Self::default();
+        std::fmt::write(
+            &mut Writer {
+                buf: &mut out,
+                mem,
+                decode: false,
+            },
+            args,
+        )
+        .map_err(|_| MemoryError)?;
+        Ok(out)
+    }
+
+    pub(crate) fn formatted(mem: &Mem, args: std::fmt::Arguments<'_>) -> Result<Self, MemoryError> {
+        let mut out = Self::default();
+        out.write(mem, args)?;
+        Ok(out)
+    }
 }
 
 impl Mem {
+    pub(crate) fn set_threshold(&mut self, threshold: usize) {
+        self.threshold = threshold;
+        self.trigger
+            .set(threshold.saturating_sub(self.temporary.get()));
+    }
+
+    #[inline]
+    pub(crate) fn temporary(&self, bytes: usize) -> Result<Temporary, MemoryError> {
+        self.check(bytes)?;
+        let total = self.temporary.get() + bytes;
+        self.temporary.set(total);
+        self.trigger.set(self.threshold.saturating_sub(total));
+        Ok(Temporary {
+            total: self.temporary.clone(),
+            bytes,
+        })
+    }
+
     /// All the bytes held: what the limit bounds.
     #[inline]
     pub(crate) fn total(&self) -> usize {
-        self.used + self.reserved
+        self.live() + self.reserved
+    }
+
+    pub(crate) fn live(&self) -> usize {
+        self.used + self.temporary.get()
+    }
+
+    #[inline]
+    pub(crate) fn check(&self, bytes: usize) -> Result<(), MemoryError> {
+        if self
+            .total()
+            .checked_add(bytes)
+            .is_none_or(|n| n > self.limit)
+        {
+            return Err(MemoryError);
+        }
+        Ok(())
     }
 
     /// Counts `bytes` more, if the limit allows.
@@ -51,26 +225,14 @@ impl Mem {
                 return Err(MemoryError);
             }
         }
-        if self
-            .total()
-            .checked_add(bytes)
-            .is_none_or(|n| n > self.limit)
-        {
-            return Err(MemoryError);
-        }
+        self.check(bytes)?;
         self.used += bytes;
         Ok(())
     }
 
     /// Checks storage for arena slots and bookkeeping before growth.
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<(), MemoryError> {
-        if self
-            .total()
-            .checked_add(bytes)
-            .is_none_or(|n| n > self.limit)
-        {
-            return Err(MemoryError);
-        }
+        self.check(bytes)?;
         self.reserved += bytes;
         Ok(())
     }
@@ -876,6 +1038,9 @@ impl Heap {
         let seed = random_seed();
         Heap {
             mem: Mem {
+                temporary: Rc::default(),
+                threshold: 256 << 10,
+                trigger: Cell::new(256 << 10),
                 used: 0,
                 #[cfg(test)]
                 thread_bytes: 0,
@@ -883,7 +1048,6 @@ impl Heap {
                 refuse: 0,
                 reserved: GRAY * size_of::<Gray>(),
                 limit: usize::MAX,
-                threshold: 256 << 10,
             },
             gc: Gc {
                 phase: Phase::Pause,
@@ -922,11 +1086,16 @@ impl Heap {
 
     // ---- strings ----
 
+    #[inline]
+    pub(crate) fn long_bytes(&mut self, bytes: &[u8]) -> Result<Rc<[u8]>, MemoryError> {
+        self.mem.charge(LuaStr::block(bytes.len()))?;
+        Ok(Rc::from(bytes))
+    }
+
     pub(crate) fn new_str(&mut self, bytes: &[u8]) -> Result<StrRef, MemoryError> {
         if bytes.len() > SHORT_STRING {
-            let size = LuaStr::block(bytes.len());
-            self.mem.charge(size)?;
-            return self.insert_long(Rc::from(bytes));
+            let rc = self.long_bytes(bytes)?;
+            return self.insert_long(rc);
         }
         let h = intern_hash(self.seed, bytes);
         if let Some(found) = self.interned(bytes, h) {
@@ -986,20 +1155,20 @@ impl Heap {
         None
     }
 
-    /// A long string and the buffer it comes from coexist briefly.
-    pub(crate) fn check_str_buffer(&self, bytes: &Vec<u8>) -> Result<(), MemoryError> {
-        if bytes.len() > SHORT_STRING {
-            let both = bytes.capacity().saturating_add(LuaStr::block(bytes.len()));
-            if self.mem.total().saturating_add(both) > self.mem.limit {
-                return Err(MemoryError);
+    pub(crate) fn mapped_string(
+        &mut self,
+        bytes: impl ExactSizeIterator<Item = u8>,
+    ) -> Result<StrRef, MemoryError> {
+        let len = bytes.len();
+        if len <= SHORT_STRING {
+            let mut short = [0; SHORT_STRING];
+            for (dst, b) in short.iter_mut().zip(bytes) {
+                *dst = b;
             }
+            return self.new_str(&short[..len]);
         }
-        Ok(())
-    }
-
-    pub(crate) fn new_str_vec(&mut self, bytes: Vec<u8>) -> Result<StrRef, MemoryError> {
-        self.check_str_buffer(&bytes)?;
-        self.new_str(&bytes)
+        self.mem.charge(LuaStr::block(len))?;
+        self.insert_long(bytes.collect())
     }
 
     fn insert_short(&mut self, bytes: &[u8], hash: u32) -> Result<StrRef, MemoryError> {
@@ -1065,7 +1234,8 @@ impl Heap {
         Ok(())
     }
 
-    fn insert_long(&mut self, bytes: Rc<[u8]>) -> Result<StrRef, MemoryError> {
+    #[inline(always)]
+    pub(crate) fn insert_long(&mut self, bytes: Rc<[u8]>) -> Result<StrRef, MemoryError> {
         let s = LuaStr::Shared {
             word: Cell::new(0),
             rc: bytes,
@@ -1873,7 +2043,7 @@ impl Heap {
         // Estimate the share held only for finalization from the work
         // tracing it. All bytes still count, but only ordinary survivors
         // earn room to grow before the next cycle.
-        let used = mem.used;
+        let used = mem.live();
         let mut live = used as u128;
         if self.revival_work != 0 {
             live = live * self.mark_work as u128
@@ -1885,7 +2055,7 @@ impl Heap {
             let headroom = (mem.limit.saturating_sub(mem.total())) / 2;
             next = next.min(used + headroom);
         }
-        mem.threshold = next;
+        mem.set_threshold(next);
     }
 
     #[cfg(test)]

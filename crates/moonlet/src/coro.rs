@@ -314,7 +314,7 @@ impl Vm {
             && let Err(e) = self.room_back(id, need, base + n)
         {
             self.frames.pop();
-            self.conts.pop();
+            self.heap.mem.pop_cont(&mut self.conts);
             self.resume_chain.pop();
             self.info[self.current as usize].status = Status::Running;
             if wrap {
@@ -404,7 +404,7 @@ impl Vm {
             _ => return Ok(Called::Lua),
         };
         self.frames.pop();
-        self.conts.pop();
+        self.heap.mem.pop_cont(&mut self.conts);
         Ok(match self.native_return(func, src, n, nres, Ret::Values)? {
             Called::Host => Called::Host,
             Called::Lua | Called::Done => Called::Lua,
@@ -636,10 +636,17 @@ impl Vm {
         }
         Some(match value {
             Value::Str(s) => {
-                let msg = crate::text::lossless(self.heap.bytes(s));
-                match self.caller_position_below_cont() {
-                    Some(at) => RtError::msg(format!("{at}{msg}")),
-                    None => RtError::value(value),
+                let Some(at) = self.caller_position_below_cont() else {
+                    return Some(RtError::value(value));
+                };
+                let msg = self.heap.str(s).held();
+                let mut bytes = crate::heap::Bytes::default();
+                match bytes
+                    .append(self, at.as_bytes())
+                    .and_then(|_| bytes.append(self, &msg))
+                {
+                    Ok(()) => RtError(Box::new(Raised::Formatted(Box::new(bytes)))),
+                    Err(e) => e,
                 }
             }
             other => RtError::value(other),
@@ -675,7 +682,7 @@ impl Vm {
     fn release_thread_stack(&mut self, id: u32) {
         if let Some(s) = self.saved_mut(id) {
             let bytes = s.stack_bytes();
-            let owned: usize = s.conts.iter().map(Cont::owned).sum();
+            let mut conts = std::mem::take(&mut s.conts);
             let unwinding = s.unwinding.capacity() * size_of::<RtError>();
             // Its hook stays, as C Lua's does (`debug.gethook`).
             *s = Saved {
@@ -683,7 +690,10 @@ impl Vm {
                 ..Saved::default()
             };
             self.heap.mem.release_thread(bytes);
-            self.heap.mem.release(owned + unwinding);
+            self.heap.mem.release(unwinding);
+            while !conts.is_empty() {
+                self.heap.mem.pop_cont(&mut conts);
+            }
         }
     }
 

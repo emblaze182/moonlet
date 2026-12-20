@@ -5,6 +5,7 @@
 //! The standard library knows no time zones, so local time is UTC here:
 //! `os.date("%H")` and `os.date("!%H")` agree.
 
+use super::Bytes;
 use super::{new_lib, set_field};
 use crate::heap::HeldStr;
 use crate::value::*;
@@ -243,21 +244,21 @@ fn iso_week(tm: &Tm) -> (i64, i64) {
 /// with the `E` and `O` modifiers, which change nothing in that locale).
 /// `utc`: a `!` format, whose zone glibc names "GMT".
 fn strftime(
-    vm: &Vm,
+    vm: &mut Vm,
     a: &Args,
     fmt: &[u8],
     tm: &Tm,
     utc: bool,
-    out: &mut Vec<u8>,
+    out: &mut Bytes,
 ) -> Result<(), RtError> {
     // As C Lua: the message quotes the rest of the format, a C string.
-    let invalid = |rest: &[u8]| {
+    let invalid = |vm: &Vm, rest: &[u8]| {
         vm.arg_error(
             a,
             0,
-            format!(
+            format_args!(
                 "invalid conversion specifier '%{}'",
-                crate::text::name(rest)
+                crate::text::quoted_name(rest)
             ),
         )
     };
@@ -266,11 +267,11 @@ fn strftime(
         let c = fmt[i];
         i += 1;
         if c != b'%' {
-            out.push(c);
+            out.push(vm, c)?;
             continue;
         }
         let Some(&first) = fmt.get(i) else {
-            return Err(invalid(b""));
+            return Err(invalid(vm, b""));
         };
         let conv = match (first, fmt.get(i + 1).copied()) {
             (b'E', Some(c @ (b'c' | b'C' | b'x' | b'X' | b'y' | b'Y'))) => {
@@ -287,7 +288,7 @@ fn strftime(
                 i += 2;
                 c
             }
-            (b'E' | b'O', _) => return Err(invalid(&fmt[i..])),
+            (b'E' | b'O', _) => return Err(invalid(vm, &fmt[i..])),
             (c, _) => {
                 i += 1;
                 c
@@ -349,9 +350,9 @@ fn strftime(
             b'z' => "+0000".to_string(),
             b'Z' => if utc { "GMT" } else { "UTC" }.to_string(),
             b'%' => "%".to_string(),
-            _ => return Err(invalid(&fmt[i - 1..])),
+            _ => return Err(invalid(vm, &fmt[i - 1..])),
         };
-        out.extend_from_slice(text.as_bytes());
+        out.append(vm, text.as_bytes())?;
     }
     Ok(())
 }
@@ -387,7 +388,7 @@ fn date(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         set_field(vm, table, "isdst", Value::Bool(false))?;
         return vm.ret(&a, &[Value::Table(table)]);
     }
-    let mut out = Vec::new();
+    let mut out = Bytes::default();
     strftime(vm, &a, fmt, &tm, utc, &mut out)?;
     let s = vm.new_string(&out)?;
     vm.ret(&a, &[s])
@@ -411,7 +412,7 @@ fn setlocale(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             b"time",
         ];
         if !known.contains(&&c[..]) {
-            let msg = format!("invalid option '{}'", crate::text::name(c));
+            let msg = format_args!("invalid option '{}'", crate::text::quoted_name(c));
             return Err(vm.arg_error(&a, 1, msg));
         }
     }

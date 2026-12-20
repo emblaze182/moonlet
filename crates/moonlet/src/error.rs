@@ -70,48 +70,45 @@ impl Error {
 }
 
 impl Error {
-    /// What a script sees when a host function returns this error: the
-    /// message alone, without this type's "runtime error: " and the like,
-    /// as a C library's `lua_error` would raise it.
-    pub(crate) fn script_text(&self) -> String {
-        match self {
-            Error::RuntimeError(m) => m.clone(),
-            Error::SyntaxError { message, .. } => message.clone(),
-            other => other.to_string(),
+    /// The problem inside "bad argument #1 to 'f' (...)". Write into
+    /// the message directly: a host can supply an arbitrarily long cause.
+    pub(crate) fn argument_problem(&self) -> impl fmt::Display + '_ {
+        let mut error = self;
+        while let Error::BadArgument { cause, .. } = error {
+            error = cause;
         }
-    }
-
-    /// What is wrong with an argument, in C Lua's words where it has some
-    /// ("string expected, got table"), for "bad argument #1 to 'f' (...)".
-    pub(crate) fn argument_problem(&self) -> String {
-        let Error::FromLuaConversionError { from, to, message } = self else {
-            return match self {
-                Error::BadArgument { cause, .. } => cause.argument_problem(),
-                other => other.script_text(),
-            };
-        };
-        let expected = match to.as_str() {
-            "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
-            | "f32" | "f64" => "number",
-            "String" | "&str" | "Vec<u8>" => "string",
-            "Table" => "table",
-            "Function" => "function",
-            "Thread" => "thread",
-            // A host's own type: its message, or its name.
-            other => {
-                return match message {
-                    Some(m) => m.clone(),
-                    None => format!("{other} expected, got {from}"),
+        fmt::from_fn(move |out| {
+            let Error::FromLuaConversionError { from, to, message } = error else {
+                return match error {
+                    Error::RuntimeError(m) | Error::SyntaxError { message: m, .. } => {
+                        out.write_str(m)
+                    }
+                    other => write!(out, "{other}"),
                 };
+            };
+            let expected = match to.as_str() {
+                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+                | "f32" | "f64" => "number",
+                "String" | "&str" | "Vec<u8>" => "string",
+                "Table" => "table",
+                "Function" => "function",
+                "Thread" => "thread",
+                // A host's own type: its message, or its name.
+                other => {
+                    return match message {
+                        Some(m) => out.write_str(m),
+                        None => write!(out, "{other} expected, got {from}"),
+                    };
+                }
+            };
+            match message.as_deref() {
+                Some(m @ crate::api::NO_INTEGER) => out.write_str(m),
+                Some("out of range") => out.write_str("value out of range"),
+                // The right type, but not usable (a string that is not UTF-8).
+                Some(m) if *from == expected => out.write_str(m),
+                _ => write!(out, "{expected} expected, got {from}"),
             }
-        };
-        match message.as_deref() {
-            Some(m @ crate::api::NO_INTEGER) => m.to_string(),
-            Some("out of range") => "value out of range".to_string(),
-            // The right type, but not usable (a string that is not UTF-8).
-            Some(m) if *from == expected => m.to_string(),
-            _ => format!("{expected} expected, got {from}"),
-        }
+        })
     }
 }
 

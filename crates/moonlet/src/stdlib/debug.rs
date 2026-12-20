@@ -48,42 +48,38 @@ fn traceback(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         return vm.ret(&a, &[msg]);
     }
     let level = vm.opt_int(&a, arg + 1, if arg == 0 { 1 } else { 0 })?;
-    let mut out = match msg {
-        Value::Nil => Vec::new(),
-        v => {
-            let mut text = vm.tostring_basic(v).unwrap_or_default();
-            text.push(b'\n');
-            text
-        }
-    };
+    let mut out = super::Bytes::default();
+    if !msg.is_nil() {
+        let text = vm.check_str(&a, arg)?;
+        out.append(vm, &text)?;
+        out.push(vm, b'\n')?;
+    }
     let level = usize::try_from(level).unwrap_or(usize::MAX);
     // A traceback looks at every frame of the thread.
     let depth = inspect::depth(vm, co);
     vm.charge_frames(depth, depth)?;
-    let text = match co {
-        // Level 0 of the running thread is this function.
-        None if level == 0 => {
-            let name = match vm.global_name(a.func) {
-                Some(name) => format!("function '{name}'"),
-                None => vm
-                    .named_by(vm.frames.last())
-                    .unwrap_or_else(|| "?".to_string()),
-            };
-            let tb = vm.traceback(1);
-            match tb.split_once('\n') {
-                Some((head, rest)) => format!("{head}\n\t[C]: in {name}\n{rest}"),
-                None => format!("{tb}\n\t[C]: in {name}"),
+    out.append(vm, b"stack traceback:")?;
+    match co {
+        None => {
+            if level == 0 {
+                vm.trace_native(&mut out, Some(a.func), vm.frames.last())?;
+            }
+            vm.traceback_of(&vm.frames, &vm.conts, &vm.stack, level.max(1), &mut out)?;
+        }
+        Some(id) => {
+            if let Some(s) = vm.saved(id) {
+                vm.traceback_of(
+                    &s.frames,
+                    &s.conts,
+                    &s.stack,
+                    level.saturating_add(1),
+                    &mut out,
+                )?;
             }
         }
-        None => vm.traceback(level),
-        Some(id) => match vm.saved(id) {
-            Some(s) => vm.traceback_of(&s.frames, &s.conts, &s.stack, level.saturating_add(1)),
-            None => "stack traceback:".to_string(),
-        },
-    };
+    }
     // With the loaded modules walked to name its C functions.
     vm.charge_string_work()?;
-    out.extend_from_slice(&crate::text::to_bytes(&text));
     let s = vm.new_string(&out)?;
     vm.ret(&a, &[s])
 }
@@ -141,11 +137,14 @@ fn setmetatable(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 /// stack levels.
 mod inspect {
     use super::super::set_field;
+    use crate::heap::{Bytes, MemoryError};
     use crate::hook::{Hook, MASK_CALL, MASK_COUNT, MASK_LINE, MASK_RET};
     use crate::proto::{Op, Proto};
     use crate::value::*;
     use crate::vm::{Args, Cont, Flow, Frame, Kind, Ret, RtError, Vm, meta_event};
     use std::rc::Rc;
+
+    type Name = Result<Bytes, MemoryError>;
 
     /// What is reported about one function.
     struct Info {
@@ -156,7 +155,7 @@ mod inspect {
         nups: usize,
         currentline: i64,
         /// The name its caller gave it, and the kind of name.
-        name: Option<(Vec<u8>, &'static str)>,
+        name: Option<(Name, &'static str)>,
         /// Reached by a tail call (its caller is gone, so it has no name).
         tail: bool,
         /// In a call or return hook about it: where its arguments or
@@ -197,17 +196,21 @@ mod inspect {
 
     /// Its name and value: a Lua function's as the compiler named it, a
     /// native's with an empty name, as C Lua's.
-    fn upvalue(vm: &Vm, f: Value, i: usize) -> Option<(Vec<u8>, Value)> {
+    fn upvalue(vm: &Vm, f: Value, i: usize) -> Option<(Name, Value)> {
         match upvalues(vm, f) {
             Upvalues::Lua(c) => {
                 let cl = vm.heap.closure(c);
                 let u = *cl.upvals.get(i)?;
-                let name = cl.proto.upvals.get(i).map_or(b"(no name)".to_vec(), |d| {
-                    cl.proto.chunk.name(d.name).to_vec()
-                });
-                Some((name, vm.upval_value(u)))
+                let name = cl
+                    .proto
+                    .upvals
+                    .get(i)
+                    .map_or(&b"(no name)"[..], |d| cl.proto.chunk.name(d.name));
+                Some((Bytes::copy(&vm.heap.mem, name), vm.upval_value(u)))
             }
-            Upvalues::Native(n, _) => Some((Vec::new(), *vm.heap.native(n).upvals.get(i)?)),
+            Upvalues::Native(n, _) => {
+                Some((Ok(Bytes::default()), *vm.heap.native(n).upvals.get(i)?))
+            }
             Upvalues::None => None,
         }
     }
@@ -227,7 +230,7 @@ mod inspect {
         let Some((name, v)) = upvalue_index(vm, f, n).and_then(|i| upvalue(vm, f, i)) else {
             return Ok(Flow::Return(0));
         };
-        let name = vm.new_string(&name)?;
+        let name = vm.new_string(&name?)?;
         vm.ret(&a, &[name, v])
     }
 
@@ -242,6 +245,7 @@ mod inspect {
         let Some((name, _)) = upvalue(vm, f, i) else {
             return Ok(Flow::Return(0));
         };
+        let name = vm.new_string(&name?)?;
         match upvalues(vm, f) {
             Upvalues::Lua(c) => {
                 if let Some(&u) = vm.heap.closure(c).upvals.get(i) {
@@ -256,7 +260,6 @@ mod inspect {
             }
             Upvalues::None => {}
         }
-        let name = vm.new_string(&name)?;
         vm.ret(&a, &[name])
     }
 
@@ -318,11 +321,10 @@ mod inspect {
         let Some(&u) = vm.heap.closure(c2).upvals.get(i2) else {
             return Ok(Flow::Return(0));
         };
-        let mut ups = vm.heap.closure(c1).upvals.to_vec();
+        let ups = Rc::make_mut(&mut vm.heap.closure_mut(c1).upvals);
         if let Some(slot) = ups.get_mut(i1) {
             *slot = u;
         }
-        vm.heap.closure_mut(c1).upvals = ups.into();
         vm.heap.barrier_stored(Value::Nil, Some(u));
         Ok(Flow::Return(0))
     }
@@ -347,7 +349,7 @@ mod inspect {
         level: i64,
         n: i64,
         a: &Args,
-    ) -> Result<Option<(Vec<u8>, usize)>, ()> {
+    ) -> Result<Option<(Name, usize)>, ()> {
         let (frames, top) = match co {
             None => (&vm.frames[..], vm.top),
             Some(id) => {
@@ -360,7 +362,7 @@ mod inspect {
         let k = match (co, level) {
             (None, 0) => {
                 let i = usize::try_from(n).ok().filter(|&i| i >= 1 && i <= a.n);
-                return Ok(i.map(|i| (b"(C temporary)".to_vec(), a.base + i - 1)));
+                return Ok(i.map(|i| (Bytes::copy(&vm.heap.mem, b"(C temporary)"), a.base + i - 1)));
             }
             (None, l) => l - 1,
             (Some(_), l) => l,
@@ -389,7 +391,12 @@ mod inspect {
         // The libraries' own Lua code stands in for C functions.
         .filter(|p| &*p.chunk.chunkname != "=[C]");
         let Some(proto) = proto else {
-            return Ok(in_frame(n).then(|| (b"(C temporary)".to_vec(), slot(n as usize))));
+            return Ok(in_frame(n).then(|| {
+                (
+                    Bytes::copy(&vm.heap.mem, b"(C temporary)"),
+                    slot(n as usize),
+                )
+            }));
         };
         if n < 0 {
             // A vararg: they lie below the frame's registers.
@@ -397,12 +404,13 @@ mod inspect {
                 return Ok(None);
             };
             let (i, nv) = (n.unsigned_abs() as usize, nvarargs as usize);
-            return Ok((proto.vararg && i <= nv).then(|| (b"(vararg)".to_vec(), base - nv + i - 1)));
+            return Ok((proto.vararg && i <= nv)
+                .then(|| (Bytes::copy(&vm.heap.mem, b"(vararg)"), base - nv + i - 1)));
         }
         if let Some(name) = proto.local_name(n as usize, frame.pc.saturating_sub(1)) {
-            return Ok(Some((name.to_vec(), slot(n as usize))));
+            return Ok(Some((Bytes::copy(&vm.heap.mem, name), slot(n as usize))));
         }
-        Ok(in_frame(n).then(|| (b"(temporary)".to_vec(), slot(n as usize))))
+        Ok(in_frame(n).then(|| (Bytes::copy(&vm.heap.mem, b"(temporary)"), slot(n as usize))))
     }
 
     /// A slot of the running thread's stack, or of coroutine `co`'s.
@@ -427,12 +435,12 @@ mod inspect {
                         .ok()
                         .filter(|_| &*p.chunk.chunkname != "=[C]")
                         .and_then(|n| p.local_name(n, 0))
-                        .map(|s| s.to_vec())
+                        .map(|s| Bytes::copy(&vm.heap.mem, s))
                 }
                 _ => None,
             };
             let name = match name {
-                Some(s) => vm.new_string(&s)?,
+                Some(s) => vm.new_string(&s?)?,
                 None => Value::Nil,
             };
             return vm.ret(&a, &[name]);
@@ -446,7 +454,7 @@ mod inspect {
             return vm.ret(&a, &[Value::Nil]);
         };
         let v = stack_slot(vm, co, slot).map_or(Value::Nil, |v| *v);
-        let name = vm.new_string(&name)?;
+        let name = vm.new_string(&name?)?;
         vm.ret(&a, &[name, v])
     }
 
@@ -464,10 +472,10 @@ mod inspect {
         let Some((name, slot)) = found else {
             return vm.ret(&a, &[Value::Nil]);
         };
+        let name = vm.new_string(&name?)?;
         if let Some(s) = stack_slot(vm, co, slot) {
             *s = v;
         }
-        let name = vm.new_string(&name)?;
         vm.ret(&a, &[name])
     }
 
@@ -515,7 +523,7 @@ mod inspect {
             // An `int` in C Lua.
             let count = vm.opt_int(&a, arg + 2, 0)? as i32;
             // To the first zero byte, as C Lua's `strchr` sees it.
-            let smask: Vec<u8> = smask.iter().copied().take_while(|&c| c != 0).collect();
+            let smask = &smask[..smask.iter().position(|&c| c == 0).unwrap_or(smask.len())];
             let mut mask = 0;
             for (c, bit) in [(b'c', MASK_CALL), (b'r', MASK_RET), (b'l', MASK_LINE)] {
                 if smask.contains(&c) {
@@ -580,10 +588,8 @@ mod inspect {
             _ => (None, 0),
         };
         let co = co.filter(|&id| id != vm.current);
-        let what = match vm.opt_str(&a, arg + 1)? {
-            Some(w) => w.to_vec(),
-            None => b"flnSrtu".to_vec(),
-        };
+        let what = vm.opt_str(&a, arg + 1)?;
+        let what = what.as_deref().unwrap_or(b"flnSrtu");
         if what.first() == Some(&b'>') {
             return Err(vm.arg_error(&a, arg + 1, "invalid option '>'"));
         }
@@ -612,17 +618,17 @@ mod inspect {
         if what.contains(&b'S') {
             let (source, short, defined, last, kind) = match &info.proto {
                 Some(p) => (
-                    p.chunk.chunkname.to_string(),
-                    p.chunk.source.to_string(),
+                    p.chunk.chunkname.as_str(),
+                    p.chunk.source.as_str(),
                     i64::from(p.line_defined),
                     i64::from(p.last_line),
                     if p.line_defined == 0 { "main" } else { "Lua" },
                 ),
-                None => ("=[C]".into(), "[C]".into(), -1, -1, "C"),
+                None => ("=[C]", "[C]", -1, -1, "C"),
             };
-            let source = vm.new_string(&crate::text::to_bytes(&source))?;
+            let source = vm.message_string(source)?;
             set_field(vm, t, "source", source)?;
-            let short = vm.new_string(&crate::text::to_bytes(&short))?;
+            let short = vm.message_string(short)?;
             set_field(vm, t, "short_src", short)?;
             set_field(vm, t, "linedefined", int(defined))?;
             set_field(vm, t, "lastlinedefined", int(last))?;
@@ -642,8 +648,8 @@ mod inspect {
             set_field(vm, t, "isvararg", Value::Bool(vararg))?;
         }
         if what.contains(&b'n') {
-            let (name, namewhat) = match &info.name {
-                Some((n, w)) => (vm.new_string(n)?, *w),
+            let (name, namewhat) = match info.name {
+                Some((n, w)) => (vm.new_string(&n?)?, w),
                 None => (Value::Nil, ""),
             };
             set_field(vm, t, "name", name)?;
@@ -721,33 +727,37 @@ mod inspect {
         };
         // Innermost first; nothing from the bottom of a coroutine down; as
         // far as the level and its caller.
-        let list: Vec<usize> = (0..frames.len())
+        let mut list = (0..frames.len())
             .rev()
-            .take_while(|&i| !matches!(frames[i].kind, Kind::CoBase))
-            .take(level.saturating_add(2))
-            .collect();
+            .take_while(|&i| !matches!(frames[i].kind, Kind::CoBase));
         let named_by =
             |caller: Option<&usize>| caller.and_then(|&i| call_name(vm, frames, conts, i));
         if co.is_none() {
             if level == 0 {
                 let mut info = describe(vm, Value::Native(a.func));
-                info.name = named_by(list.first());
+                info.name = named_by(list.next().as_ref());
                 return Some(info);
             }
-            return frame_info(vm, frames, stack, &list, level - 1, named_by);
+            return frame_info(
+                vm,
+                frames,
+                stack,
+                list.nth(level - 1)?,
+                list.next(),
+                named_by,
+            );
         }
-        frame_info(vm, frames, stack, &list, level, named_by)
+        frame_info(vm, frames, stack, list.nth(level)?, list.next(), named_by)
     }
 
     fn frame_info(
         vm: &Vm,
         frames: &[Frame],
         stack: &[Value],
-        list: &[usize],
-        at: usize,
-        named_by: impl Fn(Option<&usize>) -> Option<(Vec<u8>, &'static str)>,
+        index: usize,
+        caller: Option<usize>,
+        named_by: impl Fn(Option<&usize>) -> Option<(Name, &'static str)>,
     ) -> Option<Info> {
-        let index = *list.get(at)?;
         let frame = &frames[index];
         let mut info = match frame.kind {
             Kind::Lua { closure, tail, .. } => {
@@ -776,9 +786,9 @@ mod inspect {
             info.transfer = (*ftransfer, *ntransfer);
         }
         if let Ret::Hook { .. } = frame.ret {
-            info.name = Some((b"?".to_vec(), "hook"));
+            info.name = Some((Bytes::copy(&vm.heap.mem, b"?"), "hook"));
         } else if !info.tail {
-            info.name = named_by(list.get(at + 1));
+            info.name = named_by(caller.as_ref());
         }
         Some(info)
     }
@@ -792,7 +802,7 @@ mod inspect {
         frames: &[Frame],
         conts: &[Cont],
         i: usize,
-    ) -> Option<(Vec<u8>, &'static str)> {
+    ) -> Option<(Name, &'static str)> {
         let frame = &frames[i];
         match frame.kind {
             Kind::Lua { closure, .. } => {
@@ -800,13 +810,13 @@ mod inspect {
                 let pc = frame.pc.checked_sub(1)?;
                 let op = p.code.get(pc)?;
                 if matches!(op, Op::TForCall { .. }) {
-                    return Some((b"for iterator".to_vec(), "for iterator"));
+                    return Some((Bytes::copy(&vm.heap.mem, b"for iterator"), "for iterator"));
                 }
                 if let Some(event) = meta_event(op) {
-                    return Some((event.as_bytes().to_vec(), "metamethod"));
+                    return Some((Bytes::copy(&vm.heap.mem, event.as_bytes()), "metamethod"));
                 }
                 let (kind, name) = p.name_of(pc, 0)?;
-                Some((name.to_vec(), kind.text()))
+                Some((Bytes::copy(&vm.heap.mem, name), kind.text()))
             }
             Kind::Cont { .. } => {
                 // Its continuation: one per waiting frame, in order.
@@ -815,7 +825,7 @@ mod inspect {
                     .filter(|f| matches!(f.kind, Kind::Cont { .. }))
                     .count();
                 match conts.get(k)? {
-                    Cont::Finalize => Some((b"__gc".to_vec(), "metamethod")),
+                    Cont::Finalize => Some((Bytes::copy(&vm.heap.mem, b"__gc"), "metamethod")),
                     _ => None,
                 }
             }

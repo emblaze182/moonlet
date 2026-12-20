@@ -7,33 +7,60 @@
 
 /// The bytes as message text, losing nothing.
 pub(crate) fn lossless(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    let escape = |out: &mut String, b: u8| {
-        out.push(char::from_u32(0x10_FF00 + u32::from(b)).unwrap_or('\u{FFFD}'));
-    };
-    for chunk in bytes.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            if is_byte(c) {
-                // Valid, but one of the escapes: escaped byte by byte.
-                let mut buf = [0u8; 4];
-                for &b in c.encode_utf8(&mut buf).as_bytes() {
-                    escape(&mut out, b);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        for &b in chunk.invalid() {
-            escape(&mut out, b);
-        }
-    }
-    out
+    Quoted(bytes).to_string()
 }
 
-/// A name as C Lua's messages quote it: with `%s`, so up to its first
-/// zero byte.
+/// Quote bytes directly into a message, including names that need escaping.
+pub(crate) struct Quoted<'a>(pub &'a [u8]);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        let escape = |out: &mut std::fmt::Formatter<'_>, b: u8| {
+            out.write_char(
+                char::from_u32(0x10_FF00 + u32::from(b)).unwrap_or(char::REPLACEMENT_CHARACTER),
+            )
+        };
+        for chunk in self.0.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if is_byte(c) {
+                    for &b in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                        escape(out, b)?;
+                    }
+                } else {
+                    out.write_char(c)?;
+                }
+            }
+            for &b in chunk.invalid() {
+                escape(out, b)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn quoted_name(bytes: &[u8]) -> Quoted<'_> {
+    Quoted(bytes.split(|&b| b == 0).next().unwrap_or_default())
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Lossy<'a>(pub &'a [u8]);
+
+impl std::fmt::Display for Lossy<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for chunk in self.0.utf8_chunks() {
+            out.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                out.write_str("�")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn name(bytes: &[u8]) -> String {
-    lossless(bytes.split(|&b| b == 0).next().unwrap_or(&[]))
+    quoted_name(bytes).to_string()
 }
 
 /// Message text back to the bytes it came from.
@@ -42,6 +69,11 @@ pub(crate) fn to_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
         return std::borrow::Cow::Borrowed(text.as_bytes());
     }
     let mut out = Vec::with_capacity(text.len());
+    decode_into(text, &mut out);
+    std::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn decode_into(text: &str, out: &mut Vec<u8>) {
     let mut buf = [0u8; 4];
     for c in text.chars() {
         if is_byte(c) {
@@ -50,7 +82,6 @@ pub(crate) fn to_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
         }
     }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Message text for the host: such bytes as U+FFFD.
@@ -62,7 +93,7 @@ pub(crate) fn for_host(text: String) -> String {
     }
 }
 
-fn is_byte(c: char) -> bool {
+pub(crate) fn is_byte(c: char) -> bool {
     (0x10_FF80..=0x10_FFFF).contains(&u32::from(c))
 }
 

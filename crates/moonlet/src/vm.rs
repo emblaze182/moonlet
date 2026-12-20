@@ -159,6 +159,7 @@ pub(crate) enum Raised {
     Value(Value),
     /// A message, position included, not yet made a Lua string.
     Msg(String),
+    Formatted(Box<crate::heap::Bytes>),
     /// Out of the memory the state may use.
     Memory,
     /// Out of steps; `pcall` does not catch this.
@@ -168,7 +169,10 @@ pub(crate) enum Raised {
     Host(Box<crate::Error>),
     /// What the message handler of the `xpcall` at frame `depth` made of
     /// an error, on its way to that `xpcall`.
-    Handled { depth: usize, value: Value },
+    Handled {
+        depth: usize,
+        value: Value,
+    },
     /// Not an error: a suspended coroutine is being closed, and its
     /// to-be-closed variables get nil.
     Closing,
@@ -623,6 +627,13 @@ fn rk(stack: &[Value], base: usize, consts: &[Value], x: u16) -> Value {
 }
 
 impl Mem {
+    #[inline]
+    pub(crate) fn pop_cont(&mut self, conts: &mut Vec<Cont>) {
+        if let Some(cont) = conts.pop() {
+            self.release(cont.owned());
+        }
+    }
+
     /// The Lua loop pushes directly only when it already has room.
     #[inline(always)]
     pub(crate) fn push_frame(
@@ -876,11 +887,19 @@ impl Vm {
         Ok(Value::Str(self.heap.new_str(bytes)?))
     }
 
+    pub(crate) fn message_string(&mut self, text: &str) -> Result<Value, RtError> {
+        if !text.chars().any(crate::text::is_byte) {
+            return self.new_string(text.as_bytes());
+        }
+        let _room = self.heap.mem.temporary(text.len())?;
+        self.new_string(&crate::text::to_bytes(text))
+    }
+
     /// The name of a value's type for messages: `__name` if its metatable
     /// has one.
     /// As C Lua's `luaT_objtypename`: `__name` counts for a table (C Lua's
     /// userdata too), not for a value of another type with a metatable.
-    pub(crate) fn type_name_of(&self, v: Value) -> String {
+    pub(crate) fn type_name_of(&self, v: Value) -> crate::text::Lossy<'_> {
         if let Some(mt) = self.metatable(v).filter(|_| matches!(v, Value::Table(_))) {
             let name = self.heap.table(mt).get_str(
                 self.event(Event::Name),
@@ -888,10 +907,10 @@ impl Vm {
                 self.heap.seed,
             );
             if let Value::Str(s) = name {
-                return String::from_utf8_lossy(self.heap.bytes(s)).into_owned();
+                return crate::text::Lossy(self.heap.bytes(s));
             }
         }
-        v.type_name().to_string()
+        crate::text::Lossy(v.type_name().as_bytes())
     }
 
     /// The position "chunk:line:" of the running Lua function `level`
@@ -920,10 +939,6 @@ impl Vm {
     /// A stack traceback from `level` (1: the innermost frame), as C Lua
     /// writes it: past 22 levels, the first 10, a line saying how many are
     /// skipped (one fewer than are, as C Lua counts), and the last 11.
-    pub(crate) fn traceback(&self, level: usize) -> String {
-        self.traceback_of(&self.frames, &self.conts, &self.stack, level)
-    }
-
     /// The traceback of a thread's `frames`, with its continuations and
     /// stack: the running one's, or a coroutine's that waits.
     pub(crate) fn traceback_of(
@@ -932,16 +947,19 @@ impl Vm {
         conts: &[Cont],
         stack: &[Value],
         level: usize,
-    ) -> String {
+        out: &mut crate::heap::Bytes,
+    ) -> Result<(), RtError> {
+        let mem = &self.heap.mem;
         const FIRST: usize = 10;
         const LAST: usize = 11;
-        let frames: Vec<&Frame> = frames.iter().rev().collect();
+
         // The levels: frames that show a line, each with the continuation
         // of a native frame, counted on the way down so the walk stays
         // linear however many there are.
-        let mut levels: Vec<(usize, Option<&Cont>)> = Vec::new();
+        let mut levels = [(0, None); FIRST + LAST + 1];
+        let mut count = 0;
         let mut conts_seen = 0;
-        for (i, frame) in frames.iter().enumerate() {
+        for (i, frame) in frames.iter().rev().enumerate() {
             let cont = match frame.kind {
                 Kind::Cont { .. } => {
                     conts_seen += 1;
@@ -970,43 +988,52 @@ impl Vm {
                 Kind::CoBase => false,
             };
             if shows {
-                levels.push((i, cont));
+                if count >= levels.len() {
+                    levels.copy_within(FIRST + 1.., FIRST);
+                }
+                levels[count.min(FIRST + LAST)] = (i, cont);
+                count += 1;
             }
         }
-        let mut out = String::from("stack traceback:");
-        let skip = if levels.len() > FIRST + LAST + 1 {
-            FIRST..levels.len() - LAST
-        } else {
-            0..0
-        };
-        for (n, &(i, cont)) in levels.iter().enumerate() {
-            if skip.contains(&n) {
-                if n == skip.start {
-                    out.push_str(&format!("\n\t...\t(skipping {} levels)", skip.len() - 1));
-                }
+
+        for (n, &(i, cont)) in levels.iter().take(count).enumerate() {
+            if n == FIRST && count > levels.len() {
+                out.write(
+                    mem,
+                    format_args!("\n\t...\t(skipping {} levels)", count - levels.len()),
+                )?;
                 continue;
             }
-            let frame = frames[i];
-            let by_caller = || self.named_by(frames.get(i + 1).copied());
+            let index = frames.len() - 1 - i;
+            let frame = &frames[index];
+            let by_caller = || self.named_by(index.checked_sub(1).and_then(|j| frames.get(j)));
             match frame.kind {
                 Kind::Lua { tail, .. } => {
                     let Some(proto) = self.proto_of(frame) else {
                         continue;
                     };
                     let line = proto.line_at(frame.pc.saturating_sub(1));
-                    let what = if proto.line_defined == 0 {
-                        "main chunk".to_string()
+                    out.write(
+                        mem,
+                        format_args!("\n\t{}:{}: in ", proto.chunk.source, line),
+                    )?;
+                    if proto.line_defined == 0 {
+                        out.write(mem, format_args!("main chunk"))?;
                     } else if let Ret::Hook { .. } = frame.ret {
-                        "hook '?'".to_string()
+                        out.write(mem, format_args!("hook '?'"))?;
+                    } else if !tail && let Some(name) = by_caller() {
+                        out.write(mem, format_args!("{name}"))?;
                     } else {
-                        // Reached by a tail call: its caller is gone.
-                        (!tail).then(by_caller).flatten().unwrap_or_else(|| {
-                            format!("function <{}:{}>", proto.chunk.source, proto.line_defined)
-                        })
-                    };
-                    out.push_str(&format!("\n\t{}:{}: in {}", proto.chunk.source, line, what));
+                        out.write(
+                            mem,
+                            format_args!(
+                                "function <{}:{}>",
+                                proto.chunk.source, proto.line_defined
+                            ),
+                        )?;
+                    }
                     if tail {
-                        out.push_str("\n\t(...tail calls...)");
+                        out.write(mem, format_args!("\n\t(...tail calls...)"))?;
                     }
                 }
                 Kind::Cont { .. } => {
@@ -1022,36 +1049,62 @@ impl Vm {
                     };
                     // Where it is found among the loaded modules, as C Lua
                     // names a C function; else as its caller named it.
-                    let name = match native.and_then(|n| self.global_name(n)) {
-                        Some(name) => format!("function '{name}'"),
-                        None => by_caller().unwrap_or_else(|| "?".to_string()),
-                    };
-                    out.push_str(&format!("\n\t[C]: in {name}"));
+                    self.trace_native(
+                        out,
+                        native,
+                        index.checked_sub(1).and_then(|j| frames.get(j)),
+                    )?;
                 }
-                Kind::Boundary => out.push_str("\n\t[C]: in ?"),
+                Kind::Boundary => out.write(mem, format_args!("\n\t[C]: in ?"))?,
                 Kind::CoBase => {}
             }
         }
-        out
+        Ok(())
+    }
+
+    pub(crate) fn trace_native(
+        &self,
+        out: &mut crate::heap::Bytes,
+        native: Option<NativeRef>,
+        caller: Option<&Frame>,
+    ) -> Result<(), RtError> {
+        let mem = &self.heap.mem;
+        if let Some(name) = native.and_then(|n| self.global_name(n)) {
+            out.write(mem, format_args!("\n\t[C]: in function '{name}'"))?;
+        } else if let Some(name) = self.named_by(caller) {
+            out.write(mem, format_args!("\n\t[C]: in {name}"))?;
+        } else {
+            out.write(mem, format_args!("\n\t[C]: in ?"))?;
+        }
+        Ok(())
     }
 
     /// What the call instruction of `caller` named the function it called,
     /// as a traceback gives it: a metamethod after its event when the
     /// instruction is no call.
-    pub(crate) fn named_by(&self, caller: Option<&Frame>) -> Option<String> {
+    fn named_by<'a>(
+        &'a self,
+        caller: Option<&Frame>,
+    ) -> Option<impl std::fmt::Display + 'a + use<'a>> {
         let f = caller?;
         let p = self.proto_of(f)?;
         let pc = f.pc.checked_sub(1)?;
-        if let Some(event) = meta_event(p.code.get(pc)?) {
-            return Some(format!("metamethod '{event}'"));
-        }
-        let (kind, name) = p.name_of(pc, 0)?;
-        let kind = match kind {
-            NameKind::Global => "function",
-            NameKind::Constant => return None,
-            kind => kind.text(),
+        let (kind, name) = if let Some(event) = meta_event(p.code.get(pc)?) {
+            ("metamethod", event.as_bytes())
+        } else {
+            let (kind, name) = p.name_of(pc, 0)?;
+            (
+                match kind {
+                    NameKind::Global => "function",
+                    NameKind::Constant => return None,
+                    kind => kind.text(),
+                },
+                name,
+            )
         };
-        Some(format!("{kind} '{}'", crate::text::name(name)))
+        Some(std::fmt::from_fn(move |out| {
+            write!(out, "{kind} '{}'", crate::text::quoted_name(name))
+        }))
     }
 
     /// Runs `f` to the end now, as library setup does; host functions may
@@ -1084,25 +1137,27 @@ impl Vm {
     /// that failed. A library function called by another one (`pcall`)
     /// gives no position, as in C Lua.
     pub(crate) fn rt_msg(&self, msg: impl std::fmt::Display) -> RtError {
-        #[cfg(feature = "coverage")]
-        crate::cov::hit_message(&msg.to_string());
-        let at = self
-            .caller()
-            .and_then(|fi| self.position(self.frames.len() - fi));
-        match at {
-            Some(at) => RtError::msg(format!("{at} {msg}")),
-            None => RtError::msg(msg.to_string()),
-        }
+        self.error_from(true, msg)
     }
 
-    /// The error `msg`: raised by the Lua code that runs (`in_lua`), as
-    /// `rt_msg`; or inside a library function, which gives no position, as
-    /// C Lua's from inside a C function.
-    fn error_from(&self, in_lua: bool, msg: String) -> RtError {
-        if in_lua {
-            self.rt_msg(msg)
+    fn error_from(&self, in_lua: bool, msg: impl std::fmt::Display) -> RtError {
+        let at = if in_lua {
+            self.caller()
+                .and_then(|fi| self.position(self.frames.len() - fi))
         } else {
-            RtError::msg(msg)
+            None
+        };
+        let bytes = match at {
+            Some(at) => crate::heap::Bytes::formatted(&self.heap.mem, format_args!("{at} {msg}")),
+            None => crate::heap::Bytes::formatted(&self.heap.mem, format_args!("{msg}")),
+        };
+        match bytes {
+            Ok(bytes) => {
+                #[cfg(feature = "coverage")]
+                crate::cov::hit_message(&String::from_utf8_lossy(&bytes));
+                RtError(Box::new(Raised::Formatted(Box::new(bytes))))
+            }
+            Err(_) => RtError::memory(),
         }
     }
 
@@ -1170,20 +1225,26 @@ impl Vm {
     }
 
     /// The name the source gives operand `slot` of the running instruction.
-    fn varinfo(&self, slot: u8) -> String {
-        if let Some(frame) = self.frames.last()
-            && let Some((kind, name)) = self
-                .proto_of(frame)
-                .and_then(|p| p.name_of(frame.pc.saturating_sub(1), slot))
-        {
-            return format!(" ({} '{}')", kind.text(), crate::text::name(name));
-        }
-        String::new()
+    fn varinfo(&self, slot: u8) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |out| {
+            if let Some(frame) = self.frames.last()
+                && let Some((kind, name)) = self
+                    .proto_of(frame)
+                    .and_then(|p| p.name_of(frame.pc.saturating_sub(1), slot))
+            {
+                write!(
+                    out,
+                    " ({} '{}')",
+                    kind.text(),
+                    crate::text::quoted_name(name)
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn tostring_basic(&self, v: Value) -> Option<Vec<u8>> {
         match v {
-            Value::Str(s) => Some(self.heap.bytes(s).to_vec()),
             Value::Int(i) => Some(i.to_string().into_bytes()),
             Value::Float(f) => Some(float_to_string(f).into_bytes()),
             _ => None,
@@ -1365,7 +1426,7 @@ impl Vm {
     /// Collects a step if the heap has grown past its threshold.
     #[inline]
     pub(crate) fn check_gc(&mut self) {
-        if self.heap.mem.used > self.heap.mem.threshold {
+        if self.heap.mem.used > self.heap.mem.trigger.get() {
             self.gc_step(None);
         }
     }
@@ -1376,7 +1437,7 @@ impl Vm {
     /// `checkGC(L, ra + 1)` takes them.
     #[inline]
     fn check_gc_at(&mut self, end: usize) {
-        if self.heap.mem.used > self.heap.mem.threshold {
+        if self.heap.mem.used > self.heap.mem.trigger.get() {
             self.gc_step(Some(end));
         }
     }
@@ -1387,11 +1448,16 @@ impl Vm {
     #[inline(never)]
     fn gc_step(&mut self, end: Option<usize>) {
         if self.gc_stopped {
-            self.heap.mem.threshold = usize::MAX;
+            self.heap.mem.set_threshold(usize::MAX);
             return;
         }
-        let mem = &self.heap.mem;
-        let debt = mem.used.saturating_sub(mem.threshold) + STEP_BYTES;
+        let mem = &mut self.heap.mem;
+        let live = mem.live();
+        if live <= mem.threshold {
+            mem.set_threshold(mem.threshold);
+            return;
+        }
+        let debt = (live - mem.threshold).saturating_add(STEP_BYTES);
         let units = step_units(debt, self.heap.stepmul);
         // The collector's work counts against the step limit too, or a
         // script could make each of its steps cost thousands of units
@@ -1451,10 +1517,12 @@ impl Vm {
             }
         };
         if self.heap.gc.phase != Phase::Pause {
-            self.heap.mem.threshold = self.heap.mem.used.saturating_add(STEP_BYTES);
+            self.heap
+                .mem
+                .set_threshold(self.heap.mem.live().saturating_add(STEP_BYTES));
         }
         if self.gc_stopped {
-            self.heap.mem.threshold = usize::MAX;
+            self.heap.mem.set_threshold(usize::MAX);
         }
         (ended, units.saturating_sub(left))
     }
@@ -1466,6 +1534,9 @@ impl Vm {
             .last()
             .filter(|(id, _)| *id == self.current)
             .map_or(0, |&(_, floor)| floor);
+        // A host call keeps its arguments just as a built-in does.
+        // A nested Lua call starts above them (last.base > end).
+        let call_end = call_end.or_else(|| (top != 0).then_some(top));
         if let Some(p) = &self.pending {
             top = top.max(p.func + p.nargs + 1);
         }
@@ -1842,7 +1913,7 @@ impl Vm {
 
     fn call_error(&self, v: Value) -> RtError {
         let info = self.varinfo(0);
-        self.rt_msg(format!(
+        self.rt_msg(format_args!(
             "attempt to call a {} value{}",
             self.type_name_of(v),
             info
@@ -1990,7 +2061,8 @@ impl Vm {
             Flow::Call(at) => return self.first_call(at, func, nres, ret),
             Flow::Request => return self.builtin_flow(func, nres, ret),
         };
-        if self.hook.mask != 0 {
+        // The frame driving finalizers has no corresponding call event.
+        if self.hook.mask != 0 && !matches!(ret, Ret::Finalizer { .. }) {
             return self.native_return_hooked(func, func + 1, n, nres, ret);
         }
         self.finish_call(func, func + 1, n, nres, ret);
@@ -2199,7 +2271,7 @@ impl Vm {
                     f.pc = f.pc.saturating_sub(1);
                 }
                 self.top = top as usize;
-                if self.hook.mask != 0 {
+                if self.hook.mask != 0 && self.hooks_allowed() {
                     self.hook_redo();
                 }
             }
@@ -2244,7 +2316,8 @@ impl Vm {
         nres: i32,
         ret: Ret,
     ) -> Result<Called, RtError> {
-        if self.hook.mask != 0 {
+        // The frame driving finalizers has no corresponding call event.
+        if self.hook.mask != 0 && !matches!(ret, Ret::Finalizer { .. }) {
             return self.native_return_hooked(func, src, n, nres, ret);
         }
         self.finish_call(func, src, n, nres, ret);
@@ -2291,7 +2364,7 @@ impl Vm {
         match flow {
             Flow::Return(n) => match self.frames.pop() {
                 Some(frame) => {
-                    self.conts.pop();
+                    self.heap.mem.pop_cont(&mut self.conts);
                     self.native_return(frame.func, frame.base, n, frame.nres, frame.ret)
                 }
                 None => Ok(Called::Done),
@@ -2347,7 +2420,7 @@ impl Vm {
         let Some(frame) = self.frames.pop() else {
             return Ok(Called::Done);
         };
-        self.conts.pop();
+        self.heap.mem.pop_cont(&mut self.conts);
         let (func, nres, ret) = (frame.func, frame.nres, frame.ret);
         match cont {
             Cont::HookCall { nargs } => {
@@ -2406,7 +2479,7 @@ impl Vm {
             Cont::Unwind => {
                 // A `__close` returned: the error it was called for goes on.
                 self.frames.pop();
-                self.conts.pop();
+                self.heap.mem.pop_cont(&mut self.conts);
                 let e = self.unwinding.pop();
                 Err(e
                     .unwrap_or_else(|| RtError::msg("moonlet: an unwinding lost its error".into())))
@@ -2467,20 +2540,30 @@ impl Vm {
         match &*e.0 {
             Raised::Value(v) | Raised::Handled { value: v, .. } => *v,
             Raised::Closing => Value::Nil,
-            Raised::Msg(m) => {
-                let text = crate::text::to_bytes(m);
-                self.or_collect(None, |vm| vm.new_string(&text))
-                    .unwrap_or(self.memory_value())
-            }
+            Raised::Formatted(bytes) => self
+                .or_collect(None, |vm| vm.new_string(bytes))
+                .unwrap_or(self.memory_value()),
+            Raised::Msg(m) => self
+                .or_collect(None, |vm| vm.message_string(m))
+                .unwrap_or(self.memory_value()),
             Raised::Memory => self.memory_value(),
             Raised::Steps => self
                 .new_string(b"too many steps")
                 .unwrap_or(self.memory_value()),
-            Raised::Host(e) => {
-                let text = e.script_text();
-                self.or_collect(None, |vm| vm.new_string(text.as_bytes()))
-                    .unwrap_or(self.memory_value())
-            }
+            Raised::Host(e) => self
+                .or_collect(None, |vm| {
+                    let text;
+                    let msg = match &**e {
+                        crate::Error::RuntimeError(m)
+                        | crate::Error::SyntaxError { message: m, .. } => m.as_bytes(),
+                        other => {
+                            text = crate::heap::Bytes::utf8(&vm.heap.mem, format_args!("{other}"))?;
+                            &text
+                        }
+                    };
+                    vm.new_string(msg)
+                })
+                .unwrap_or(self.memory_value()),
         }
     }
 
@@ -2541,13 +2624,10 @@ impl Vm {
         self.frames.pop();
         if is_cont {
             // A `__close` that fails replaces the error it was called for.
-            match self.conts.pop() {
-                Some(Cont::Unwind) => {
-                    self.unwinding.pop();
-                }
-                Some(c) => self.heap.mem.release(c.owned()),
-                None => {}
+            if matches!(self.conts.last(), Some(Cont::Unwind)) {
+                self.unwinding.pop();
             }
+            self.heap.mem.pop_cont(&mut self.conts);
         }
     }
 
@@ -2688,7 +2768,7 @@ impl Vm {
                         self.close_upvals(base);
                         self.tbc.retain(|&s| s < base);
                         let v = self.error_value(e);
-                        self.warn_error("__gc", v);
+                        self.warn_error(v);
                         self.top = at;
                         Ok(())
                     }
@@ -2747,7 +2827,7 @@ impl Vm {
         self.stack[base] = first;
         self.stack[base + 1] = v;
         if let Some(frame) = self.frames.pop() {
-            self.conts.pop();
+            self.heap.mem.pop_cont(&mut self.conts);
             if self.hook.redo as usize > self.frames.len() {
                 self.hook.redo = 0;
             }
@@ -2879,11 +2959,10 @@ impl Vm {
                 continue;
             }
             if !f.is_function() && self.metamethod(f, self.event(Event::Call)).is_nil() {
-                let msg = format!(
-                    "error in __gc (attempt to call a {} value (metamethod '__gc'))",
+                self.warn_finalizer(format_args!(
+                    "attempt to call a {} value (metamethod '__gc')",
                     self.type_name_of(f)
-                );
-                self.warning(msg.as_bytes());
+                ));
                 continue;
             }
             return Some((f, o));
@@ -2944,24 +3023,45 @@ impl Vm {
     }
 
     /// Sends a warning to the host, if warnings are on.
-    pub(crate) fn warning(&mut self, msg: &[u8]) {
+    pub(crate) fn warning(&self, msg: &[u8]) -> Result<(), RtError> {
         if self.warn_on
-            && let Some(f) = self.warn_fn.clone()
+            && let Some(f) = &self.warn_fn
         {
-            f(&String::from_utf8_lossy(msg));
+            match std::str::from_utf8(msg) {
+                Ok(text) => f(text),
+                Err(_) => {
+                    let text = crate::heap::Bytes::utf8(
+                        &self.heap.mem,
+                        format_args!("{}", crate::text::Lossy(msg)),
+                    )?;
+                    f(std::str::from_utf8(&text).map_err(|_| RtError::memory())?);
+                }
+            }
         }
+        Ok(())
     }
 
-    /// "error in __gc (message)", as C Lua warns.
-    fn warn_error(&mut self, place: &str, v: Value) {
+    fn warn_error(&self, v: Value) {
         let msg = match v {
-            Value::Str(s) => self.heap.bytes(s).to_vec(),
-            _ => b"error object is not a string".to_vec(),
+            Value::Str(s) => self.heap.bytes(s),
+            _ => b"error object is not a string",
         };
-        let mut text = format!("error in {place} (").into_bytes();
-        text.extend_from_slice(&msg);
-        text.push(b')');
-        self.warning(&text);
+        self.warn_finalizer(format_args!("{}", crate::text::Lossy(msg)));
+    }
+
+    fn warn_finalizer(&self, error: std::fmt::Arguments<'_>) {
+        if self.warn_on
+            && let Some(f) = &self.warn_fn
+        {
+            // The error itself may have exhausted the memory limit.
+            let text =
+                crate::heap::Bytes::utf8(&self.heap.mem, format_args!("error in __gc ({error})"));
+            f(text
+                .as_deref()
+                .ok()
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("error in __gc (not enough memory)"));
+        }
     }
 
     // ---- running ----
@@ -3131,6 +3231,11 @@ impl Vm {
     }
 
     fn run_frames(&mut self) -> Result<Exit, RtError> {
+        // Entering Lua or returning from the host. Results are now on
+        // the stack, including those past the caller's register window.
+        if !self.heap.tobefnz.is_empty() && !self.gc_stopped {
+            self.start_finalizers()?;
+        }
         'frames: loop {
             if let Some((a, b, total)) = self.concat_pending.take() {
                 match self.concat(a, b, total)? {
@@ -4224,8 +4329,10 @@ impl Vm {
                                     break code[at];
                                 }
                                 *nvarargs = (nargs - nparams) as u32;
-                                let four = [regs[0], regs[1], regs[2], regs[3]];
-                                regs[nargs..nargs + 4].copy_from_slice(&four);
+                                if nparams != 0 {
+                                    let four = [regs[0], regs[1], regs[2], regs[3]];
+                                    regs[nargs..nargs + 4].copy_from_slice(&four);
+                                }
                                 let new_base = base + nargs;
                                 frame.base = new_base;
                                 frame.pc = pc;
@@ -5159,12 +5266,12 @@ impl Vm {
                 .and_then(|f| {
                     let proto = self.proto_of(f)?;
                     match proto.name_of(f.pc.checked_sub(1)?, 0)? {
-                        (NameKind::Local, n) => Some(crate::text::name(n)),
+                        (NameKind::Local, n) => Some(crate::text::quoted_name(n)),
                         _ => None,
                     }
                 })
-                .unwrap_or_else(|| "?".into());
-            return Err(self.rt_msg(format!("variable '{name}' got a non-closable value")));
+                .unwrap_or(crate::text::Quoted(b"?"));
+            return Err(self.rt_msg(format_args!("variable '{name}' got a non-closable value")));
         }
         if self.tbc.len() == self.tbc.capacity() {
             let more = self
@@ -5188,7 +5295,7 @@ impl Vm {
         let h = self.metamethod(v, self.event(Event::Close));
         // Named as C Lua names it from the `Close` or `Return` that calls it.
         if !h.is_function() && self.metamethod(h, self.event(Event::Call)).is_nil() {
-            return Err(self.rt_msg(format!(
+            return Err(self.rt_msg(format_args!(
                 "attempt to call a {} value (metamethod 'close')",
                 self.type_name_of(h)
             )));
@@ -5217,7 +5324,7 @@ impl Vm {
     // ---- numeric for ----
 
     fn for_error(&self, v: Value, what: &str) -> RtError {
-        self.rt_msg(format!(
+        self.rt_msg(format_args!(
             "bad 'for' {what} (number expected, got {})",
             self.type_name_of(v)
         ))
@@ -5331,7 +5438,7 @@ impl Vm {
     ) -> Result<Called, RtError> {
         crate::cov::hit_str(event);
         if !h.is_function() && self.metamethod(h, self.event(Event::Call)).is_nil() {
-            return Err(self.rt_msg(format!(
+            return Err(self.rt_msg(format_args!(
                 "attempt to call a {} value (metamethod '{event}')",
                 self.type_name_of(h)
             )));
@@ -5403,19 +5510,21 @@ impl Vm {
             }
             t = h;
         }
-        Err(self.error_from(in_lua, "'__index' chain too long; possible loop".into()))
+        Err(self.error_from(in_lua, "'__index' chain too long; possible loop"))
     }
 
     /// `t` cannot be indexed, `depth` levels down a chain: past the first,
     /// it is no variable.
     #[cold]
     fn index_error(&self, t: Value, depth: usize, in_lua: bool) -> RtError {
-        let info = if in_lua && depth == 0 {
-            self.varinfo(0)
-        } else {
-            String::new()
-        };
-        let msg = format!("attempt to index a {} value{info}", self.type_name_of(t));
+        let info = std::fmt::from_fn(|out| {
+            if in_lua && depth == 0 {
+                write!(out, "{}", self.varinfo(0))
+            } else {
+                Ok(())
+            }
+        });
+        let msg = format_args!("attempt to index a {} value{info}", self.type_name_of(t));
         self.error_from(in_lua, msg)
     }
 
@@ -5474,7 +5583,7 @@ impl Vm {
             }
             t = h;
         }
-        Err(self.error_from(in_lua, "'__newindex' chain too long; possible loop".into()))
+        Err(self.error_from(in_lua, "'__newindex' chain too long; possible loop"))
     }
 
     /// `#x`: the length, or the `__len` to call with `x`, twice, for it.
@@ -5495,12 +5604,14 @@ impl Vm {
         if let Value::Table(t) = x {
             return Ok(Ok(self.raw_len(t)));
         }
-        let info = if in_lua {
-            self.varinfo(1)
-        } else {
-            String::new()
-        };
-        let msg = format!(
+        let info = std::fmt::from_fn(|out| {
+            if in_lua {
+                write!(out, "{}", self.varinfo(1))
+            } else {
+                Ok(())
+            }
+        });
+        let msg = format_args!(
             "attempt to get length of a {} value{info}",
             self.type_name_of(x)
         );
@@ -5529,19 +5640,14 @@ impl Vm {
         y: Value,
         in_lua: bool,
     ) -> Result<Option<Value>, RtError> {
-        let fail = |msg: String| {
-            if in_lua {
-                self.rt_msg(msg)
-            } else {
-                RtError::msg(msg)
-            }
-        };
-        let info = |slot: u8| {
-            if in_lua {
-                self.varinfo(slot)
-            } else {
-                String::new()
-            }
+        let info = |slot| {
+            std::fmt::from_fn(move |out| {
+                if in_lua {
+                    write!(out, "{}", self.varinfo(slot))
+                } else {
+                    Ok(())
+                }
+            })
         };
         if op.is_bitwise() {
             let to_int = |v: Value| -> Result<Option<i64>, ()> {
@@ -5558,16 +5664,16 @@ impl Vm {
                 // are numbers; otherwise a metamethod may take it.
                 _ if !(is_num(x) && is_num(y)) => return Ok(None),
                 (Err(()), _) => {
-                    return Err(fail(format!(
-                        "number{} has no integer representation",
-                        info(1)
-                    )));
+                    return Err(self.error_from(
+                        in_lua,
+                        format_args!("number{} has no integer representation", info(1)),
+                    ));
                 }
                 (Ok(Some(_)), Err(())) => {
-                    return Err(fail(format!(
-                        "number{} has no integer representation",
-                        info(2)
-                    )));
+                    return Err(self.error_from(
+                        in_lua,
+                        format_args!("number{} has no integer representation", info(2)),
+                    ));
                 }
                 _ => return Ok(None),
             };
@@ -5587,13 +5693,13 @@ impl Vm {
                     ArithOp::Mul => Value::Int(p.wrapping_mul(q)),
                     ArithOp::IDiv => {
                         if q == 0 {
-                            return Err(fail("attempt to divide by zero".into()));
+                            return Err(self.error_from(in_lua, "attempt to divide by zero"));
                         }
                         Value::Int(int_floor_div(p, q))
                     }
                     ArithOp::Mod => {
                         if q == 0 {
-                            return Err(fail("attempt to perform 'n%0'".into()));
+                            return Err(self.error_from(in_lua, "attempt to perform 'n%0'"));
                         }
                         Value::Int(int_mod(p, q))
                     }
@@ -5655,13 +5761,13 @@ impl Vm {
             if is_num(x) && is_num(y) {
                 return self.rt_msg("number has no integer representation");
             }
-            return self.rt_msg(format!(
+            return self.rt_msg(format_args!(
                 "attempt to perform bitwise operation on a {} value{}",
                 self.type_name_of(bad),
                 self.varinfo(slot)
             ));
         }
-        self.rt_msg(format!(
+        self.rt_msg(format_args!(
             "attempt to perform arithmetic on a {} value{}",
             self.type_name_of(bad),
             self.varinfo(slot)
@@ -5686,7 +5792,7 @@ impl Vm {
                 _ => {
                     let h = self.metamethod(x, self.event(Event::Unm));
                     if h.is_nil() {
-                        return Err(self.rt_msg(format!(
+                        return Err(self.rt_msg(format_args!(
                             "attempt to perform arithmetic on a {} value{}",
                             self.type_name_of(x),
                             self.varinfo(1)
@@ -5701,7 +5807,7 @@ impl Vm {
                     Value::Float(f) => match float_to_int(f) {
                         Some(i) => Some(i),
                         None => {
-                            return Err(self.rt_msg(format!(
+                            return Err(self.rt_msg(format_args!(
                                 "number{} has no integer representation",
                                 self.varinfo(1)
                             )));
@@ -5715,7 +5821,7 @@ impl Vm {
                 }
                 let h = self.metamethod(x, self.event(Event::BNot));
                 if h.is_nil() {
-                    return Err(self.rt_msg(format!(
+                    return Err(self.rt_msg(format_args!(
                         "attempt to perform bitwise operation on a {} value{}",
                         self.type_name_of(x),
                         self.varinfo(1)
@@ -5740,25 +5846,46 @@ impl Vm {
     fn join(&mut self, first: usize, top: usize) -> Result<Value, RtError> {
         let mut len = 0usize;
         for i in first..top {
-            len += match self.stack[i] {
-                Value::Str(s) => self.heap.str(s).len(),
-                _ => 24,
-            };
+            len = len
+                .checked_add(match self.stack[i] {
+                    Value::Str(s) => self.heap.str(s).len(),
+                    _ => 24,
+                })
+                .ok_or_else(RtError::memory)?;
         }
-        // The limit is checked before the bytes are gathered.
-        self.check_room(len)?;
-        let mut out = Vec::with_capacity(len);
-        for i in first..top {
-            match self.stack[i] {
-                Value::Str(s) => out.extend_from_slice(self.heap.bytes(s)),
-                v => {
-                    if let Some(t) = self.tostring_basic(v) {
-                        out.extend_from_slice(&t);
-                    }
+        // Most joins fit on the stack, including a pair of numbers.
+        let mut small = [0u8; 64];
+        let mut large = Vec::new();
+        let _room;
+        if len > small.len() {
+            _room = self.heap.mem.temporary(len)?;
+            large
+                .try_reserve_exact(len)
+                .map_err(|_| RtError::memory())?;
+        }
+        let mut used = 0;
+        for &v in &self.stack[first..top] {
+            let number;
+            let bytes = match v {
+                Value::Str(s) => self.heap.bytes(s),
+                _ => {
+                    number = self.tostring_basic(v).unwrap_or_default();
+                    &number
                 }
+            };
+            if len > small.len() {
+                large.extend_from_slice(bytes);
+            } else {
+                let end = used + bytes.len();
+                small[used..end].copy_from_slice(bytes);
+                used = end;
             }
         }
-        Ok(Value::Str(self.heap.new_str_vec(out)?))
+        self.new_string(if len > small.len() {
+            &large
+        } else {
+            &small[..used]
+        })
     }
 
     /// Concatenates `R[b..b+total]` into `R[a]`, right to left as Lua does,
@@ -5798,7 +5925,7 @@ impl Vm {
                     } else {
                         (x, total - 1)
                     };
-                    return Err(self.rt_msg(format!(
+                    return Err(self.rt_msg(format_args!(
                         "attempt to concatenate a {} value{}",
                         self.type_name_of(bad),
                         self.varinfo(slot.min(255) as u8)
@@ -5934,12 +6061,11 @@ impl Vm {
         }
         if h.is_nil() {
             let (tx, ty) = (self.type_name_of(x), self.type_name_of(y));
-            let msg = if tx == ty {
-                format!("attempt to compare two {tx} values")
+            return Err(if tx == ty {
+                self.error_from(in_lua, format_args!("attempt to compare two {tx} values"))
             } else {
-                format!("attempt to compare {tx} with {ty}")
-            };
-            return Err(self.error_from(in_lua, msg));
+                self.error_from(in_lua, format_args!("attempt to compare {tx} with {ty}"))
+            });
         }
         Ok(Err(h))
     }
@@ -6038,6 +6164,12 @@ impl Vm {
         for (i, v) in results.iter().enumerate() {
             self.stack[src + i] = *v;
         }
+        // A return hook may need a collection to push its continuation.
+        if self.hook.mask != 0
+            && let Some((_, end)) = self.host_floors.last_mut()
+        {
+            *end = src + results.len();
+        }
         self.native_return(p.func, src, results.len(), p.nres, p.ret)?;
         self.host_floors.pop();
         Ok(())
@@ -6124,6 +6256,185 @@ const _: () = assert!(size_of::<Cont>() <= 24);
 mod frame_tests {
     use super::*;
     use crate::{Lua, LuaOptions, StdLib};
+
+    #[test]
+    fn a_finalizer_leaves_no_return_event_for_the_hook() {
+        for hook in ["host", "function() host() end"] {
+            let lua = Lua::new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()).unwrap();
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = calls.clone();
+            let host = lua
+                .create_function(move |lua, _: crate::MultiValue| {
+                    count.set(count.get() + 1);
+                    if count.get() <= 10 {
+                        lua.create_table()?
+                            .set_metatable(Some(lua.globals().get("mt")?))?;
+                        lua.gc_collect()?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            lua.globals().set("host", host).unwrap();
+            lua.load(format!(
+                "ran = 0
+                 mt = {{__gc = function() ran = ran + 1 end}}
+                 local function f() end
+                 debug.sethook({hook}, 'r')
+                 f()
+                 debug.sethook()"
+            ))
+            .exec()
+            .unwrap();
+            assert_eq!(calls.get(), 2, "{hook}");
+            assert_eq!(lua.globals().get::<i64>("ran").unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn finalizer_warning_with_no_room() {
+        let lua = Lua::new();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = seen.clone();
+        lua.set_warning_function(move |s| flag.set(s == "error in __gc (not enough memory)"));
+        lua.set_warnings(true);
+        lua.set_memory_limit(lua.used_memory()).unwrap();
+        lua.inner.vm.borrow_mut().warn_error(Value::Nil);
+        assert!(seen.get());
+    }
+
+    #[test]
+    fn host_collection_runs_finalizers_before_the_script_resumes() {
+        let lua = Lua::new();
+        let collect = lua
+            .create_function(|lua, ()| {
+                lua.gc_collect()?;
+                assert!(!lua.globals().get::<bool>("done")?);
+                Ok((lua.create_table()?, 42))
+            })
+            .unwrap();
+        lua.globals().set("collect", collect).unwrap();
+        lua.load(
+            "done = false
+             setmetatable({}, {__gc = function() done = true end})
+             local t, n = collect()
+             local ran = done
+             assert(ran and type(t) == 'table' and n == 42)",
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn host_results_past_the_window_survive_a_finalizer() {
+        let lua = Lua::new();
+        let collect = lua
+            .create_function(|lua, ()| {
+                lua.gc_collect()?;
+                let t = crate::Value::Table(lua.create_table()?);
+                Ok(crate::MultiValue::from_vec(vec![t; 512]))
+            })
+            .unwrap();
+        lua.globals().set("collect", collect).unwrap();
+        let gc = lua.create_function(|lua, ()| lua.gc_collect()).unwrap();
+        lua.globals().set("gc", gc).unwrap();
+        lua.load(
+            "local ran = false
+             local function tail() return collect() end
+             setmetatable({}, {__gc = function() gc() ran = true end})
+             local function check(ok, ...)
+               assert(ran and ok and select('#', ...) == 512)
+               local first = ...
+               first.x = 42
+               assert(select(512, ...).x == 42)
+             end
+             check(pcall(tail))",
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn unreachable_buffers_drive_collection() {
+        let lua = Lua::new();
+        lua.gc_collect().unwrap();
+        let before = lua.used_memory();
+        for _ in 0..100 {
+            let mut buffer = lua.create_buffer().unwrap();
+            buffer.push(&[0; 100_000]).unwrap();
+            let f = lua.create_function(move |_, ()| Ok(buffer.len())).unwrap();
+            drop(f);
+        }
+        assert!(
+            lua.used_memory() < before + 2_000_000,
+            "{}",
+            lua.used_memory()
+        );
+    }
+
+    #[test]
+    fn dropped_buffer_does_not_start_a_cycle() {
+        let lua = Lua::new();
+        lua.gc_collect().unwrap();
+        let epoch = lua.inner.vm.borrow().heap.epoch;
+        let mut buffer = lua.create_buffer().unwrap();
+        buffer.push(&vec![0; 1 << 20]).unwrap();
+        drop(buffer);
+        let mut vm = lua.inner.vm.borrow_mut();
+        vm.check_gc();
+        assert_eq!(vm.heap.epoch, epoch);
+    }
+
+    #[test]
+    fn a_failed_reader_releases_its_continuation() {
+        let lua = Lua::new();
+        lua.load("assert(load(function() error('reader failed') end) == nil)")
+            .exec()
+            .unwrap();
+        lua.gc_collect().unwrap();
+        inventory(&lua);
+    }
+
+    #[test]
+    fn paused_library_buffers_follow_the_thread() {
+        let lua = Lua::new();
+        let f: crate::Function = lua
+            .load(
+                "local part=string.rep('x',65536)
+             return function()
+               local t=setmetatable({}, {__tostring=function()
+                 for i=1,10000 do end
+                 return part
+               end})
+               return #string.format('%s%s',part,t)
+             end",
+            )
+            .eval()
+            .unwrap();
+        let held = || {
+            let vm = lua.inner.vm.borrow();
+            vm.heap.mem.live() - vm.heap.mem.used
+        };
+        let mut call = f.start(()).unwrap();
+        assert!(matches!(
+            call.resume((), Some(1000)).unwrap(),
+            crate::Poll::Paused
+        ));
+        assert_eq!(held(), 65536);
+        let mut other = f.start(()).unwrap();
+        assert!(matches!(
+            other.resume((), Some(1000)).unwrap(),
+            crate::Poll::Paused
+        ));
+        assert_eq!(held(), 131072);
+        drop(other);
+        lua.gc_collect().unwrap();
+        assert_eq!(held(), 65536);
+        assert!(matches!(
+            call.resume((), None).unwrap(),
+            crate::Poll::Done(_)
+        ));
+        assert_eq!(held(), 0);
+    }
 
     #[test]
     fn emergency_collection_calling_a_line_hook() {

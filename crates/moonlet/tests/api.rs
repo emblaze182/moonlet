@@ -4119,3 +4119,38 @@ fn globals_share_one_handle_and_do_not_keep_the_state_alive() {
         Err(Error::StateUnavailable(_))
     ));
 }
+
+#[test]
+fn sort_needs_room_for_its_items() {
+    let lua = Lua::new();
+    let sort: Function = lua
+        .load("local t = {} for i=1,10000 do t[i]=10001-i end return function() table.sort(t) return t[1] end")
+        .eval()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 8192).unwrap();
+    assert!(matches!(sort.call::<i64>(()), Err(Error::MemoryError(_))));
+    lua.set_memory_limit(0).unwrap();
+    assert_eq!(sort.call::<i64>(()).unwrap(), 1);
+}
+
+#[test]
+fn concat_keeps_the_separator_counted_while_index_runs() {
+    let lua = Lua::new();
+    let held: f64 = lua
+        .load(
+            "local before, held
+             local t = setmetatable({}, {__index=function()
+               collectgarbage()
+               held = held or (collectgarbage('count') - before)
+               return 'x'
+             end})
+             collectgarbage()
+             before = collectgarbage('count')
+             table.concat(t, string.rep(',', 1 << 20), 1, 2)
+             return held",
+        )
+        .eval()
+        .unwrap();
+    assert!(held >= 1024.0, "{held} KB");
+}

@@ -328,9 +328,10 @@ impl Vm {
         n: usize,
     ) -> Result<Option<Called>, RtError> {
         let fi = self.frames.len() as u32;
-        if std::mem::take(&mut self.hook.ret_done) == fi
+        // A finalizer can return while the interrupted return waits.
+        if !self.hooks_allowed()
+            || std::mem::take(&mut self.hook.ret_done) == fi
             || self.hook.mask & MASK_RET == 0
-            || !self.hooks_allowed()
         {
             return Ok(None);
         }

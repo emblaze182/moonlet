@@ -6,6 +6,7 @@
 //! from its state (a `LibCont`) when it has returned. `sort` has a Lua
 //! version for those still, compiled once when the library opens.
 
+use super::Bytes;
 use super::{LibCont, LoadError, set_field};
 use crate::heap::{HeldStr, Native, NativeKind};
 use crate::number::{float_to_int, lt_float_int, lt_int_float};
@@ -142,36 +143,39 @@ fn h_where(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 
 /// "bad argument #i to 'name' (msg)" for argument `i` of the library
 /// function the Lua part runs for, named as C Lua names it.
-fn lib_arg_message(vm: &Vm, i: i64, msg: &str) -> String {
-    match vm.lib_frames() {
+fn lib_arg_message(vm: &Vm, i: i64, msg: crate::text::Quoted) -> Result<Bytes, RtError> {
+    let mem = &vm.heap.mem;
+    Ok(match vm.lib_frames() {
         Some((wrapper, caller)) => {
             let own = match vm.stack.get(vm.frames[wrapper].func) {
                 Some(Value::Native(n)) => Some(*n),
                 _ => None,
             };
-            vm.arg_message(
+            let message = vm.arg_message(
                 vm.call_site_name_at(caller),
                 own,
                 (i - 1).max(0) as usize,
                 msg,
-            )
+            );
+            Bytes::formatted(mem, format_args!("{message}"))?
         }
-        None => format!("bad argument #{i} ({msg})"),
-    }
+        None => Bytes::formatted(mem, format_args!("bad argument #{i} ({msg})"))?,
+    })
 }
 
 /// `H.argerr(i, msg)`: the message for a bad argument `i`.
 fn h_argerr(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let i = vm.check_int(&a, 0)?;
     let msg = vm.check_str(&a, 1)?;
-    let text = lib_arg_message(vm, i, &crate::text::lossless(&msg));
-    let s = vm.new_string(&crate::text::to_bytes(&text))?;
+    let text = lib_arg_message(vm, i, crate::text::Quoted(&msg))?;
+    let s = vm.new_string(&text)?;
     vm.ret(&a, &[s])
 }
 
 fn h_typename(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let t = vm.type_name_of(vm.arg(&a, 0));
-    let s = vm.new_string(t.as_bytes())?;
+    let text = Bytes::formatted(&vm.heap.mem, format_args!("{t}"))?;
+    let s = vm.new_string(&text)?;
     vm.ret(&a, &[s])
 }
 
@@ -601,7 +605,7 @@ fn move_(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 /// `concat` on its way: the text so far, and the elements `i` to `j` left.
 #[derive(Debug)]
 pub(crate) struct Join {
-    out: Vec<u8>,
+    out: Bytes,
     sep: HeldStr,
     i: i64,
     j: i64,
@@ -609,11 +613,18 @@ pub(crate) struct Join {
 
 /// Adds element `i`, which is `v`, to the text.
 #[inline(always)]
-fn add_element(vm: &Vm, out: &mut Vec<u8>, v: Value, i: i64) -> Result<(), RtError> {
+fn add_element(vm: &mut Vm, out: &mut Bytes, v: Value, i: i64) -> Result<(), RtError> {
     match v {
-        Value::Str(s) => out.extend_from_slice(vm.heap.bytes(s)),
+        Value::Str(s) => {
+            let bytes = vm.heap.bytes(s);
+            if bytes.len() <= out.data.capacity() - out.len() {
+                out.data.extend_from_slice(bytes);
+            } else {
+                out.append(vm, &vm.heap.str(s).held())?;
+            }
+        }
         Value::Int(_) | Value::Float(_) => {
-            out.extend_from_slice(&vm.tostring_basic(v).unwrap_or_default())
+            out.append(vm, &vm.tostring_basic(v).unwrap_or_default())?
         }
         _ => {
             return Err(vm.rt_msg(format!(
@@ -626,7 +637,7 @@ fn add_element(vm: &Vm, out: &mut Vec<u8>, v: Value, i: i64) -> Result<(), RtErr
 }
 
 /// Returns the text.
-fn finish_concat(vm: &mut Vm, base: usize, out: Vec<u8>) -> Result<Flow, RtError> {
+fn finish_concat(vm: &mut Vm, base: usize, out: Bytes) -> Result<Flow, RtError> {
     vm.stack[base] = vm.finish_string(&out)?;
     Ok(Flow::Return(1))
 }
@@ -640,7 +651,7 @@ fn concat_to(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     let sep = vm.opt_str(&a, 1)?.unwrap_or_else(|| HeldStr::new(b""));
     let i = vm.opt_int(&a, 2, 1)?;
     let j = vm.opt_int(&a, 3, len)?;
-    let mut out = Vec::new();
+    let mut out = Bytes::default();
     if i > j {
         return finish_concat(vm, a.base, out);
     }
@@ -654,11 +665,10 @@ fn concat_to(vm: &mut Vm, a: Args, len: i64) -> Result<Flow, RtError> {
     loop {
         let v = vm.raw_get(t, Value::Int(k));
         add_element(vm, &mut out, v, k)?;
-        vm.check_room(out.capacity())?;
         if k == j {
             break;
         }
-        out.extend_from_slice(sep);
+        out.append(vm, sep)?;
         k += 1;
     }
     charge_range(vm, j.abs_diff(i) / 64)?;
@@ -688,11 +698,9 @@ impl Join {
         add_element(vm, &mut self.out, v, self.i)?;
         let last = self.i == self.j;
         if !last {
-            self.out.extend_from_slice(&self.sep);
+            self.out.append(vm, &self.sep)?;
             self.i += 1;
         }
-        let capacity = self.out.capacity();
-        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
         Ok(last)
     }
 }
@@ -836,7 +844,17 @@ fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         if n >= i32::MAX as i64 {
             return Err(vm.arg_error(&a, 0, "array too big"));
         }
-        let mut items: Vec<Value> = (1..=n).map(|i| vm.raw_get(t, Value::Int(i))).collect();
+        let bytes = (n as usize)
+            .checked_mul(size_of::<Value>())
+            .ok_or_else(RtError::memory)?;
+        let _room = vm.heap.mem.temporary(bytes)?;
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(n as usize)
+            .map_err(|_| RtError::memory())?;
+        for i in 1..=n {
+            items.push(vm.raw_get(t, Value::Int(i)));
+        }
         let numbers = items.iter().all(|v| match v {
             Value::Int(_) => true,
             Value::Float(f) => !f.is_nan(),
@@ -845,7 +863,10 @@ fn sort(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         let strings = items.iter().all(|v| matches!(v, Value::Str(_)));
         if numbers || strings {
             vm.charge_steps(
-                items.len() * (64 - (items.len() as u64).leading_zeros() as usize) / 4,
+                items
+                    .len()
+                    .saturating_mul(64 - (items.len() as u64).leading_zeros() as usize)
+                    / 4,
             )?;
             if numbers {
                 items.sort_unstable_by(|x, y| {

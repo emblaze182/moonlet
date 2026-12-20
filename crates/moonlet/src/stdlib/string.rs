@@ -1,6 +1,7 @@
 //! The string library (manual §6.4): what stage 1 needs. Patterns,
 //! `pack` and `unpack` come in stage 2.
 
+use super::Bytes;
 use super::base::plain_tostring;
 use super::{new_lib, set_field};
 use crate::heap::HeldStr;
@@ -82,7 +83,7 @@ fn string_arith(vm: &mut Vm, a: Args, op: ArithOp, name: &str) -> Result<Flow, R
             return Ok(vm.call_then(at, 2, Cont::Lib(super::LibCont::Truncate(1))));
         }
     }
-    Err(vm.rt_msg(format!(
+    Err(vm.rt_msg(format_args!(
         "attempt to {name} a '{}' with a '{}'",
         vm.type_name_of(x),
         vm.type_name_of(y)
@@ -117,7 +118,7 @@ fn mm_unm(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
         Some(Value::Float(f)) => vm.ret(&a, &[Value::Float(-f)]),
         _ => {
             let t = vm.type_name_of(x);
-            Err(vm.rt_msg(format!("attempt to unm a '{t}' with a '{t}'")))
+            Err(vm.rt_msg(format_args!("attempt to unm a '{t}' with a '{t}'")))
         }
     }
 }
@@ -175,20 +176,28 @@ fn sub(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 fn upper(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let s = vm.check_str(&a, 0)?;
     vm.charge_bytes(s.len())?;
-    str_result(vm, &a, &s.to_ascii_uppercase())
+    let v = Value::Str(
+        vm.heap
+            .mapped_string(s.iter().map(u8::to_ascii_uppercase))?,
+    );
+    vm.ret(&a, &[v])
 }
 
 fn lower(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let s = vm.check_str(&a, 0)?;
     vm.charge_bytes(s.len())?;
-    str_result(vm, &a, &s.to_ascii_lowercase())
+    let v = Value::Str(
+        vm.heap
+            .mapped_string(s.iter().map(u8::to_ascii_lowercase))?,
+    );
+    vm.ret(&a, &[v])
 }
 
 fn reverse(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let s = vm.check_str(&a, 0)?;
     vm.charge_bytes(s.len())?;
-    let r: Vec<u8> = s.iter().rev().copied().collect();
-    str_result(vm, &a, &r)
+    let v = Value::Str(vm.heap.mapped_string(s.iter().rev().copied())?);
+    vm.ret(&a, &[v])
 }
 
 fn rep(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
@@ -207,11 +216,21 @@ fn rep(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
     let total = s.len() as u64 * n + sep.len() as u64 * (n - 1);
     let total = total as usize;
     // The memory limit and the step limit both see the size first.
-    vm.check_room(total)?;
+    if s.len() == 1 && sep.is_empty() {
+        // Keep memory errors ahead of step errors, even when the bytes
+        // go straight into the result. mapped_string charges the block.
+        vm.heap.mem.check(total)?;
+        vm.charge_bytes(total)?;
+        let v = Value::Str(vm.heap.mapped_string(std::iter::repeat_n(s[0], total))?);
+        return vm.ret(&a, &[v]);
+    }
+    let _room = vm.heap.mem.temporary(total)?;
     vm.charge_bytes(total)?;
     // The first copy, then the rest (separator and copy) doubled at a
     // time: as fast as copying memory, whatever the piece's length.
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| RtError::memory())?;
     out.extend_from_slice(&s);
     if n > 1 {
         out.extend_from_slice(&sep);
@@ -222,7 +241,7 @@ fn rep(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
             out.extend_from_within(s.len()..s.len() + take);
         }
     }
-    let v = Value::Str(vm.heap.new_str_vec(out)?);
+    let v = vm.new_string(&out)?;
     vm.ret(&a, &[v])
 }
 
@@ -247,6 +266,7 @@ fn byte(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
 }
 
 fn char(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
+    let _room = vm.heap.mem.temporary(a.n)?;
     let mut out = Vec::with_capacity(a.n);
     for i in 0..a.n {
         let c = vm.check_int(&a, i)?;
@@ -355,33 +375,34 @@ fn non_finite(f: f64, upper: bool) -> String {
 }
 
 /// `%q` of a string.
-fn quote_string(s: &[u8], out: &mut Vec<u8>) {
-    out.push(b'"');
+fn quote_string(vm: &mut Vm, s: &[u8], out: &mut Bytes) -> Result<(), RtError> {
+    out.push(vm, b'"')?;
     for (i, &c) in s.iter().enumerate() {
         match c {
             b'"' | b'\\' => {
-                out.push(b'\\');
-                out.push(c);
+                out.push(vm, b'\\')?;
+                out.push(vm, c)?;
             }
-            b'\n' => out.extend_from_slice(b"\\\n"),
+            b'\n' => out.append(vm, b"\\\n")?,
             0 => {
                 if s.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
-                    out.extend_from_slice(b"\\000");
+                    out.append(vm, b"\\000")?;
                 } else {
-                    out.extend_from_slice(b"\\0");
+                    out.append(vm, b"\\0")?;
                 }
             }
             c if c < 32 || c == 127 => {
                 if s.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
-                    out.extend_from_slice(format!("\\{c:03}").as_bytes());
+                    out.append(vm, format!("\\{c:03}").as_bytes())?;
                 } else {
-                    out.extend_from_slice(format!("\\{c}").as_bytes());
+                    out.append(vm, format!("\\{c}").as_bytes())?;
                 }
             }
-            c => out.push(c),
+            c => out.push(vm, c)?,
         }
     }
-    out.push(b'"');
+    out.push(vm, b'"')?;
+    Ok(())
 }
 
 /// `string.format` waiting for a `__tostring` its `%s` called.
@@ -390,32 +411,42 @@ pub(crate) struct FormatState {
     a: Args,
     i: usize,
     arg: usize,
-    out: Vec<u8>,
+    out: Bytes,
     left: bool,
     width: usize,
     precision: Option<usize>,
 }
 
 fn format(vm: &mut Vm, a: Args) -> Result<Flow, RtError> {
-    format_from(vm, a, 0, 0, Vec::new(), &mut None)
+    format_from(vm, a, 0, 0, Bytes::default(), &mut None)
 }
 
 /// Appends a `%s` result with its width and precision.
-fn put_s(out: &mut Vec<u8>, s: &[u8], left: bool, width: usize, precision: Option<usize>) {
+fn put_s(
+    vm: &mut Vm,
+    out: &mut Bytes,
+    s: &[u8],
+    left: bool,
+    width: usize,
+    precision: Option<usize>,
+) -> Result<(), RtError> {
     if precision.is_none() && width == 0 {
-        out.extend_from_slice(s);
-        return;
+        out.append(vm, s)?;
+        return Ok(());
     }
     let cut = precision.map_or(s.len(), |p| p.min(s.len()));
     let body = &s[..cut];
     let fill = width.saturating_sub(body.len());
     if left {
-        out.extend_from_slice(body);
-        out.extend(std::iter::repeat_n(b' ', fill));
+        out.append(vm, body)?;
+        out.reserve(vm, fill)?;
+        out.data.resize(out.len() + fill, b' ');
     } else {
-        out.extend(std::iter::repeat_n(b' ', fill));
-        out.extend_from_slice(body);
+        out.reserve(vm, fill)?;
+        out.data.resize(out.len() + fill, b' ');
+        out.append(vm, body)?;
     }
+    Ok(())
 }
 
 /// Goes on with `string.format` after a `__tostring` returned.
@@ -428,11 +459,11 @@ pub(crate) fn format_resume(
 ) -> Result<Flow, RtError> {
     let v = if n > 0 { vm.stack[at] } else { Value::Nil };
     let text = match v {
-        Value::Str(s) => vm.heap.bytes(s).to_vec(),
-        Value::Int(_) | Value::Float(_) => vm.tostring_basic(v).unwrap_or_default(),
+        Value::Str(s) => vm.heap.str(s).held(),
+        Value::Int(_) | Value::Float(_) => HeldStr::new(&vm.tostring_basic(v).unwrap_or_default()),
         _ => return Err(vm.rt_msg("'__tostring' must return a string")),
     };
-    put_s(&mut st.out, &text, st.left, st.width, st.precision);
+    put_s(vm, &mut st.out, &text, st.left, st.width, st.precision)?;
     let out = std::mem::take(&mut st.out);
     format_from(vm, st.a, st.i, st.arg, out, &mut Some(st))
 }
@@ -444,7 +475,7 @@ fn format_from(
     a: Args,
     mut i: usize,
     mut arg: usize,
-    mut out: Vec<u8>,
+    mut out: Bytes,
     held: &mut Option<Box<FormatState>>,
 ) -> Result<Flow, RtError> {
     let fmt = vm.check_str(&a, 0)?;
@@ -458,11 +489,11 @@ fn format_from(
         let c = fmt[i];
         i += 1;
         if c != b'%' {
-            out.push(c);
+            out.push(vm, c)?;
             continue;
         }
         if fmt.get(i) == Some(&b'%') {
-            out.push(b'%');
+            out.push(vm, b'%')?;
             i += 1;
             continue;
         }
@@ -481,11 +512,11 @@ fn format_from(
         }
         let Some(&conv) = fmt.get(i + span) else {
             let text = String::from_utf8_lossy(&fmt[start..]).into_owned();
-            return Err(vm.rt_msg(format!("invalid conversion '{text}' to 'format'")));
+            return Err(vm.rt_msg(format_args!("invalid conversion '{text}' to 'format'")));
         };
         crate::cov::hit(0x666d_7400 | u64::from(conv));
         let form = &fmt[start..i + span + 1];
-        let spec_text = String::from_utf8_lossy(form).into_owned();
+        let spec_text = String::from_utf8_lossy(form);
         // The flags each conversion allows, and whether it takes a precision.
         let (flags, precision_ok): (&[u8], bool) = match conv {
             b'c' | b'p' => (b"-", false),
@@ -495,7 +526,9 @@ fn format_from(
             b'o' | b'x' | b'X' => (b"-#0", true),
             b'a' | b'A' | b'e' | b'E' | b'f' | b'g' | b'G' => (b"-+ #0", true),
             b'q' => (b"", false),
-            _ => return Err(vm.rt_msg(format!("invalid conversion '{spec_text}' to 'format'"))),
+            _ => {
+                return Err(vm.rt_msg(format_args!("invalid conversion '{spec_text}' to 'format'")));
+            }
         };
         if conv == b'q' && form.len() > 2 {
             return Err(vm.rt_msg("specifier '%q' cannot have modifiers"));
@@ -519,7 +552,9 @@ fn format_from(
             }
         }
         if k != body.len() {
-            return Err(vm.rt_msg(format!("invalid conversion specification: '{spec_text}'")));
+            return Err(vm.rt_msg(format_args!(
+                "invalid conversion specification: '{spec_text}'"
+            )));
         }
         let mut spec = Spec {
             left: false,
@@ -571,7 +606,7 @@ fn format_from(
                     spec.zero = false;
                 }
                 let text = pad(&spec, sign(&spec, n < 0), &body, true);
-                out.extend_from_slice(text.as_bytes());
+                out.append(vm, text.as_bytes())?;
             }
             b'u' | b'o' | b'x' | b'X' => {
                 let n = vm.check_int(&a, arg)? as u64;
@@ -599,7 +634,7 @@ fn format_from(
                     body.insert(0, '0');
                 }
                 let text = pad(&spec, head, &body, true);
-                out.extend_from_slice(text.as_bytes());
+                out.append(vm, text.as_bytes())?;
             }
             b'c' => {
                 let n = vm.check_int(&a, arg)?;
@@ -614,7 +649,7 @@ fn format_from(
                         text = padded;
                     }
                 }
-                out.extend_from_slice(&text);
+                out.append(vm, &text)?;
             }
             b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                 let f = vm.check_float(&a, arg)?;
@@ -648,15 +683,15 @@ fn format_from(
                 } else {
                     pad(&spec, s, &body, true)
                 };
-                out.extend_from_slice(text.as_bytes());
+                out.append(vm, text.as_bytes())?;
             }
             b's' => {
                 let v = vm.arg(&a, arg);
-                match plain_tostring(vm, v) {
+                match plain_tostring(vm, v)? {
                     Some(s) if form.len() > 2 && s.contains(&0) => {
                         return Err(vm.arg_error(&a, arg, "string contains zeros"));
                     }
-                    Some(s) => put_s(&mut out, &s, spec.left, spec.width, spec.precision),
+                    Some(s) => put_s(vm, &mut out, &s, spec.left, spec.width, spec.precision)?,
                     None => {
                         // `__tostring`: call it, and go on when it returns.
                         let h = vm.metamethod(v, vm.event(crate::vm::Event::Tostring));
@@ -689,17 +724,19 @@ fn format_from(
                 let text = super::base::address(v).unwrap_or_else(|| "(null)".to_string());
                 let fill = spec.width.saturating_sub(text.len());
                 if spec.left {
-                    out.extend_from_slice(text.as_bytes());
-                    out.extend(std::iter::repeat_n(b' ', fill));
+                    out.append(vm, text.as_bytes())?;
+                    out.reserve(vm, fill)?;
+                    out.data.resize(out.len() + fill, b' ');
                 } else {
-                    out.extend(std::iter::repeat_n(b' ', fill));
-                    out.extend_from_slice(text.as_bytes());
+                    out.reserve(vm, fill)?;
+                    out.data.resize(out.len() + fill, b' ');
+                    out.append(vm, text.as_bytes())?;
                 }
             }
             b'q' => match vm.arg(&a, arg) {
                 Value::Str(s) => {
-                    let bytes = vm.heap.bytes(s).to_vec();
-                    quote_string(&bytes, &mut out);
+                    let bytes = vm.heap.str(s).held();
+                    quote_string(vm, &bytes, &mut out)?;
                 }
                 Value::Int(n) => {
                     let t = if n == i64::MIN {
@@ -707,7 +744,7 @@ fn format_from(
                     } else {
                         n.to_string()
                     };
-                    out.extend_from_slice(t.as_bytes());
+                    out.append(vm, t.as_bytes())?;
                 }
                 Value::Float(f) => {
                     let t = if f == f64::INFINITY {
@@ -720,19 +757,19 @@ fn format_from(
                         let s = if f.is_sign_negative() { "-" } else { "" };
                         format!("{s}{}", format_hex_float(f.abs(), None, false, false))
                     };
-                    out.extend_from_slice(t.as_bytes());
+                    out.append(vm, t.as_bytes())?;
                 }
                 v @ (Value::Nil | Value::Bool(_)) => {
-                    out.extend_from_slice(&plain_tostring(vm, v).unwrap_or_default());
+                    if let Some(text) = plain_tostring(vm, v)? {
+                        out.append(vm, &text)?;
+                    }
                 }
                 _ => return Err(vm.arg_error(&a, arg, "value has no literal form")),
             },
             _ => {
-                return Err(vm.rt_msg(format!("invalid conversion '{spec_text}' to 'format'")));
+                return Err(vm.rt_msg(format_args!("invalid conversion '{spec_text}' to 'format'")));
             }
         }
-        let capacity = out.capacity();
-        vm.or_collect(None, move |vm| vm.check_room(capacity))?;
     }
     let v = vm.finish_string(&out)?;
     vm.ret(&a, &[v])
