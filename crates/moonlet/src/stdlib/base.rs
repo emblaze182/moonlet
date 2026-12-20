@@ -585,10 +585,10 @@ fn finish_load(
     mode: Option<&[u8]>,
     env: Option<Value>,
 ) -> Result<Flow, RtError> {
-    let fail = |vm: &mut Vm, text: &str| -> Result<Flow, RtError> {
+    let fail = |vm: &mut Vm, text: &[u8]| -> Result<Flow, RtError> {
         let m = vm.or_collect(Some(call_end), |vm| {
             vm.ensure_stack(base + 2)?;
-            vm.message_string(text)
+            vm.new_string(text)
         })?;
         vm.stack[base] = Value::Nil;
         vm.stack[base + 1] = m;
@@ -603,7 +603,7 @@ fn finish_load(
         };
         if !mode.contains(&letter) {
             let msg = vm.or_collect(Some(call_end), |vm| {
-                Ok(Bytes::utf8(
+                Ok(Bytes::formatted(
                     &vm.heap.mem,
                     format_args!(
                         "attempt to load a {kind} chunk (mode is '{}')",
@@ -611,14 +611,11 @@ fn finish_load(
                     ),
                 )?)
             })?;
-            return fail(
-                vm,
-                std::str::from_utf8(&msg).map_err(|_| RtError::memory())?,
-            );
+            return fail(vm, &msg);
         }
     }
     if binary {
-        return fail(vm, "attempt to load a binary chunk (not supported)");
+        return fail(vm, b"attempt to load a binary chunk (not supported)");
     }
     // Compiling costs up to about 100 ns a byte (a table of names): one
     // step per byte keeps a step's time bounded.

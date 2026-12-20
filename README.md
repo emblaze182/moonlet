@@ -101,7 +101,7 @@ fn main() -> moonlet::Result<()> {
 - **A script cannot crash its host, take more memory than allowed, or run on without end.** No panic is reachable from a script or from source bytes. Deep recursion is a Lua "stack overflow" error. Deeply nested source is refused. The engine itself holds scripts to the limits you set on memory and steps, and fuzzing (`./run fuzz`) checks it.
   - **Two known exceptions:**
     - unwinding a very deep stack can hold the host up for seconds, work the step limit does not count. [What triggers it, and for how long](https://emblaze182.github.io/moonlet/trust.html#a-known-exception);
-    - compiling long source can pass the memory limit for a time. [How far](https://emblaze182.github.io/moonlet/trust.html#memory-past-the-limit).
+    - table keys chosen to collide can make a step take thousands of times as long. [How long](https://emblaze182.github.io/moonlet/trust.html#table-keys-that-collide).
 - **Lua calls never use the Rust stack.** The VM keeps its own frames. That is what makes deep recursion safe, and coroutines and pausable calls cheap.
 - **The results are C Lua's.** The official test suite, and differential tests against C Lua 5.4.7, many of them generated (`./run gendiff`), are the judges. [The known differences](https://emblaze182.github.io/moonlet/compatibility.html#where-it-differs-from-c-lua) are listed.
 - **A state is used from one thread.** It is neither `Send` nor `Sync`.

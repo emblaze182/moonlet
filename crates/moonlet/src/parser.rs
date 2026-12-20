@@ -45,29 +45,33 @@ impl From<SyntaxError> for CompileError {
 pub(crate) fn compile(
     src: &[u8],
     source: String,
-    chunkname: String,
+    chunkname: &str,
     heap: &mut Heap,
     guard: StackGuard,
 ) -> R<Rc<Proto>> {
     let mut lexer = Lexer::new(src);
-    let tok = lexer.next_token()?;
+    let tok = lexer.next_token(&heap.mem)?;
+    let mut tree = heap.mem.temporary(chunkname.len())?;
+    let chunk = Chunk {
+        source,
+        chunkname: chunkname.to_owned(),
+        names: OnceCell::new(),
+    };
+    tree.extend(&heap.mem, chunk.heap_size() - chunkname.len())?;
+    let room = heap.mem.temporary(0)?;
     let mut p = Parser {
         c: Compiler {
             funcs: Vec::new(),
             spare: Vec::new(),
             heap,
-            chunk: Rc::new(Chunk {
-                source,
-                chunkname,
-                names: OnceCell::new(),
-            }),
+            chunk: Rc::new(chunk),
             names: Names::default(),
-            name_index: HashMap::default(),
-            long_strings: HashMap::new(),
+            name_index: Index::new(),
+            long_strings: Index::new(),
             guard,
             line: 1,
-            charged: 0,
-            out_of_memory: false,
+            tree,
+            room,
         },
         last_line: 1,
         lexer,
@@ -75,27 +79,32 @@ pub(crate) fn compile(
         ahead: None,
         level: 0,
     };
-    let result = p.chunk();
+    let proto = p.chunk()?;
     let mut names = std::mem::take(&mut p.c.names);
-    names.bytes.shrink_to_fit();
+    names.bytes = exact(
+        &p.c.heap.mem,
+        &mut p.c.tree,
+        &mut p.c.room,
+        &mut names.bytes,
+        false,
+    )?;
     p.c.chunk.names.get_or_init(|| names);
-    // What the functions being compiled were charged, given back: the
-    // finished tree is charged whole.
-    p.c.heap.mem.release(p.c.charged);
-    let proto = result?;
-    p.c.heap.add_proto(&proto)?;
+    // Free the indexes and spare buffers before the heap grows its registry.
+    let tree = std::mem::replace(&mut p.c.tree, p.c.heap.mem.temporary(0)?);
+    drop(p);
+    heap.add_proto(&proto, tree)?;
     Ok(proto)
 }
 
 struct Parser<'a, 'h> {
     /// The code generator, which compiles what is read.
-    c: Compiler<'h>,
+    c: Compiler<'a, 'h>,
     /// The line of the last token taken (C Lua's `lastline`): what is
     /// emitted goes there, unless C Lua puts it elsewhere.
     last_line: u32,
     lexer: Lexer<'a>,
-    tok: Token,
-    ahead: Option<Token>,
+    tok: Token<'a>,
+    ahead: Option<Token<'a>>,
     level: u32,
 }
 
@@ -139,30 +148,27 @@ fn unop(tok: &Tok) -> Option<UnOp> {
 /// A loop's condition: there a `nil` is loaded as `false`, as C Lua loads
 /// it. A test tells them apart in no way; a debugger reading the register
 /// does.
-fn falses_alike(mut cond: Exp) -> Exp {
+fn falses_alike<'a>(mut cond: Exp<'a>) -> Exp<'a> {
     if matches!(cond.e, E::Nil) {
         cond.e = E::False;
     }
     cond
 }
 
-impl Parser<'_, '_> {
+impl<'a> Parser<'a, '_> {
     /// The chunk: its main function, which has one upvalue, `_ENV`.
     fn chunk(&mut self) -> R<Rc<Proto>> {
         let env = UpvalDesc {
             in_stack: true,
             idx: 0,
-            name: self.c.intern(b"_ENV"),
+            name: self.c.intern(b"_ENV")?,
         };
-        let main = Func {
-            upvals: vec![env],
-            ..Func::new(0, true)
-        };
-        self.c.charge(size_of::<UpvalDesc>());
-        self.c.funcs.push(main);
-        self.c.open_block(false);
+        let mut main = Func::new(0, true, self.c.heap.mem.temporary(0)?);
+        push(&self.c.heap.mem, &mut main.room, &mut main.upvals, env)?;
+        push(&self.c.heap.mem, &mut self.c.room, &mut self.c.funcs, main)?;
+        self.c.open_block(false)?;
         // A chunk takes varargs (line 1, as C Lua's).
-        self.c.emit(Op::VarargPrep { n: 0 });
+        self.c.emit(Op::VarargPrep { n: 0 })?;
         if let Err(e) = self.block() {
             // C Lua gives a limit's error at the token where it is passed;
             // the compiler, which reads none, gives it without one.
@@ -182,26 +188,20 @@ impl Parser<'_, '_> {
             a: 0,
             b: 1,
             close: false,
-        });
-        let func = self.c.funcs.pop().unwrap_or_else(|| Func::new(0, true));
+        })?;
+        let func = self.c.funcs.pop().ok_or(MemoryError)?;
         let proto = self.c.finish(func, 0)?;
-        if self.c.out_of_memory {
-            return Err(CompileError::Memory);
-        }
         Ok(proto)
     }
 
     // ---- tokens and errors ----
 
     fn next(&mut self) -> R<()> {
-        if self.c.out_of_memory {
-            return Err(CompileError::Memory);
-        }
         self.last_line = self.tok.line;
         self.c.line = self.last_line;
         self.tok = match self.ahead.take() {
             Some(t) => t,
-            None => self.lexer.next_token()?,
+            None => self.lexer.next_token(&self.c.heap.mem)?,
         };
         crate::cov::hit_kind(&self.tok.tok);
         Ok(())
@@ -210,87 +210,62 @@ impl Parser<'_, '_> {
     /// Whether the token after the current one is `tok`.
     fn ahead_is(&mut self, tok: &Tok) -> R<bool> {
         if self.ahead.is_none() {
-            self.ahead = Some(self.lexer.next_token()?);
+            self.ahead = Some(self.lexer.next_token(&self.c.heap.mem)?);
         }
         Ok(self.ahead.as_ref().is_some_and(|t| t.tok == *tok))
     }
 
     /// Runs `f` with what it emits at `line`, as C Lua puts an operator's
     /// instruction at the operator, not at the last token read.
-    fn at_line<T>(&mut self, line: u32, f: impl FnOnce(&mut Compiler) -> R<T>) -> R<T> {
+    fn at_line<T>(&mut self, line: u32, f: impl FnOnce(&mut Compiler<'a, '_>) -> R<T>) -> R<T> {
         let saved = std::mem::replace(&mut self.c.line, line);
         let result = f(&mut self.c);
         self.c.line = saved;
         result
     }
 
-    /// How an error names the current token.
-    fn near(&self) -> String {
-        match self.tok.tok {
-            // As C Lua's lexer saved it: the delimiters around the contents
-            // with their escapes already done (and a long string's first
-            // newline gone), not the source text.
-            Tok::Str(ref contents) => {
-                let src = self.lexer.source();
-                let mut text = Vec::with_capacity(contents.len() + 8);
-                match src.get(self.tok.start).copied() {
-                    Some(b'[') => {
-                        let level = src
-                            .get(self.tok.start + 1..)
-                            .unwrap_or(&[])
-                            .iter()
-                            .take_while(|&&c| c == b'=')
-                            .count();
-                        text.push(b'[');
-                        text.extend(std::iter::repeat_n(b'=', level));
-                        text.push(b'[');
-                        text.extend_from_slice(contents);
-                        text.push(b']');
-                        text.extend(std::iter::repeat_n(b'=', level));
-                        text.push(b']');
-                    }
-                    Some(q) => {
-                        text.push(q);
-                        text.extend_from_slice(contents);
-                        text.push(q);
-                    }
-                    None => text.extend_from_slice(contents),
-                }
-                format!("'{}'", crate::text::lossless(&text))
-            }
-            Tok::Name(_) | Tok::Int(_) | Tok::Float(_) => {
-                let src = self.lexer.source();
-                let end = self.tok.end.min(src.len());
-                format!(
-                    "'{}'",
-                    crate::text::lossless(&src[self.tok.start.min(end)..end])
-                )
-            }
-            ref other => other.describe(),
-        }
-    }
-
     fn error(&self, message: impl Into<String>) -> CompileError {
+        use crate::lexer::quoted_token;
         let message = message.into();
         crate::cov::hit_message(&message);
-        CompileError::Syntax(SyntaxError {
+        let src = &self.lexer.source()[self.tok.start..self.tok.end];
+        let mem = &self.c.heap.mem;
+        let text = match &self.tok.tok {
+            // The original delimiters surround the decoded contents.
+            Tok::Str(contents) => {
+                let n = if src.first() == Some(&b'[') {
+                    2 + src[1..].iter().take_while(|&&b| b == b'=').count()
+                } else {
+                    1
+                };
+                quoted_token(mem, &src[..n], contents, &src[src.len() - n..])
+            }
+            Tok::Name(_) | Tok::Int(_) | Tok::Float(_) => quoted_token(mem, &[], src, &[]),
+            Tok::Char(0) => return self.semantic_error(message),
+            other => Bytes::utf8(mem, format_args!("{}", other.describe())),
+        };
+        let Ok(buf) = text else {
+            return CompileError::Memory;
+        };
+        let (near, _charge) = buf.into_text();
+        CompileError::Syntax(Box::new(Diagnostic {
             line: self.tok.line,
             message,
-            // A zero byte is token 0 in C Lua, whose message then names
-            // no token (`if (token)` in `lexerror`).
-            near: (self.tok.tok != Tok::Char(0)).then(|| self.near()),
-        })
+            near: Some(near),
+            _charge,
+        }))
     }
 
     /// An error C Lua gives with no token, at the current token's line.
     fn semantic_error(&self, message: impl Into<String>) -> CompileError {
         let message = message.into();
         crate::cov::hit_message(&message);
-        CompileError::Syntax(SyntaxError {
+        CompileError::Syntax(Box::new(Diagnostic {
             line: self.tok.line,
+            _charge: None,
             message,
             near: None,
-        })
+        }))
     }
 
     fn expected(&self, tok: &Tok) -> CompileError {
@@ -329,11 +304,11 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn name(&mut self) -> R<Name> {
+    fn name(&mut self) -> R<Name<'a>> {
         let Tok::Name(name) = &self.tok.tok else {
-            return Err(self.expected(&Tok::Name(Vec::new())));
+            return Err(self.expected(&Tok::Name(&[])));
         };
-        let name: Name = Rc::from(name.as_slice());
+        let name = Name::Source(name);
         self.next()?;
         Ok(name)
     }
@@ -342,7 +317,7 @@ impl Parser<'_, '_> {
         self.level += 1;
         STACK_USED.with(|used| used.set(used.get().max(self.c.guard.used())));
         if self.level > MAX_LEVELS || self.c.guard.exhausted() {
-            return Err(SyntaxError::stack_overflow().into());
+            return Err(Diagnostic::stack_overflow().into());
         }
         Ok(())
     }
@@ -411,7 +386,7 @@ impl Parser<'_, '_> {
     #[inline(never)]
     fn do_stat(&mut self, line: u32) -> R<()> {
         self.next()?;
-        self.c.open_block(false);
+        self.c.open_block(false)?;
         self.block()?;
         self.c.close_block()?;
         self.check_match(&Tok::End, &Tok::Do, line)
@@ -434,11 +409,11 @@ impl Parser<'_, '_> {
             // None: `then break` alone, an arm with no code, which a false
             // condition goes on from.
             if let Some(next) = next {
-                self.c.open_block(false);
+                self.c.open_block(false)?;
                 self.block()?;
                 self.c.close_block()?;
                 if matches!(self.tok.tok, Tok::Elseif | Tok::Else) {
-                    let jump = self.c.pending_jump();
+                    let jump = self.c.pending_jump()?;
                     self.c.join(&mut to_end, jump);
                 }
                 self.c.patch_list_here(next);
@@ -447,7 +422,7 @@ impl Parser<'_, '_> {
                 Tok::Elseif => continue,
                 Tok::Else => {
                     self.next()?;
-                    self.c.open_block(false);
+                    self.c.open_block(false)?;
                     self.block()?;
                     self.c.close_block()?;
                     break;
@@ -463,21 +438,19 @@ impl Parser<'_, '_> {
     /// `if cond then break`, `break` the current token: the jumps taken
     /// when `cond` is true leave the loop (C Lua's design). If the block
     /// goes on after it, the jump that skips the rest when `cond` is false.
-    fn break_if(&mut self, cond: Exp) -> R<Option<u32>> {
+    fn break_if(&mut self, cond: Exp<'a>) -> R<Option<u32>> {
         let mut jump = self.c.jump_if_exp(cond, true)?.t;
         self.c.remove_values(jump);
-        let mut breaks = Vec::new();
         while jump != NO_JUMP {
-            breaks.push(jump as usize);
+            self.c.add_break(jump as usize)?;
             jump = self.c.next_jump(jump);
         }
-        self.c.add_breaks(breaks);
         self.next()?;
         while self.test(&Tok::Char(b';'))? {}
         if self.block_follows() {
             return Ok(None);
         }
-        Ok(Some(self.c.pending_jump()))
+        Ok(Some(self.c.pending_jump()?))
     }
 
     /// `::name::` at `line`, made once the empty statements and labels
@@ -498,7 +471,7 @@ impl Parser<'_, '_> {
         // Its errors at the token after, its code at the last token read.
         let close = self.at_line(self.tok.line, |c| c.label_stat(&name, line, last))?;
         if let Some(a) = close {
-            self.c.emit(Op::Close { a });
+            self.c.emit(Op::Close { a })?;
         }
         Ok(())
     }
@@ -510,11 +483,11 @@ impl Parser<'_, '_> {
         let cond = falses_alike(self.expr()?);
         let exits = self.c.jump_if_exp(cond, false)?.f;
         self.check(&Tok::Do)?;
-        self.c.open_block(true);
-        self.c.open_block(false);
+        self.c.open_block(true)?;
+        self.c.open_block(false)?;
         self.block()?;
         self.c.close_block()?;
-        let back = self.c.jump();
+        let back = self.c.jump()?;
         self.c.patch(back, start);
         self.check_match(&Tok::End, &Tok::While, line)?;
         // As C Lua: what a break leaves is closed at the loop's end, which
@@ -528,8 +501,8 @@ impl Parser<'_, '_> {
     fn repeat_stat(&mut self, line: u32) -> R<()> {
         self.next()?;
         let start = self.c.label_here();
-        self.c.open_block(true);
-        self.c.open_block(false);
+        self.c.open_block(true)?;
+        self.c.open_block(false)?;
         self.block()?;
         self.check_match(&Tok::Until, &Tok::Repeat, line)?;
         // In the body's scope.
@@ -542,10 +515,10 @@ impl Parser<'_, '_> {
             let level = self.c.level(body.map_or(0, |b| b.nactive));
             let again = self.c.jump_if_exp(cond, false)?.f;
             self.c.close_block()?;
-            let out = self.c.jump();
+            let out = self.c.jump()?;
             self.c.patch_list_here(again);
-            self.c.emit(Op::Close { a: level as u8 });
-            let back = self.c.jump();
+            self.c.emit(Op::Close { a: level as u8 })?;
+            let back = self.c.jump()?;
             self.c.patch(back, start);
             let here = self.c.label_here();
             self.c.patch(out, here);
@@ -569,11 +542,11 @@ impl Parser<'_, '_> {
     }
 
     /// `for var = start, limit, step do`, `=` the current token.
-    fn num_for(&mut self, var: Name, line: u32) -> R<()> {
+    fn num_for(&mut self, var: Name<'a>, line: u32) -> R<()> {
         // Its state and its variable.
         self.declare(4)?;
         self.next()?;
-        self.c.open_block(true);
+        self.c.open_block(true)?;
         let base = self.c.fr().free_reg as u8;
         // Three hidden registers: start, limit (then the count), step,
         // each loaded where it ends (no step: 1, where the limit ends).
@@ -587,26 +560,26 @@ impl Parser<'_, '_> {
             self.c.put_next(step)?;
         } else {
             let r = self.c.reserve(1)?;
-            self.c.emit(Op::LoadInt { a: r, i: 1 });
+            self.c.emit(Op::LoadInt { a: r, i: 1 })?;
         }
         for _ in 0..3 {
             self.c
-                .add_local(Rc::from(&b"(for state)"[..]), Attrib::None);
+                .add_local(Name::Source(b"(for state)"), Attrib::None)?;
         }
         self.check(&Tok::Do)?;
-        let prep = self.c.emit(Op::ForPrep { a: base, off: 0 });
+        let prep = self.c.emit(Op::ForPrep { a: base, off: 0 })?;
         let body_start = self.c.label_here();
         // A block for the loop's variable, and in it one for the
         // statements (a break leaves the latter's variables only if it
         // comes after them).
-        self.c.open_block(false);
+        self.c.open_block(false)?;
         self.c.reserve(1)?;
-        self.c.add_local(var, Attrib::None);
-        self.c.open_block(false);
+        self.c.add_local(var, Attrib::None)?;
+        self.c.open_block(false)?;
         self.block()?;
         self.c.close_block()?;
         self.c.close_block()?;
-        let lp = self.at_line(line, |c| Ok(c.emit(Op::ForLoop { a: base, off: 0 })))?;
+        let lp = self.at_line(line, |c| c.emit(Op::ForLoop { a: base, off: 0 }))?;
         let f = self.c.f();
         if let Some(Op::ForPrep { off, .. }) = f.code.get_mut(prep) {
             *off = (lp - prep) as i32;
@@ -619,54 +592,57 @@ impl Parser<'_, '_> {
     }
 
     /// `for names in values do`, the first name read.
-    fn gen_for(&mut self, first: Name, line: u32) -> R<()> {
-        let mut names = vec![first];
+    fn gen_for(&mut self, first: Name<'a>, line: u32) -> R<()> {
+        let mut room = self.c.heap.mem.temporary(0)?;
+        let mut names = Vec::new();
+        push(&self.c.heap.mem, &mut room, &mut names, first)?;
         // Its state and its variables.
         self.declare(5)?;
         while self.test(&Tok::Char(b','))? {
-            names.push(self.name()?);
+            let name = self.name()?;
+            push(&self.c.heap.mem, &mut room, &mut names, name)?;
             self.declare(4 + names.len())?;
         }
         self.check(&Tok::In)?;
         let in_line = self.tok.line;
-        self.c.open_block(true);
+        self.c.open_block(true)?;
         let base = self.c.fr().free_reg as u8;
         // Four hidden registers: iterator, state, control, closing value.
         let (n, last) = self.exp_list(4)?;
         self.adjust(n, Some(last), 4)?;
         for _ in 0..4 {
             self.c
-                .add_local(Rc::from(&b"(for state)"[..]), Attrib::None);
+                .add_local(Name::Source(b"(for state)"), Attrib::None)?;
         }
         self.c.f().needs_close = true;
         if let Some(b) = self.c.f().blocks.last_mut() {
             b.has_tbc = true;
         }
         self.check(&Tok::Do)?;
-        let prep = self.c.emit(Op::TForPrep { a: base, off: 0 });
-        let state = Some((NameKind::Local, Rc::from(&b"(for state)"[..])));
-        self.c.name(prep, 0, &state);
+        let prep = self.c.emit(Op::TForPrep { a: base, off: 0 })?;
+        let state = Some((NameKind::Local, Name::Source(b"(for state)")));
+        self.c.name(prep, 0, &state)?;
         let body_start = self.c.label_here();
         // As in `num_for`.
-        self.c.open_block(false);
+        self.c.open_block(false)?;
         self.c.reserve(names.len() as u32)?;
         let nvars = names.len() as u8;
         for name in names {
-            self.c.add_local(name, Attrib::None);
+            self.c.add_local(name, Attrib::None)?;
         }
-        self.c.open_block(false);
+        self.c.open_block(false)?;
         self.block()?;
         self.c.close_block()?;
         self.c.close_block()?;
         let (call, lp) = self.at_line(in_line, |c| {
             let call = c.label_here();
-            let pc = c.emit(Op::TForCall { a: base, c: nvars });
+            let pc = c.emit(Op::TForCall { a: base, c: nvars })?;
             c.name(
                 pc,
                 0,
-                &Some((NameKind::ForIterator, Rc::from(&b"for iterator"[..]))),
-            );
-            Ok((call, c.emit(Op::TForLoop { a: base, off: 0 })))
+                &Some((NameKind::ForIterator, Name::Source(b"for iterator"))),
+            )?;
+            Ok((call, c.emit(Op::TForLoop { a: base, off: 0 })?))
         })?;
         let f = self.c.f();
         if let Some(Op::TForPrep { off, .. }) = f.code.get_mut(prep) {
@@ -695,7 +671,7 @@ impl Parser<'_, '_> {
         }
         let idx = self.body(method, line)?;
         let r = self.c.reserve(1)?;
-        self.c.emit(Op::Closure { a: r, idx });
+        self.c.emit(Op::Closure { a: r, idx })?;
         // As C Lua: checked from the token after the body's `end`, stored
         // at the function's line.
         self.c.line = self.tok.line;
@@ -714,9 +690,9 @@ impl Parser<'_, '_> {
         // own body, for recursion.
         let line = self.tok.line;
         let r = self.c.reserve(1)?;
-        self.c.add_local(name, Attrib::None);
+        self.c.add_local(name, Attrib::None)?;
         let idx = self.body(false, line)?;
-        self.c.emit(Op::Closure { a: r, idx });
+        self.c.emit(Op::Closure { a: r, idx })?;
         // A debugger sees it once it has its value (C Lua's `localfunc`).
         let f = self.c.f();
         let pc = f.code.len() as u32;
@@ -746,14 +722,14 @@ impl Parser<'_, '_> {
                 blocks: f.blocks,
                 labels: f.labels,
                 gotos: f.gotos,
-                ..Func::new(line, false)
+                ..Func::new(line, false, f.room)
             },
-            None => Func::new(line, false),
+            None => Func::new(line, false, self.c.heap.mem.temporary(0)?),
         };
-        self.c.funcs.push(func);
-        self.c.open_block(false);
+        push(&self.c.heap.mem, &mut self.c.room, &mut self.c.funcs, func)?;
+        self.c.open_block(false)?;
         if method {
-            self.c.add_local(Rc::from(&b"self"[..]), Attrib::None);
+            self.c.add_local(Name::Source(b"self"), Attrib::None)?;
         }
         self.check(&Tok::Char(b'('))?;
         let mut vararg = false;
@@ -767,7 +743,7 @@ impl Parser<'_, '_> {
             };
             let name = self.name()?;
             self.declare(1)?;
-            self.c.add_local(name, Attrib::None);
+            self.c.add_local(name, Attrib::None)?;
             if !self.test(&Tok::Char(b','))? {
                 break;
             }
@@ -791,6 +767,7 @@ impl Parser<'_, '_> {
         if self.test(&Tok::Function)? {
             return self.local_function();
         }
+        let mut room = self.c.heap.mem.temporary(0)?;
         let mut names = Vec::new();
         let mut close = None;
         loop {
@@ -810,14 +787,18 @@ impl Parser<'_, '_> {
                         return Err(self.semantic_error(message));
                     }
                     other => {
-                        let other = crate::text::lossless(other);
-                        return Err(self.semantic_error(format!("unknown attribute '{other}'")));
+                        let other = crate::text::Quoted(other);
+                        return Err(Diagnostic::formatted(
+                            &self.c.heap.mem,
+                            self.tok.line,
+                            format_args!("unknown attribute '{other}'"),
+                        ));
                     }
                 }
             } else {
                 Attrib::None
             };
-            names.push((name, attrib));
+            push(&self.c.heap.mem, &mut room, &mut names, (name, attrib))?;
             if !self.test(&Tok::Char(b','))? {
                 break;
             }
@@ -845,13 +826,13 @@ impl Parser<'_, '_> {
             None => None,
         };
         for (name, attrib) in names {
-            self.c.add_local(name, attrib);
+            self.c.add_local(name, attrib)?;
         }
         if let Some((name, k)) = constant {
-            self.c.add_ctc(name, k);
+            self.c.add_ctc(name, k)?;
         }
         if let Some((i, name)) = close {
-            self.c.tbc((base + i as u32) as u8, name);
+            self.c.tbc((base + i as u32) as u8, name)?;
         }
         Ok(())
     }
@@ -879,6 +860,7 @@ impl Parser<'_, '_> {
             };
         }
         // The targets before the last.
+        let mut room = self.c.heap.mem.temporary(0)?;
         let mut lhs = Vec::new();
         loop {
             // Checked at the token after it, as C Lua checks it.
@@ -901,9 +883,9 @@ impl Parser<'_, '_> {
             }
             // Each target is a nested level in C Lua.
             if lhs.len() as u32 + 1 + self.level >= MAX_LEVELS {
-                return Err(SyntaxError::stack_overflow().into());
+                return Err(Diagnostic::stack_overflow().into());
             }
-            lhs.push(target);
+            push(&self.c.heap.mem, &mut room, &mut lhs, target)?;
             (target, kind) = self.suffixed_expr()?;
         }
         self.check(&Tok::Char(b'='))?;
@@ -918,7 +900,7 @@ impl Parser<'_, '_> {
             return self.c.store(target, last);
         }
         self.adjust(n, Some(last), want)?;
-        lhs.push(target);
+        push(&self.c.heap.mem, &mut room, &mut lhs, target)?;
         for (i, target) in lhs.into_iter().enumerate().rev() {
             let r = (base + i as u32) as u8;
             self.c.store(target, Exp::new(E::Reg(r)))?;
@@ -935,7 +917,7 @@ impl Parser<'_, '_> {
                 a: first,
                 b: 1,
                 close: false,
-            });
+            })?;
         } else {
             let (n, last) = self.exp_list(usize::MAX)?;
             self.return_values(first, n, last)?;
@@ -946,7 +928,7 @@ impl Parser<'_, '_> {
 
     /// The return of `n` values, the first in `first`, all but `last` in
     /// their registers; at the last token read, as C Lua returns.
-    fn return_values(&mut self, first: u8, n: usize, last: Exp) -> R<()> {
+    fn return_values(&mut self, first: u8, n: usize, last: Exp<'a>) -> R<()> {
         let open = is_multi(&last.e);
         let in_tbc = self.c.fr().blocks.iter().any(|b| b.has_tbc);
         if let (1, E::Call(pc), false) = (n, &last.e, in_tbc) {
@@ -964,7 +946,7 @@ impl Parser<'_, '_> {
                         a,
                         b: 0,
                         close: false,
-                    });
+                    })?;
                     Ok(())
                 });
             }
@@ -988,14 +970,14 @@ impl Parser<'_, '_> {
                 (a, 0)
             }
         };
-        self.c.emit(Op::Return { a, b, close: false });
+        self.c.emit(Op::Return { a, b, close: false })?;
         Ok(())
     }
 
     /// Expressions separated by commas: each but the last into the next
     /// register once the comma after it is read (those past `want` are
     /// evaluated and dropped). Their count, and the last, still to place.
-    fn exp_list(&mut self, want: usize) -> R<(usize, Exp)> {
+    fn exp_list(&mut self, want: usize) -> R<(usize, Exp<'a>)> {
         let mut n = 0;
         loop {
             let exp = self.expr()?;
@@ -1014,7 +996,7 @@ impl Parser<'_, '_> {
     /// The last of `n` values (none: no expressions) into the registers of
     /// `want`: a call or `...` gives what is missing, nil does for anything
     /// else; past `want`, it is evaluated and dropped.
-    fn adjust(&mut self, n: usize, last: Option<Exp>, want: usize) -> R<()> {
+    fn adjust(&mut self, n: usize, last: Option<Exp<'a>>, want: usize) -> R<()> {
         if let Some(exp) = last {
             if is_multi(&exp.e) {
                 let extra = want as i32 - (n as i32 - 1);
@@ -1047,20 +1029,20 @@ impl Parser<'_, '_> {
         if n < want {
             let missing = (want - n) as u32;
             let from = self.c.reserve(missing)?;
-            self.c.load_nil(from, missing);
+            self.c.load_nil(from, missing)?;
         }
         Ok(())
     }
 
     // ---- expressions ----
 
-    fn expr(&mut self) -> R<Exp> {
+    fn expr(&mut self) -> R<Exp<'a>> {
         self.subexpr(0)
     }
 
     /// An expression whose operators bind tighter than `limit`: a chain of
     /// them is read in a loop, so only right operands nest.
-    fn subexpr(&mut self, limit: u8) -> R<Exp> {
+    fn subexpr(&mut self, limit: u8) -> R<Exp<'a>> {
         self.enter()?;
         let mut left = match unop(&self.tok.tok) {
             Some(op) => {
@@ -1087,7 +1069,7 @@ impl Parser<'_, '_> {
     }
 
     /// A unary operator, its operand read; `line` is the operator's.
-    fn prefix(&mut self, op: UnOp, operand: Exp, line: u32) -> R<Exp> {
+    fn prefix(&mut self, op: UnOp, operand: Exp<'a>, line: u32) -> R<Exp<'a>> {
         if op == UnOp::Not {
             return self.c.negate(operand, line);
         }
@@ -1098,7 +1080,7 @@ impl Parser<'_, '_> {
 
     /// A binary operator's left operand, once the operator is read.
     #[inline(never)]
-    fn infix(&mut self, op: BinOp, left: Exp) -> R<Exp> {
+    fn infix(&mut self, op: BinOp, left: Exp<'a>) -> R<Exp<'a>> {
         match op {
             BinOp::And | BinOp::Or => self.c.and_or_left(left, op == BinOp::And),
             BinOp::Concat => {
@@ -1121,7 +1103,7 @@ impl Parser<'_, '_> {
     }
 
     /// A binary operator, both operands read; `line` is the operator's.
-    fn posfix(&mut self, op: BinOp, left: Exp, right: Exp, line: u32) -> R<Exp> {
+    fn posfix(&mut self, op: BinOp, left: Exp<'a>, right: Exp<'a>, line: u32) -> R<Exp<'a>> {
         match op {
             BinOp::And | BinOp::Or => self.c.and_or_right(left, right, op == BinOp::And),
             BinOp::Concat => self.c.concat_right(left, right, line),
@@ -1130,8 +1112,8 @@ impl Parser<'_, '_> {
                 let right = self.c.discharge(right)?;
                 let cmp = self.at_line(line, |c| c.compare_right(left, op, right))?;
                 // Jumps when it is true; see `jump_if_exp` and `put_in`.
-                self.c.emit_compare(cmp, true);
-                Ok(Exp::new(E::Jmp(self.c.pending_jump() as usize)))
+                self.c.emit_compare(cmp, true)?;
+                Ok(Exp::new(E::Jmp(self.c.pending_jump()? as usize)))
             }
             _ => {
                 let right = self.c.settle(right)?;
@@ -1141,12 +1123,12 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn simple_expr(&mut self) -> R<Exp> {
+    fn simple_expr(&mut self) -> R<Exp<'a>> {
         let exp = match &self.tok.tok {
             Tok::Int(i) => Exp::new(E::Int(*i)),
             Tok::Float(x) => Exp::new(E::Float(*x)),
             Tok::Str(s) => {
-                let s: Rc<[u8]> = Rc::from(s.as_slice());
+                let s = s.clone();
                 Exp::named(E::Str(s.clone()), (NameKind::Constant, s))
             }
             Tok::Nil => Exp::new(E::Nil),
@@ -1157,7 +1139,7 @@ impl Parser<'_, '_> {
                     return Err(self.error("cannot use '...' outside a vararg function"));
                 }
                 self.next()?;
-                let pc = self.c.emit(Op::Vararg { a: 0, n: 2 });
+                let pc = self.c.emit(Op::Vararg { a: 0, n: 2 })?;
                 return Ok(Exp::new(E::Vararg(pc)));
             }
             Tok::Char(b'{') => return self.table(),
@@ -1166,7 +1148,7 @@ impl Parser<'_, '_> {
                 // As C Lua: defined at the token after `function`.
                 let idx = self.body(false, self.tok.line)?;
                 let r = self.c.reserve(1)?;
-                self.c.emit(Op::Closure { a: r, idx });
+                self.c.emit(Op::Closure { a: r, idx })?;
                 return Ok(Exp::new(E::Reg(r)));
             }
             _ => return Ok(self.suffixed_expr()?.0),
@@ -1177,7 +1159,7 @@ impl Parser<'_, '_> {
 
     /// A name or an expression in parentheses, and whether it may be
     /// assigned.
-    fn primary_expr(&mut self) -> R<(Exp, Target)> {
+    fn primary_expr(&mut self) -> R<(Exp<'a>, Target<'a>)> {
         match self.tok.tok {
             Tok::Name(_) => {
                 let name = self.name()?;
@@ -1204,7 +1186,7 @@ impl Parser<'_, '_> {
 
     /// A primary expression and its chain of fields, indexes and calls,
     /// and what it is as a target.
-    fn suffixed_expr(&mut self) -> R<(Exp, Target)> {
+    fn suffixed_expr(&mut self) -> R<(Exp<'a>, Target<'a>)> {
         let (mut exp, mut kind) = self.primary_expr()?;
         loop {
             match self.tok.tok {
@@ -1235,13 +1217,13 @@ impl Parser<'_, '_> {
     /// argument goes to its register once the comma after it is read, the
     /// last once the `)` is.
     #[inline(never)]
-    fn call_args(&mut self, base: u8, extra: u32, info: Option<VarInfo>) -> R<Exp> {
+    fn call_args(&mut self, base: u8, extra: u32, info: Option<VarInfo<'a>>) -> R<Exp<'a>> {
         let line = self.tok.line;
         let mut nargs = extra;
         let mut open = false;
         match &self.tok.tok {
             Tok::Str(s) => {
-                let s: Rc<[u8]> = Rc::from(s.as_slice());
+                let s = s.clone();
                 self.next()?;
                 self.c
                     .put_next(Exp::named(E::Str(s.clone()), (NameKind::Constant, s)))?;
@@ -1274,13 +1256,13 @@ impl Parser<'_, '_> {
             _ => return Err(self.error("function arguments expected")),
         }
         let b = if open { 0 } else { (nargs + 1) as u8 };
-        Ok(self.c.call(base, b, info, line))
+        self.c.call(base, b, info, line)
     }
 
     /// `exp.name`, `exp:name` (in a function's name) or `exp[key]`, the
     /// `.`, `:` or `[` the current token. As C Lua: the table goes to a
     /// register before the key is read (an upvalue stays one).
-    fn field(&mut self, exp: Exp) -> R<Exp> {
+    fn field(&mut self, exp: Exp<'a>) -> R<Exp<'a>> {
         let exp = if exp.has_jumps() || !matches!(exp.e, E::Upval(_) | E::Local(_) | E::Reg(_)) {
             self.c.put_any_named(exp)?
         } else {
@@ -1304,22 +1286,22 @@ impl Parser<'_, '_> {
     /// the `}`; an item goes to its register when the next field starts
     /// (or at the `}`), and to the table by fifties.
     #[inline(never)]
-    fn table(&mut self) -> R<Exp> {
+    fn table(&mut self) -> R<Exp<'a>> {
         let line = self.tok.line;
         let t = self.c.reserve(1)?;
         let pc = self.c.emit(Op::NewTable {
             a: t,
             arr: 0,
             hash: 0,
-        });
+        })?;
         self.next()?;
         let (mut items, mut pairs, mut stored) = (0u32, 0u32, 0u32);
-        let mut last: Option<Exp> = None;
+        let mut last: Option<Exp<'a>> = None;
         while self.tok.tok != Tok::Char(b'}') {
             if let Some(item) = last.take() {
                 self.c.put_next(item)?;
                 if items - stored == ITEMS_PER_FLUSH {
-                    self.set_list(t, stored, items - stored);
+                    self.set_list(t, stored, items - stored)?;
                     stored = items;
                 }
             }
@@ -1342,13 +1324,13 @@ impl Parser<'_, '_> {
             Some(item) if is_multi(&item.e) => {
                 self.c.set_returns(&item, -1)?;
                 items -= 1;
-                self.set_list(t, stored, 0);
+                self.set_list(t, stored, 0)?;
             }
             Some(item) => {
                 self.c.put_next(item)?;
-                self.set_list(t, stored, items - stored);
+                self.set_list(t, stored, items - stored)?;
             }
-            None if items > stored => self.set_list(t, stored, items - stored),
+            None if items > stored => self.set_list(t, stored, items - stored)?,
             None => {}
         }
         if let Some(Op::NewTable { arr, hash, .. }) = self.c.f().code.get_mut(pc) {
@@ -1360,13 +1342,14 @@ impl Parser<'_, '_> {
 
     /// Stores `n` items (0: up to the top) of the table in `t` after its
     /// first `stored`; its register is the last one used again.
-    fn set_list(&mut self, t: u8, stored: u32, n: u32) {
+    fn set_list(&mut self, t: u8, stored: u32, n: u32) -> R<()> {
         self.c.emit(Op::SetList {
             a: t,
             n: n as u8,
             start: stored,
-        });
+        })?;
         self.c.f().free_reg = u32::from(t) + 1;
+        Ok(())
     }
 
     /// `name = value` or `[key] = value` in the constructor of the table
@@ -1386,18 +1369,18 @@ impl Parser<'_, '_> {
         let key = self.c.put_rk(key)?;
         let value = self.expr()?;
         let value = self.c.put_rk(value)?;
-        self.c.emit(Op::SetTable { t, key, v: value });
+        self.c.emit(Op::SetTable { t, key, v: value })?;
         self.c.free_rks(key, value);
         Ok(())
     }
 }
 
 /// What an expression is as the target of an assignment.
-enum Target {
+enum Target<'a> {
     No,
     Var,
     /// A `<const>` local, named: the expression is its value.
-    Const(Name),
+    Const(Name<'a>),
 }
 
 thread_local! {
@@ -1415,7 +1398,7 @@ mod tests {
         compile(
             src.as_bytes(),
             "t".into(),
-            "t".into(),
+            "t",
             &mut vm.heap,
             StackGuard::new(),
         )
@@ -1867,6 +1850,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_syntax_token_obeys_limit() {
+        let lua = crate::Lua::new();
+        let mut vm = lua.inner.vm.borrow_mut();
+        let before = vm.heap.mem.total();
+        vm.heap.mem.limit = before + 16384;
+        let src = format!("local '{}'", "a".repeat(65536));
+        let result = compile(
+            src.as_bytes(),
+            "t".into(),
+            "t",
+            &mut vm.heap,
+            StackGuard::new(),
+        );
+        assert!(matches!(result, Err(CompileError::Memory)));
+        assert_eq!(vm.heap.mem.total(), before);
+    }
+
     /// Compiling is charged as the functions' vectors grow, not once it is
     /// done: in too little room it fails with the memory error before it
     /// reaches the syntax error at the end, at the same point however
@@ -1889,8 +1890,7 @@ mod tests {
             let tries: Vec<(String, usize)> = (0..3)
                 .map(|_| {
                     let guard = StackGuard::new();
-                    let result =
-                        compile(src.as_bytes(), "t".into(), "t".into(), &mut vm.heap, guard);
+                    let result = compile(src.as_bytes(), "t".into(), "t", &mut vm.heap, guard);
                     (message(&result), vm.heap.mem.total())
                 })
                 .collect();
@@ -2502,7 +2502,7 @@ mod tests {
             let result = compile(
                 src.as_bytes(),
                 "t".into(),
-                "t".into(),
+                "t",
                 &mut heap,
                 StackGuard::new(),
             );
@@ -2638,7 +2638,7 @@ mod tests {
             let result = compile(
                 src.as_bytes(),
                 "t".into(),
-                "t".into(),
+                "t",
                 &mut heap,
                 StackGuard::new(),
             );

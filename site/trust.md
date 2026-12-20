@@ -11,8 +11,8 @@ The engine and moonlet-json are `#![forbid(unsafe_code)]`: the compiler refuses 
 | A script cannot | because |
 |---|---|
 | crash the program | no panic is reachable from a script or from source text. Deep recursion is a Lua error, "stack overflow", as Lua calls never use the Rust stack. Source nested too deeply is refused |
-| take more memory than allowed | every object and its contents are counted, and so is compiled code. At the limit the script gets an error. [Compiling can go past it](#memory-past-the-limit) |
-| run on without end | each call from the host has a limit of steps, which `pcall` cannot catch. The library functions and the collector charge their work to it. [One exception is known](#a-known-exception) |
+| take more memory than allowed | every object and its contents are counted, and so are compiled code and what the compiler and the library work with. At the limit the script gets an error |
+| run on without end | each call from the host has a limit of steps, which `pcall` cannot catch. The library functions and the collector charge their work to it. Two exceptions are known: [unwinding a deep stack](#a-known-exception) and [table keys that collide](#table-keys-that-collide) |
 | reach files, processes or the network | there is no `io`, no `require` and no `os.execute`. A script reaches what the program hands it |
 
 A state starts with no limits; the program sets them. [Limits](../crates/moonlet/manual/03-limits.md) says how to choose them, and [Sandboxing](../crates/moonlet/manual/04-sandboxing.md) what to hand out.
@@ -38,19 +38,16 @@ Measured on 2026-12-13, under Docker on Apple silicon:
 
 A deep stack needs memory: 200,000 frames of a small function hold 24.6 MB (measured on 2026-12-14 on a 64-bit machine). So the memory limit also bounds how deep a script can go. Running the script as a [pausable call](../crates/moonlet/manual/06-pausing.md) does not help, as unwinding is not cut into slices.
 
-## Memory past the limit
+## Table keys that collide
 
-While the engine compiles source, part of its working memory is not counted, or is counted only when the work is done. A state can then hold more than its limit for that time. It is given back afterwards.
+A script can choose numbers that all fall into one place of a table, and each lookup then goes through many of them. A step stays one step, but takes far longer. Measured on 2026-12-20, under Docker on Apple silicon, with 32,768 keys in a script that held 1.6 MB:
 
-How far it goes depends on the size of the source. Measured on 2026-12-20, under Docker on Apple silicon, as the most held past the limit in tests that were run at many limits:
-
-| Case | Past the limit |
+| Keys | A million steps of lookups |
 |---|---|
-| compiling 60,000 assignments with number constants | 10.7 MB |
-| compiling long lists of string constants | 5.9 MB |
-| compiling a string of 1 MB | 3.8 MB |
+| numbers drawn at random | 0.002 s |
+| numbers chosen to collide | 32.6 s |
 
-Until this is mended, leave room for it: limit the size of the source a program accepts, and do not give a state the machine's last megabytes.
+C Lua has the same weakness, with other numbers. Strings as keys do not have it. Until this is mended, run scripts you do not trust as [pausable calls](../crates/moonlet/manual/06-pausing.md) if the program must not wait: with these keys, slices of 1,000 steps took at most 31 ms each.
 
 ## The results are C Lua's
 

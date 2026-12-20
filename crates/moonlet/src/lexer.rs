@@ -1,10 +1,57 @@
 //! The lexer: source bytes into tokens, after §3.1 of the Lua 5.4 manual.
 
+use crate::compiler::CompileError;
+use crate::heap::{Bytes, Mem, MemoryError, Temporary};
 use crate::number;
+use std::rc::Rc;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Name<'a> {
+    Source(&'a [u8]),
+    Decoded(Rc<(Bytes, Temporary)>),
+}
+
+impl std::ops::Deref for Name<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Name::Source(bytes) => bytes,
+            Name::Decoded(buf) => &buf.0,
+        }
+    }
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+fn append(mem: &Mem, buf: &mut Bytes, bytes: &[u8], extra: usize) -> Result<(), MemoryError> {
+    let need = buf
+        .len()
+        .checked_add(bytes.len())
+        .and_then(|n| n.checked_add(extra))
+        .ok_or(MemoryError)?;
+    if need > buf.data.capacity() {
+        buf.grow(buf.growth(mem, need)?)?;
+    }
+    buf.data.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn string<'a>(mem: &Mem, mut buf: Bytes, tail: &'a [u8]) -> Result<Name<'a>, CompileError> {
+    if buf.data.capacity() == 0 {
+        return Ok(Name::Source(tail));
+    }
+    append(mem, &mut buf, tail, 0)?;
+    let charge = mem.temporary(size_of::<(Bytes, Temporary)>() + 2 * size_of::<usize>())?;
+    Ok(Name::Decoded(Rc::new((buf, charge))))
+}
 
 /// A token of Lua source.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Tok {
+pub(crate) enum Tok<'a> {
     // Reserved words.
     And,
     Break,
@@ -41,14 +88,14 @@ pub(crate) enum Tok {
     DbColon,
     /// A symbol of one byte: `+ - * / % ^ # & ~ | < > = ( ) { } [ ] ; : , .`
     Char(u8),
-    Name(Vec<u8>),
-    Str(Vec<u8>),
+    Name(&'a [u8]),
+    Str(Name<'a>),
     Int(i64),
     Float(f64),
     Eof,
 }
 
-const RESERVED: [(&[u8], Tok); 22] = [
+const RESERVED: [(&[u8], Tok<'static>); 22] = [
     (b"and", Tok::And),
     (b"break", Tok::Break),
     (b"do", Tok::Do),
@@ -73,7 +120,7 @@ const RESERVED: [(&[u8], Tok); 22] = [
     (b"while", Tok::While),
 ];
 
-impl Tok {
+impl Tok<'_> {
     /// How an error message names this token, without its source text.
     pub(crate) fn describe(&self) -> String {
         let fixed = match self {
@@ -121,8 +168,8 @@ impl Tok {
 
 /// A token with where it is.
 #[derive(Clone, Debug)]
-pub(crate) struct Token {
-    pub tok: Tok,
+pub(crate) struct Token<'a> {
+    pub tok: Tok<'a>,
     /// The line the token ends on.
     pub line: u32,
     /// Where its text starts and ends in the source, for "near" in errors.
@@ -132,23 +179,61 @@ pub(crate) struct Token {
 
 /// An error of the lexer or the parser: a message, the line, and the text
 /// the error is near (already quoted), if any.
-#[derive(Clone, Debug)]
-pub(crate) struct SyntaxError {
+#[derive(Debug)]
+pub(crate) struct Diagnostic {
+    pub _charge: Option<Temporary>,
     /// 0 for an error with no position (see `stack_overflow`).
     pub line: u32,
     pub message: String,
     pub near: Option<String>,
 }
 
-impl SyntaxError {
+pub(crate) type SyntaxError = Box<Diagnostic>;
+
+/// Delimiters and decoded bytes form one token. Lua stops quoting at its first zero.
+pub(crate) fn quoted_token(
+    mem: &Mem,
+    first: &[u8],
+    body: &[u8],
+    last: &[u8],
+) -> Result<Bytes, MemoryError> {
+    use crate::text::{Quoted, quoted_name};
+    let text = quoted_name(body);
+    let tail = if text.0.len() == body.len() {
+        last
+    } else {
+        &[]
+    };
+    Bytes::utf8(
+        mem,
+        format_args!("'{}{}{}'", Quoted(first), text, quoted_name(tail)),
+    )
+}
+
+impl Diagnostic {
+    pub(crate) fn formatted(mem: &Mem, line: u32, args: std::fmt::Arguments<'_>) -> CompileError {
+        let Ok(buf) = Bytes::utf8(mem, args) else {
+            return CompileError::Memory;
+        };
+        let (message, _charge) = buf.into_text();
+        crate::cov::hit_message(&message);
+        CompileError::Syntax(Box::new(Diagnostic {
+            line,
+            message,
+            near: None,
+            _charge,
+        }))
+    }
+
     /// Source nested too deep. C Lua raises this as a run-time error inside
     /// `load`, a C function, so its message carries no position.
     pub(crate) fn stack_overflow() -> SyntaxError {
-        SyntaxError {
+        Box::new(Diagnostic {
+            _charge: None,
             line: 0,
             message: "C stack overflow".into(),
             near: None,
-        }
+        })
     }
 }
 
@@ -196,26 +281,40 @@ impl<'a> Lexer<'a> {
         self.src.get(self.pos + ahead).copied()
     }
 
-    fn error(&self, start: usize, message: impl Into<String>) -> SyntaxError {
-        let message = message.into();
-        crate::cov::hit_message(&message);
+    fn error(
+        &self,
+        mem: &Mem,
+        start: usize,
+        prefix: Option<(u8, &[u8])>,
+        message: &str,
+    ) -> CompileError {
+        crate::cov::hit_message(message);
         let end = self.pos.min(self.src.len());
-        SyntaxError {
+        let raw = &self.src[start.min(end)..end];
+        // A bad escape remains raw after the already translated string.
+        let near = match prefix {
+            Some((q, bytes)) => quoted_token(mem, &[q], bytes, raw),
+            None => quoted_token(mem, &[], raw, &[]),
+        };
+        let Ok(buf) = near else {
+            return CompileError::Memory;
+        };
+        let (near, charge) = buf.into_text();
+        CompileError::Syntax(Box::new(Diagnostic {
             line: self.line,
-            message,
-            near: Some(format!(
-                "'{}'",
-                crate::text::lossless(&self.src[start.min(end)..end])
-            )),
-        }
+            message: message.into(),
+            near: Some(near),
+            _charge: charge,
+        }))
     }
 
     fn error_at_eof(&self, message: impl Into<String>) -> SyntaxError {
-        SyntaxError {
+        Box::new(Diagnostic {
+            _charge: None,
             line: self.line,
             message: message.into(),
             near: Some("<eof>".into()),
-        }
+        })
     }
 
     /// Skips one newline sequence (`\n`, `\r`, `\n\r` or `\r\n`) and counts it.
@@ -232,7 +331,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// The next token.
-    pub(crate) fn next_token(&mut self) -> Result<Token, SyntaxError> {
+    pub(crate) fn next_token(&mut self, mem: &Mem) -> Result<Token<'a>, CompileError> {
         loop {
             let Some(c) = self.peek() else {
                 return Ok(Token {
@@ -250,8 +349,7 @@ impl<'a> Lexer<'a> {
                     if self.peek() == Some(b'[')
                         && let Some(level) = self.long_bracket_level()
                     {
-                        let start = self.pos;
-                        self.long_string(level, start, true)?;
+                        self.long_string(mem, level, true)?;
                         continue;
                     }
                     while let Some(c) = self.peek() {
@@ -265,7 +363,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let start = self.pos;
-        let tok = self.token(start)?;
+        let tok = self.token(mem, start)?;
         Ok(Token {
             tok,
             // The line where the token ends, as C Lua reports it.
@@ -275,9 +373,9 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn token(&mut self, start: usize) -> Result<Tok, SyntaxError> {
+    fn token(&mut self, mem: &Mem, start: usize) -> Result<Tok<'a>, CompileError> {
         let c = self.src[self.pos];
-        let two = |lexer: &mut Self, second: u8, long: Tok, short: Tok| {
+        let two = |lexer: &mut Self, second: u8, long: Tok<'a>, short: Tok<'a>| {
             lexer.pos += 1;
             if lexer.peek() == Some(second) {
                 lexer.pos += 1;
@@ -288,7 +386,7 @@ impl<'a> Lexer<'a> {
         };
         Ok(match c {
             b'[' => match self.long_bracket_level() {
-                Some(level) => Tok::Str(self.long_string(level, start, false)?),
+                Some(level) => Tok::Str(self.long_string(mem, level, false)?),
                 None => {
                     // `[=` without a second `[` is a bad delimiter.
                     if self.peek_at(1) == Some(b'=') {
@@ -297,7 +395,7 @@ impl<'a> Lexer<'a> {
                             ahead += 1;
                         }
                         self.pos = ahead;
-                        return Err(self.error(start, "invalid long string delimiter"));
+                        return Err(self.error(mem, start, None, "invalid long string delimiter"));
                     }
                     self.pos += 1;
                     Tok::Char(b'[')
@@ -335,7 +433,7 @@ impl<'a> Lexer<'a> {
             b'/' => two(self, b'/', Tok::IDiv, Tok::Char(b'/')),
             b'~' => two(self, b'=', Tok::Ne, Tok::Char(b'~')),
             b':' => two(self, b':', Tok::DbColon, Tok::Char(b':')),
-            b'"' | b'\'' => Tok::Str(self.short_string(c, start)?),
+            b'"' | b'\'' => Tok::Str(self.short_string(mem, c)?),
             b'.' => {
                 if self.peek_at(1) == Some(b'.') {
                     if self.peek_at(2) == Some(b'.') {
@@ -346,24 +444,28 @@ impl<'a> Lexer<'a> {
                         Tok::Concat
                     }
                 } else if self.peek_at(1).is_some_and(|d| d.is_ascii_digit()) {
-                    self.numeral(start)?
+                    self.numeral(mem, start)?
                 } else {
                     self.pos += 1;
                     Tok::Char(b'.')
                 }
             }
-            b'0'..=b'9' => self.numeral(start)?,
+            b'0'..=b'9' => self.numeral(mem, start)?,
             c if is_name_start(c) => {
                 while self.peek().is_some_and(is_name_char) {
                     self.pos += 1;
                 }
                 let word = &self.src[start..self.pos];
+                // No single-letter name can be a reserved word.
+                if word.len() == 1 {
+                    return Ok(Tok::Name(word));
+                }
                 for (reserved, tok) in &RESERVED {
                     if *reserved == word {
                         return Ok(tok.clone());
                     }
                 }
-                Tok::Name(word.to_vec())
+                Tok::Name(word)
             }
             other => {
                 self.pos += 1;
@@ -391,23 +493,25 @@ impl<'a> Lexer<'a> {
 
     fn long_string(
         &mut self,
+        mem: &Mem,
         level: usize,
-        start: usize,
         comment: bool,
-    ) -> Result<Vec<u8>, SyntaxError> {
+    ) -> Result<Name<'a>, CompileError> {
         let first_line = self.line;
-        let mut out = Vec::new();
+        let mut out = Bytes::default();
         // A newline right after the opening bracket is not part of it.
         if self.peek().is_some_and(is_newline) {
             self.newline();
         }
+        let mut from = self.pos;
         loop {
             let Some(c) = self.peek() else {
                 let what = if comment { "comment" } else { "string" };
-                let _ = start;
-                return Err(self.error_at_eof(format!(
-                    "unfinished long {what} (starting at line {first_line})"
-                )));
+                return Err(self
+                    .error_at_eof(format!(
+                        "unfinished long {what} (starting at line {first_line})"
+                    ))
+                    .into());
             };
             match c {
                 b']' => {
@@ -418,60 +522,61 @@ impl<'a> Lexer<'a> {
                         ahead += 1;
                     }
                     if closing == level && self.src.get(ahead) == Some(&b']') {
+                        let tail = &self.src[from..self.pos];
                         self.pos = ahead + 1;
-                        return Ok(out);
+                        return string(mem, out, tail);
                     }
-                    out.push(b']');
                     self.pos += 1;
                 }
                 b'\n' | b'\r' => {
-                    out.push(b'\n');
+                    let end = self.pos;
                     self.newline();
+                    if !comment && (c != b'\n' || self.pos != end + 1) {
+                        append(mem, &mut out, &self.src[from..end], 1)?;
+                        out.data.push(b'\n');
+                        from = self.pos;
+                    }
                 }
                 _ => {
-                    if !comment {
-                        out.push(c);
-                    }
                     self.pos += 1;
                 }
             }
         }
     }
 
-    fn short_string(&mut self, quote: u8, start: usize) -> Result<Vec<u8>, SyntaxError> {
+    fn short_string(&mut self, mem: &Mem, quote: u8) -> Result<Name<'a>, CompileError> {
         self.pos += 1;
-        let mut out = Vec::new();
+        let mut out = Bytes::default();
+        let mut from = self.pos;
         loop {
             let Some(c) = self.peek() else {
-                return Err(SyntaxError {
-                    line: self.line,
-                    message: "unfinished string".into(),
-                    near: Some("<eof>".into()),
-                });
+                return Err(self.error_at_eof("unfinished string").into());
             };
             match c {
                 c if c == quote => {
                     self.pos += 1;
-                    return Ok(out);
+                    return string(mem, out, &self.src[from..self.pos - 1]);
                 }
-                b'\n' | b'\r' => return Err(self.error(start, "unfinished string")),
-                b'\\' => self.escape(&mut out, start)?,
+                b'\n' | b'\r' => {
+                    return Err(self.error(mem, from, Some((quote, &out)), "unfinished string"));
+                }
+                b'\\' => {
+                    append(mem, &mut out, &self.src[from..self.pos], 6)?;
+                    self.escape(mem, &mut out.data, quote)?;
+                    from = self.pos;
+                }
                 _ => {
-                    out.push(c);
                     self.pos += 1;
                 }
             }
         }
     }
 
-    fn escape(&mut self, out: &mut Vec<u8>, start: usize) -> Result<(), SyntaxError> {
+    fn escape(&mut self, mem: &Mem, out: &mut Vec<u8>, quote: u8) -> Result<(), CompileError> {
+        let start = self.pos;
         self.pos += 1; // the backslash
         let Some(c) = self.peek() else {
-            return Err(SyntaxError {
-                line: self.line,
-                message: "unfinished string".into(),
-                near: Some("<eof>".into()),
-            });
+            return Err(self.error_at_eof("unfinished string").into());
         };
         let simple = match c {
             b'a' => Some(7),
@@ -509,7 +614,12 @@ impl<'a> Lexer<'a> {
                             if self.peek().is_some() {
                                 self.pos += 1;
                             }
-                            return Err(self.error(start, "hexadecimal digit expected"));
+                            return Err(self.error(
+                                mem,
+                                start,
+                                Some((quote, out)),
+                                "hexadecimal digit expected",
+                            ));
                         }
                     }
                 }
@@ -533,7 +643,7 @@ impl<'a> Lexer<'a> {
                     if self.peek().is_some() {
                         self.pos += 1;
                     }
-                    return Err(self.error(start, "missing '{'"));
+                    return Err(self.error(mem, start, Some((quote, out)), "missing '{'"));
                 }
                 self.pos += 1;
                 let mut value: u64 = 0;
@@ -543,20 +653,30 @@ impl<'a> Lexer<'a> {
                     digits += 1;
                     self.pos += 1;
                     if value > 0x7FFF_FFFF {
-                        return Err(self.error(start, "UTF-8 value too large"));
+                        return Err(self.error(
+                            mem,
+                            start,
+                            Some((quote, out)),
+                            "UTF-8 value too large",
+                        ));
                     }
                 }
                 if digits == 0 {
                     if self.peek().is_some() {
                         self.pos += 1;
                     }
-                    return Err(self.error(start, "hexadecimal digit expected"));
+                    return Err(self.error(
+                        mem,
+                        start,
+                        Some((quote, out)),
+                        "hexadecimal digit expected",
+                    ));
                 }
                 if self.peek() != Some(b'}') {
                     if self.peek().is_some() {
                         self.pos += 1;
                     }
-                    return Err(self.error(start, "missing '}'"));
+                    return Err(self.error(mem, start, Some((quote, out)), "missing '}'"));
                 }
                 self.pos += 1;
                 utf8_encode(value as u32, out);
@@ -576,19 +696,24 @@ impl<'a> Lexer<'a> {
                     if self.peek().is_some() {
                         self.pos += 1;
                     }
-                    return Err(self.error(start, "decimal escape too large"));
+                    return Err(self.error(
+                        mem,
+                        start,
+                        Some((quote, out)),
+                        "decimal escape too large",
+                    ));
                 }
                 out.push(value as u8);
             }
             _ => {
                 self.pos += 1;
-                return Err(self.error(start, "invalid escape sequence"));
+                return Err(self.error(mem, start, Some((quote, out)), "invalid escape sequence"));
             }
         }
         Ok(())
     }
 
-    fn numeral(&mut self, start: usize) -> Result<Tok, SyntaxError> {
+    fn numeral(&mut self, mem: &Mem, start: usize) -> Result<Tok<'a>, CompileError> {
         let mut exponent: &[u8] = b"Ee";
         if self.src[self.pos] == b'0' && matches!(self.peek_at(1), Some(b'x' | b'X')) {
             self.pos += 2;
@@ -617,7 +742,7 @@ impl<'a> Lexer<'a> {
         match number::str_to_number(&self.src[start..self.pos]) {
             Some(number::Number::Int(i)) => Ok(Tok::Int(i)),
             Some(number::Number::Float(f)) => Ok(Tok::Float(f)),
-            None => Err(self.error(start, "malformed number")),
+            None => Err(self.error(mem, start, None, "malformed number")),
         }
     }
 }
@@ -651,11 +776,12 @@ pub(crate) fn utf8_encode(code: u32, out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
-    fn lex(src: &str) -> Vec<Tok> {
+    fn lex(src: &str) -> Vec<Tok<'_>> {
+        let heap = crate::heap::Heap::new();
         let mut lexer = Lexer::new(src.as_bytes());
         let mut out = Vec::new();
         loop {
-            let token = lexer.next_token().unwrap();
+            let token = lexer.next_token(&heap.mem).unwrap();
             if token.tok == Tok::Eof {
                 return out;
             }
@@ -664,18 +790,28 @@ mod tests {
     }
 
     fn lex_err(src: &str) -> SyntaxError {
+        let heap = crate::heap::Heap::new();
         let mut lexer = Lexer::new(src.as_bytes());
         loop {
-            match lexer.next_token() {
+            match lexer.next_token(&heap.mem) {
                 Ok(t) if t.tok == Tok::Eof => panic!("no error in {src:?}"),
                 Ok(_) => {}
-                Err(e) => return e,
+                Err(CompileError::Syntax(e)) => return e,
+                Err(CompileError::Memory) => panic!(),
             }
         }
     }
 
-    fn s(text: &str) -> Tok {
-        Tok::Str(text.as_bytes().to_vec())
+    fn s(text: &str) -> Tok<'_> {
+        Tok::Str(Name::Source(text.as_bytes()))
+    }
+
+    #[test]
+    fn malformed_escape_quotes_decoded_prefix() {
+        let e = lex_err(r"'x\65\xZ'");
+        assert_eq!(e.near.as_deref(), Some(r"''xA\xZ'"));
+        let e = lex_err(r"'x\0abc\xZ'");
+        assert_eq!(e.near.as_deref(), Some("''x'"));
     }
 
     #[test]
@@ -684,7 +820,7 @@ mod tests {
             lex("local x_1 = nil and goto"),
             vec![
                 Tok::Local,
-                Tok::Name(b"x_1".to_vec()),
+                Tok::Name(b"x_1"),
                 Tok::Char(b'='),
                 Tok::Nil,
                 Tok::And,
@@ -778,7 +914,9 @@ mod tests {
         assert_eq!(lex(r#""\u{48}\u{20AC}""#), vec![s("H€")]);
         assert_eq!(
             lex(r#""\u{7FFFFFFF}""#),
-            vec![Tok::Str(vec![0xFD, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF])]
+            vec![Tok::Str(Name::Source(&[
+                0xFD, 0xBF, 0xBF, 0xBF, 0xBF, 0xBF
+            ]))]
         );
     }
 
@@ -788,16 +926,17 @@ mod tests {
         assert_eq!(lex("[==[a]]b]=]c]==]"), vec![s("a]]b]=]c")]);
         assert_eq!(lex("[[a\r\nb]]"), vec![s("a\nb")]);
         assert_eq!(lex("-- comment\nx --[[ long\n comment ]] y"), {
-            vec![Tok::Name(b"x".to_vec()), Tok::Name(b"y".to_vec())]
+            vec![Tok::Name(b"x"), Tok::Name(b"y")]
         });
-        assert_eq!(lex("--[==[ ]] ]==] z"), vec![Tok::Name(b"z".to_vec())]);
+        assert_eq!(lex("--[==[ ]] ]==] z"), vec![Tok::Name(b"z")]);
     }
 
     #[test]
     fn line_numbers() {
+        let heap = crate::heap::Heap::new();
         let mut lexer = Lexer::new(b"a\nb\r\nc\n\rd\r\re --[[\n]] f");
         let lines: Vec<u32> = std::iter::from_fn(|| {
-            let t = lexer.next_token().unwrap();
+            let t = lexer.next_token(&heap.mem).unwrap();
             (t.tok != Tok::Eof).then_some(t.line)
         })
         .collect();

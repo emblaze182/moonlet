@@ -1555,24 +1555,46 @@ impl Chunk<'_> {
 
     /// Compiles the chunk into a function.
     pub fn into_function(self) -> Result<Function> {
-        let name = match &self.name {
-            Some(n) => n.clone(),
-            None => std::string::String::from_utf8_lossy(&self.source).into_owned(),
-        };
+        fn lossy(vm: &mut Vm, bytes: &[u8]) -> Result<crate::heap::Bytes> {
+            vm.or_collect(None, |vm| {
+                Ok(crate::heap::Bytes::utf8(
+                    &vm.heap.mem,
+                    format_args!("{}", crate::text::Lossy(bytes)),
+                )?)
+            })
+            .map_err(|_| memory_error())
+        }
         let mut vm = self.lua.inner.vm()?;
         vm.check_gc();
+        let encoded;
+        let name = match self.name.as_deref() {
+            Some(name) => name,
+            None => match std::str::from_utf8(&self.source) {
+                Ok(name) => name,
+                Err(_) => {
+                    encoded = lossy(&mut vm, &self.source)?;
+                    std::str::from_utf8(&encoded).map_err(|_| memory_error())?
+                }
+            },
+        };
         let env = match &self.env {
             Some(t) => Some(self.lua.rooted(&vm, &t.root)?),
             None => None,
         };
-        let f = crate::stdlib::load_chunk_with_room(&mut vm, &self.source, &name, env, None)
-            .map_err(|e| match e {
-                crate::stdlib::LoadError::Syntax(message, incomplete_input) => Error::SyntaxError {
-                    message: crate::text::for_host(message),
+        let f = match crate::stdlib::load_chunk_with_room(&mut vm, &self.source, name, env, None) {
+            Ok(f) => f,
+            Err(crate::stdlib::LoadError::Memory) => return Err(memory_error()),
+            Err(crate::stdlib::LoadError::Syntax(bytes, incomplete_input)) => {
+                let message = match std::string::String::from_utf8(bytes.data) {
+                    Ok(text) => text,
+                    Err(raw) => lossy(&mut vm, raw.as_bytes())?.into_text().0,
+                };
+                return Err(Error::SyntaxError {
+                    message,
                     incomplete_input,
-                },
-                crate::stdlib::LoadError::Memory => memory_error(),
-            })?;
+                });
+            }
+        };
         Ok(Function {
             root: self.lua.existing_root(&mut vm, f, V::Nil)?,
         })

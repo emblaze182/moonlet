@@ -27,7 +27,7 @@
 
 <section class="points" aria-label="Why moonlet">
 <div><h2>Pure safe Rust</h2><p><code>#![forbid(unsafe_code)]</code>, no C, no build script, no dependencies. It builds wherever Rust’s standard library does, and is tested on 32-bit ARM too.</p></div>
-<div><h2>Limits for scripts</h2><p>Memory is counted exactly, and every call has its steps. No panic is reachable from a script. <a href="trust.html">What is promised, and one known exception</a></p></div>
+<div><h2>Limits for scripts</h2><p>Memory is counted exactly, and every call has its steps. No panic is reachable from a script. <a href="trust.html">What is promised, and two known exceptions</a></p></div>
 <div><h2>Calls that pause</h2><p>A call runs in slices, or waits for an event, without threads or async. <a href="manual/06-pausing.html">Pausing</a></p></div>
 <div><h2>C Lua’s results</h2><p>The official test suite and C Lua 5.4.7 itself are the judges, with output compared byte for byte. <a href="compatibility.html">Will my scripts run?</a></p></div>
 </section>
@@ -82,6 +82,7 @@
 <li>It is not on crates.io yet; you depend on it through git.</li>
 <li>Until 1.0, a minor version may change the API. <a href="changelog.html">What changed</a></li>
 <li>Unwinding a very deep stack can hold your program up for seconds. <a href="trust.html#a-known-exception">What triggers it</a></li>
+<li>Table keys chosen to collide can make a step take thousands of times as long. <a href="trust.html#table-keys-that-collide">How long</a></li>
 </ul>
 </section>
 

@@ -3,6 +3,7 @@
 //! Registers are `u8` (a function has at most 255). An operand marked RK is
 //! a `u16`: below 256 a register, from 256 on the constant `k - 256`.
 
+use crate::heap::{Mem, MemoryError, Temporary};
 use crate::value::Value;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -599,28 +600,45 @@ pub(crate) struct Lines {
 impl Lines {
     /// For a function defined on line `defined`, whose instructions are
     /// on `lines`.
-    pub(crate) fn new(lines: &[u32], defined: u32) -> Lines {
-        let mut absolute = Vec::new();
+    pub(crate) fn new(
+        lines: &[u32],
+        defined: u32,
+        mem: &Mem,
+        tree: &mut Temporary,
+    ) -> Result<Lines, MemoryError> {
         let (mut before, mut since) = (defined, 0);
-        // Changes in wrapping arithmetic, read back the same way.
-        let deltas = lines.iter().enumerate().map(|(pc, &line)| {
+        let changes = lines.iter().map(move |&line| {
             let change = line.wrapping_sub(before) as i32;
             before = line;
             since += 1;
             match i8::try_from(change) {
                 Ok(d) if d != ABSOLUTE && since < LINE_STEP => d,
                 _ => {
-                    absolute.push((pc as u32, line));
                     since = 0;
                     ABSOLUTE
                 }
             }
         });
-        let deltas = deltas.collect();
-        Lines {
+        let n = changes.clone().filter(|&d| d == ABSOLUTE).count();
+        let bytes = n
+            .checked_mul(size_of::<(u32, u32)>())
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or(MemoryError)?;
+        tree.extend(mem, lines.len().checked_add(bytes).ok_or(MemoryError)?)?;
+        let mut absolute = Vec::with_capacity(n);
+        let deltas = changes
+            .enumerate()
+            .map(|(pc, d)| {
+                if d == ABSOLUTE {
+                    absolute.push((pc as u32, lines[pc]));
+                }
+                d
+            })
+            .collect();
+        Ok(Lines {
             deltas,
             absolute: absolute.into_boxed_slice(),
-        }
+        })
     }
 
     pub(crate) fn heap_size(&self) -> usize {
@@ -773,6 +791,7 @@ mod tests {
     /// `LINE_STEP` with no whole line.
     #[test]
     fn lines_read_back() {
+        let heap = crate::heap::Heap::new();
         const CHANGES: [i64; 11] = [0, 1, -1, 5, 126, 127, -127, 128, -128, 300, -300];
         let mut seed = 7u32;
         for defined in [0, 1, 200, 1000] {
@@ -792,7 +811,13 @@ mod tests {
             for n in [0, 1, 127, 128, 129, 2000] {
                 let p = Proto {
                     code: Vec::new(),
-                    lines: Lines::new(&lines[..n], defined),
+                    lines: Lines::new(
+                        &lines[..n],
+                        defined,
+                        &heap.mem,
+                        &mut heap.mem.temporary(0).unwrap(),
+                    )
+                    .unwrap(),
                     consts: Vec::new(),
                     protos: Box::default(),
                     upvals: Vec::new(),
@@ -873,8 +898,7 @@ mod tests {
         let mut vm = lua.inner.vm.borrow_mut();
         let before = vm.heap.mem.total();
         let guard = crate::stack::StackGuard::new();
-        let Ok(proto) = crate::compiler::compile(&src, "t".into(), "t".into(), &mut vm.heap, guard)
-        else {
+        let Ok(proto) = crate::compiler::compile(&src, "t".into(), "t", &mut vm.heap, guard) else {
             panic!("tests/diff does not compile");
         };
         let kept = vm.heap.mem.total() - before;

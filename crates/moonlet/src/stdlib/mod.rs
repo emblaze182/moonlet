@@ -217,7 +217,7 @@ pub(crate) fn register_lib(vm: &mut Vm, name: &str, t: TableRef) -> Result<(), R
 
 pub(crate) enum LoadError {
     /// The message, and whether the source ended too soon.
-    Syntax(String, bool),
+    Syntax(Bytes, bool),
     Memory,
 }
 
@@ -251,26 +251,32 @@ pub(crate) fn load_chunk(
     env: Option<Value>,
 ) -> Result<Value, LoadError> {
     let guard = vm.guard.unwrap_or_else(StackGuard::new);
-    let syntax = |e: crate::lexer::SyntaxError| {
-        let chunkid = crate::api::chunk_id(name);
-        let incomplete = e.near.as_deref() == Some("<eof>");
-        let message = match e.near {
-            _ if e.line == 0 => e.message,
-            Some(near) => format!("{chunkid}:{}: {} near {}", e.line, e.message, near),
-            None => format!("{chunkid}:{}: {}", e.line, e.message),
-        };
-        LoadError::Syntax(message, incomplete)
-    };
     let proto = compile(
         source,
         crate::api::chunk_id(name),
-        name.to_string(),
+        name,
         &mut vm.heap,
         guard,
     )
-    .map_err(|e| match e {
-        CompileError::Syntax(e) => syntax(e),
-        CompileError::Memory => LoadError::Memory,
+    .map_err(|e| {
+        let CompileError::Syntax(e) = e else {
+            return LoadError::Memory;
+        };
+        let chunkid = crate::api::chunk_id(name);
+        let incomplete = e.near.as_deref() == Some("<eof>");
+        let mem = &vm.heap.mem;
+        let message = match &e.near {
+            _ if e.line == 0 => Bytes::copy(mem, e.message.as_bytes()),
+            Some(near) => Bytes::formatted(
+                mem,
+                format_args!("{chunkid}:{}: {} near {}", e.line, e.message, near),
+            ),
+            None => Bytes::formatted(mem, format_args!("{chunkid}:{}: {}", e.line, e.message)),
+        };
+        match message {
+            Ok(bytes) => LoadError::Syntax(bytes, incomplete),
+            Err(_) => LoadError::Memory,
+        }
     })?;
     let env = env.unwrap_or(Value::Table(vm.globals));
     let up = vm

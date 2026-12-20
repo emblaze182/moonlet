@@ -88,7 +88,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), RtError> {
         set_field(vm, helpers, name, v)?;
     }
     let chunk = super::load_chunk(vm, IN_LUA.as_bytes(), "=[C]", None).map_err(|e| match e {
-        LoadError::Syntax(m, _) => RtError::msg(m),
+        LoadError::Syntax(m, _) => RtError::msg(m.into_text().0),
         LoadError::Memory => RtError::memory(),
     })?;
     // Run the chunk now, with the helpers, to get the Lua version.

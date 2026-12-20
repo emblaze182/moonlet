@@ -46,6 +46,25 @@ pub(crate) struct Temporary {
     bytes: usize,
 }
 
+impl Temporary {
+    pub(crate) fn extend(&mut self, mem: &Mem, bytes: usize) -> Result<(), MemoryError> {
+        let mut charge = mem.temporary(bytes)?;
+        self.bytes += charge.bytes;
+        charge.bytes = 0;
+        Ok(())
+    }
+
+    pub(crate) fn transfer(&mut self, to: &mut Temporary, bytes: usize) {
+        self.bytes -= bytes;
+        to.bytes += bytes;
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.total.set(self.total.get() - bytes);
+        self.bytes -= bytes;
+    }
+}
+
 impl Drop for Temporary {
     fn drop(&mut self) {
         self.total.set(self.total.get() - self.bytes);
@@ -66,6 +85,13 @@ impl std::ops::Deref for Bytes {
 }
 
 impl Bytes {
+    pub(crate) fn into_text(self) -> (String, Option<Temporary>) {
+        (
+            String::from_utf8(self.data).unwrap_or_default(),
+            self.charge,
+        )
+    }
+
     pub(crate) fn copy(mem: &Mem, bytes: &[u8]) -> Result<Self, MemoryError> {
         Ok(Self {
             charge: Some(mem.temporary(bytes.len())?),
@@ -708,15 +734,20 @@ pub(crate) enum NativeKind {
     Host(Rc<crate::api::HostFn>),
 }
 
-/// A seeded hash of bytes: fast, and with a seed a script cannot learn, so
-/// it cannot choose keys that collide.
+/// Fold each word with a per-heap odd multiplier so the mixing between
+/// words depends on the seed. For some seeds, regularly spaced keys still
+/// share low bits. Take the bucket bits from the high half of a final
+/// multiplication, where differences in the low bits also reach.
 pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(K);
+    let mix = |word: u64| {
+        let product = u128::from(word) * u128::from(seed | 1);
+        product as u64 ^ (product >> 64) as u64
+    };
+    let mut h = seed.rotate_left(32) ^ (bytes.len() as u64).wrapping_mul(K);
     let (words, rest) = bytes.as_chunks::<8>();
     for word in words {
-        h = (h ^ u64::from_le_bytes(*word)).wrapping_mul(K);
-        h ^= h >> 29;
+        h = mix(h ^ u64::from_le_bytes(*word));
     }
     if !rest.is_empty() {
         // The tail's bytes at the bottom of a word, as a copy into a zeroed
@@ -736,10 +767,9 @@ pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
             let at = |i: usize| u64::from(bytes.get(i).copied().unwrap_or(0)) << (8 * i);
             at(0) | at(bytes.len() / 2) | at(bytes.len() - 1)
         };
-        h = (h ^ word).wrapping_mul(K);
-        h ^= h >> 29;
+        h = mix(h ^ word);
     }
-    h ^ (h >> 32)
+    h.wrapping_mul(K) >> 32
 }
 
 /// Compiled code the heap counts, with the bytes counted for it: a
@@ -759,33 +789,6 @@ fn is_collectable(v: Value) -> bool {
         v,
         Value::Table(_) | Value::Closure(_) | Value::Native(_) | Value::Thread(_)
     )
-}
-
-/// The hasher of maps whose keys are seeded hashes already: it passes
-/// them on.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct KeyIsHash;
-
-pub(crate) struct KeyIsHashHasher(u64);
-
-impl Hasher for KeyIsHashHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        // Only `u64` keys are hashed; this is for completeness.
-        self.0 = hash_bytes(self.0, bytes);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-}
-
-impl BuildHasher for KeyIsHash {
-    type Hasher = KeyIsHashHasher;
-    fn build_hasher(&self) -> KeyIsHashHasher {
-        KeyIsHashHasher(0)
-    }
 }
 
 /// The hash an interned string keeps, and a long string as a key.
@@ -1449,28 +1452,49 @@ impl Heap {
 
     /// Counts a newly compiled chunk: each function by itself, and what
     /// they share, each with its entry here.
-    pub(crate) fn add_proto(&mut self, proto: &Rc<Proto>) -> Result<(), MemoryError> {
-        // Past a `u32`, a part is past any limit worth keeping.
-        fn charge(heap: &mut Heap, size: usize) -> Result<u32, MemoryError> {
-            let size = u32::try_from(size).map_err(|_| MemoryError)?;
-            if heap.compiled.len() == heap.compiled.capacity() {
-                let more = heap.compiled.len().max(4);
-                heap.mem.reserve(more * size_of::<Compiled>())?;
-                heap.compiled.reserve_exact(more);
+    pub(crate) fn add_proto(
+        &mut self,
+        proto: &Rc<Proto>,
+        held: Temporary,
+    ) -> Result<(), MemoryError> {
+        fn count(p: &Proto) -> Result<usize, MemoryError> {
+            u32::try_from(p.heap_size()).map_err(|_| MemoryError)?;
+            p.protos.iter().try_fold(1usize, |n, child| {
+                n.checked_add(count(child)?).ok_or(MemoryError)
+            })
+        }
+        fn register(list: &mut Vec<Compiled>, p: &Rc<Proto>) {
+            list.push(Compiled::Function(Rc::downgrade(p), p.heap_size() as u32));
+            for child in &p.protos {
+                register(list, child);
             }
-            heap.mem.charge(size as usize)?;
-            Ok(size)
         }
-        fn each(heap: &mut Heap, p: &Rc<Proto>) -> Result<(), MemoryError> {
-            let size = charge(heap, p.heap_size())?;
-            heap.compiled
-                .push(Compiled::Function(Rc::downgrade(p), size));
-            p.protos.iter().try_for_each(|inner| each(heap, inner))
+        let size = u32::try_from(proto.chunk.heap_size()).map_err(|_| MemoryError)?;
+        let need = count(proto)?.checked_add(1).ok_or(MemoryError)?;
+        let spare = self.compiled.capacity() - self.compiled.len();
+        if need > spare {
+            let more = need - spare;
+            let target = self.compiled.capacity().max(4).max(more);
+            let unit = size_of::<Compiled>();
+            let grow = if self.mem.check(target.saturating_mul(unit)).is_ok() {
+                target
+            } else {
+                more
+            };
+            let bytes = grow.checked_mul(unit).ok_or(MemoryError)?;
+            self.mem.reserve(bytes)?;
+            if self.compiled.try_reserve_exact(spare + grow).is_err() {
+                self.mem.reserved -= bytes;
+                return Err(MemoryError);
+            }
         }
-        let size = charge(self, proto.chunk.heap_size())?;
+        // Every allocation is already paid for. No fallible step after transfer.
+        self.mem.used += held.bytes;
+        drop(held);
         self.compiled
             .push(Compiled::Chunk(Rc::downgrade(&proto.chunk), size));
-        each(self, proto)
+        register(&mut self.compiled, proto);
+        Ok(())
     }
 
     /// Raw equality: what `rawequal` and table keys use.
@@ -2226,6 +2250,47 @@ mod tests {
         );
         vm.collect();
         assert_eq!(vm.heap.mem.used, before);
+    }
+
+    /// At half load a drawn key shares its bucket with 0.25 earlier keys
+    /// on average. Check each seed separately so a bad one cannot hide.
+    #[test]
+    fn buckets_spread_each_shape_for_each_seed() {
+        const N: usize = 1024;
+        let strings: Vec<_> = (0..N)
+            .map(|i| {
+                [
+                    format!("x{i}"),
+                    format!("{i:08x}"),
+                    format!("user:{i}:name"),
+                ]
+            })
+            .collect();
+        let mut seed = 0x37b4_18fa_cade_42d1u64;
+        for _ in 0..64 {
+            for shape in 0..=57 {
+                let mut buckets = [0u16; 2 * N];
+                let mut pairs = 0;
+                for (i, names) in strings.iter().enumerate() {
+                    // Move the ten varying bits through every position in a word.
+                    let word;
+                    let key = if shape <= 54 {
+                        word = (((i as u64) << shape) ^ 0x1234567).to_le_bytes();
+                        &word[..]
+                    } else {
+                        names[shape - 55].as_bytes()
+                    };
+                    let at = intern_hash(seed, key) as usize % buckets.len();
+                    pairs += usize::from(buckets[at]);
+                    buckets[at] += 1;
+                }
+                assert!(
+                    pairs <= N / 2,
+                    "seed {seed:x}, shape {shape}: {pairs} pairs for {N} keys"
+                );
+            }
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        }
     }
 
     /// Every byte counts in a hash: one bit changed anywhere in a string

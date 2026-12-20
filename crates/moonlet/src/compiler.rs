@@ -3,13 +3,12 @@
 //! registers 0..n in the order they are declared; temporaries sit above
 //! them and are freed in stack order.
 
-use crate::heap::{Heap, KeyIsHash, MemoryError, hash_bytes};
-use crate::lexer::SyntaxError;
+use crate::heap::{Bytes, Heap, Mem, MemoryError, Temporary, hash_bytes};
+use crate::lexer::{Diagnostic, Name, SyntaxError};
 use crate::proto::*;
 use crate::stack::StackGuard;
 use crate::value::Value;
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 const MAX_REGS: u32 = 255;
@@ -17,12 +16,6 @@ const MAX_LOCALS: usize = 200;
 const MAX_UPVALS: usize = 255;
 /// Array items stored per `SetList`, so a constructor never needs more.
 const ITEMS_PER_FLUSH: u32 = 50;
-/// The room one constant takes in a function's map of constants: the
-/// pair, and the hash table's control byte. Counted until the compile
-/// ends, as C Lua keeps its table of constants.
-const CONST_ENTRY: usize = size_of::<(ConstKey, u32)>() + 1;
-/// The same for an entry of `Compiler::name_index`.
-const NAME_ENTRY: usize = size_of::<(u64, u32)>() + 1;
 /// An empty jump list.
 const NO_JUMP: u32 = u32::MAX;
 /// A `TestSet`'s target before it is known (no function has 255 registers).
@@ -32,9 +25,8 @@ const NO_REG: u8 = u8::MAX;
 mod parser;
 pub(crate) use parser::compile;
 
-pub(crate) type Name = Rc<[u8]>;
 /// What a value is called in the source, and what kind of name that is.
-type VarInfo = (NameKind, Name);
+type VarInfo<'a> = (NameKind, Name<'a>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Attrib {
@@ -76,6 +68,7 @@ pub(crate) enum UnOp {
     BNot,
 }
 
+#[derive(Debug)]
 pub(crate) enum CompileError {
     Syntax(SyntaxError),
     Memory,
@@ -89,22 +82,21 @@ impl From<MemoryError> for CompileError {
 
 type R<T> = Result<T, CompileError>;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum ConstKey {
+enum ConstKey<'a> {
     Int(i64),
     Float(u64),
-    Str(Rc<[u8]>),
+    Str(Name<'a>),
 }
 
-struct Local {
-    name: Name,
+struct Local<'a> {
+    name: Name<'a>,
     attrib: Attrib,
     /// The registers in use once it is active: its own is `level - 1`,
     /// unless it is a compile-time constant, which takes none.
     level: u32,
     /// A `<const>` local whose value is known when compiling (C Lua's
     /// `RDKCTC`): where it is used, the value is.
-    ctc: Option<E>,
+    ctc: Option<E<'a>>,
     /// Its entry in `Func::locvars` (none for a constant).
     locvar: Option<usize>,
 }
@@ -121,20 +113,21 @@ struct BlockInfo {
     /// Jumps out of the loop, to patch at its end, each with the locals
     /// active where it stands (fewer as it leaves inner blocks).
     breaks: Vec<(usize, usize)>,
+    room: Temporary,
     /// A break leaves variables to close: the loop's end closes them, as
     /// C Lua's "break" label does.
     break_close: bool,
 }
 
-struct LabelInfo {
-    name: Name,
+struct LabelInfo<'a> {
+    name: Name<'a>,
     pc: usize,
     nactive: usize,
     line: u32,
 }
 
-struct GotoInfo {
-    name: Name,
+struct GotoInfo<'a> {
+    name: Name<'a>,
     pc: usize,
     line: u32,
     nactive: usize,
@@ -142,18 +135,19 @@ struct GotoInfo {
     close: bool,
 }
 
-struct Func {
+struct Func<'a> {
     code: Vec<Op>,
     lines: Vec<u32>,
     consts: Vec<Value>,
-    const_map: HashMap<ConstKey, u32>,
+    const_map: Index<u32>,
+    room: Temporary,
     protos: Vec<Rc<Proto>>,
     upvals: Vec<UpvalDesc>,
     names: Vec<OperandName>,
     nparams: u8,
     vararg: bool,
     line_defined: u32,
-    actives: Vec<Local>,
+    actives: Vec<Local<'a>>,
     /// A local of it is captured, or to be closed: its returns close
     /// (`Op::Return`'s `close`).
     needs_close: bool,
@@ -162,10 +156,10 @@ struct Func {
     blocks: Vec<BlockInfo>,
     free_reg: u32,
     max_stack: u32,
-    labels: Vec<LabelInfo>,
+    labels: Vec<LabelInfo<'a>>,
     /// Gotos without their label yet, in the order they appear; a `break`
     /// outside a loop is one too, which no label matches.
-    gotos: Vec<GotoInfo>,
+    gotos: Vec<GotoInfo<'a>>,
     /// Where an error about a goto left at the end is reported.
     close_line: u32,
     /// The pc a jump target was last set to, so a following jump is not
@@ -173,13 +167,14 @@ struct Func {
     last_target: usize,
 }
 
-impl Func {
-    fn new(line_defined: u32, vararg: bool) -> Self {
+impl Func<'_> {
+    fn new(line_defined: u32, vararg: bool, room: Temporary) -> Self {
         Func {
             code: Vec::new(),
             lines: Vec::new(),
             consts: Vec::new(),
-            const_map: HashMap::new(),
+            const_map: Index::new(),
+            room,
             protos: Vec::new(),
             upvals: Vec::new(),
             names: Vec::new(),
@@ -222,13 +217,13 @@ impl Cmp {
 /// An expression compiled as far as it can be without choosing where its
 /// value goes.
 #[derive(Clone, Debug)]
-enum E {
+enum E<'a> {
     Nil,
     True,
     False,
     Int(i64),
     Float(f64),
-    Str(Rc<[u8]>),
+    Str(Name<'a>),
     /// In the register of a local.
     Local(u8),
     /// In a temporary register.
@@ -256,12 +251,12 @@ enum E {
 }
 
 #[derive(Clone, Debug)]
-struct Exp {
-    e: E,
+struct Exp<'a> {
+    e: E<'a>,
     /// What the value is called in the source.
-    info: Option<VarInfo>,
+    info: Option<VarInfo<'a>>,
     /// For an indexed variable: what the table is called.
-    tinfo: Option<VarInfo>,
+    tinfo: Option<VarInfo<'a>>,
     /// The jumps taken when the expression is true (`t`) and when it is
     /// false (`f`), not aimed yet: each list is threaded through its
     /// `Jmp`s' offsets, `NO_JUMP` when empty (see `join`).
@@ -269,8 +264,8 @@ struct Exp {
     f: u32,
 }
 
-impl Exp {
-    fn new(e: E) -> Self {
+impl<'a> Exp<'a> {
+    fn new(e: E<'a>) -> Self {
         Exp {
             e,
             info: None,
@@ -279,7 +274,7 @@ impl Exp {
             f: NO_JUMP,
         }
     }
-    fn named(e: E, info: VarInfo) -> Self {
+    fn named(e: E<'a>, info: VarInfo<'a>) -> Self {
         Exp {
             info: Some(info),
             ..Exp::new(e)
@@ -291,68 +286,181 @@ impl Exp {
     }
 }
 
-enum Var {
+enum Var<'a> {
     Local(u8),
     Upval(u8),
     /// A compile-time constant, from this function or an enclosing one.
-    Const(E),
+    Const(E<'a>),
 }
 
-struct Compiler<'h> {
-    funcs: Vec<Func>,
+struct Compiler<'a, 'h> {
+    funcs: Vec<Func<'a>>,
     /// Functions done with, their buffers emptied (`finish`): the next
     /// to begin takes them with the room they grew to (`Parser::body`).
-    spare: Vec<Func>,
+    spare: Vec<Func<'a>>,
     heap: &'h mut Heap,
     /// What the functions share, their names set at the end (`compile`).
     chunk: Rc<Chunk>,
     /// The names the functions refer to so far, and where each is, by
     /// its hash under the heap's seed (see `intern`).
     names: Names,
-    name_index: HashMap<u64, u32, KeyIsHash>,
+    name_index: Index<u32>,
     guard: StackGuard,
     line: u32,
     /// Long strings already made constants in this chunk: one object for
     /// all its functions, as in C Lua.
-    long_strings: std::collections::HashMap<Rc<[u8]>, crate::value::StrRef>,
-    /// Bytes charged for the functions being compiled, as their vectors
-    /// grew: given back at the end, when the finished tree is charged.
-    charged: usize,
-    /// A charge failed: the parser stops at the next token.
-    out_of_memory: bool,
+    long_strings: Index<crate::value::StrRef>,
+    room: Temporary,
+    tree: Temporary,
 }
 
-/// Pushes `x` onto `v`: the bytes its room grew by.
-fn push<T>(v: &mut Vec<T>, x: T) -> usize {
-    let before = v.capacity();
-    v.push(x);
-    (v.capacity() - before) * size_of::<T>()
+// Only offsets or handles are stored. Compare against the original bytes on a hit.
+const _: () = assert!(size_of::<Option<(std::num::NonZeroU32, u32)>>() == 8);
+struct Index<T> {
+    slots: Vec<Option<(std::num::NonZeroU32, T)>>,
+    len: usize,
+}
+
+impl<T: Copy> Index<T> {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn get(&self, hash: u32, matches: impl Fn(T) -> bool) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let (h, item) = self.slots[at]?;
+            if h.get() == hash && matches(item) {
+                return Some(item);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn place(&mut self, hash: std::num::NonZeroU32, item: T) {
+        let mask = self.slots.len() - 1;
+        let mut at = hash.get() as usize & mask;
+        while self.slots[at].is_some() {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = Some((hash, item));
+        self.len += 1;
+    }
+
+    fn insert(&mut self, mem: &Mem, room: &mut Temporary, hash: u32, item: T) -> R<()> {
+        if self.len >= self.slots.len() - self.slots.len() / 4 {
+            let n = self.slots.len().checked_mul(2).ok_or(MemoryError)?.max(8);
+            let unit = size_of::<Option<(std::num::NonZeroU32, T)>>();
+            let bytes = n
+                .checked_mul(unit)
+                .filter(|&b| b <= isize::MAX as usize)
+                .ok_or(MemoryError)?;
+            room.extend(mem, bytes)?;
+            let old = std::mem::replace(&mut self.slots, vec![None; n]);
+            self.len = 0;
+            let before = old.len() * unit;
+            for (h, v) in old.into_iter().flatten() {
+                self.place(h, v);
+            }
+            room.release(before);
+        }
+        self.place(
+            std::num::NonZeroU32::new(hash).unwrap_or(std::num::NonZeroU32::MIN),
+            item,
+        );
+        Ok(())
+    }
+}
+
+fn grow<T>(mem: &Mem, room: &mut Temporary, v: &mut Vec<T>, more: usize) -> R<()> {
+    let need = v.len().checked_add(more).ok_or(MemoryError)?;
+    let old = v.capacity();
+    if need <= old {
+        return Ok(());
+    }
+    let unit = size_of::<T>();
+    let max = isize::MAX as usize / unit;
+    if need > max {
+        return Err(CompileError::Memory);
+    }
+    let target = old.saturating_mul(2).max(if unit > 256 { 1 } else { 4 });
+    let n = if target > need && target <= max && mem.check((target - old) * unit).is_ok() {
+        target
+    } else {
+        need
+    };
+    room.extend(mem, (n - old) * unit)?;
+    v.try_reserve_exact(n - v.len()).map_err(|_| MemoryError)?;
+    Ok(())
+}
+
+#[inline]
+fn push<T>(mem: &Mem, room: &mut Temporary, v: &mut Vec<T>, item: T) -> R<()> {
+    if v.len() == v.capacity() {
+        grow(mem, room, v, 1)?;
+    }
+    v.push(item);
+    Ok(())
+}
+
+/// Shrink a finished buffer in place unless the compiler will reuse it.
+/// A small nested function keeps its empty buffers for the next function.
+fn exact<T>(
+    mem: &Mem,
+    tree: &mut Temporary,
+    room: &mut Temporary,
+    v: &mut Vec<T>,
+    keep: bool,
+) -> R<Vec<T>> {
+    let bytes = v.len() * size_of::<T>();
+    if !keep {
+        let spare = (v.capacity() - v.len()) * size_of::<T>();
+        v.shrink_to_fit();
+        room.release(spare);
+        room.transfer(tree, bytes);
+        return Ok(std::mem::take(v));
+    }
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    tree.extend(mem, bytes)?;
+    let mut copy = Vec::with_capacity(v.len());
+    copy.append(v);
+    Ok(copy)
 }
 
 fn is_multi(e: &E) -> bool {
     matches!(e, E::Call(_) | E::Vararg(_))
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a, '_> {
     // ---- basics ----
 
-    fn f(&mut self) -> &mut Func {
+    fn f(&mut self) -> &mut Func<'a> {
         let last = self.funcs.len() - 1;
         &mut self.funcs[last]
     }
 
-    fn fr(&self) -> &Func {
+    fn fr(&self) -> &Func<'a> {
         &self.funcs[self.funcs.len() - 1]
     }
 
     fn error(&self, message: impl Into<String>) -> CompileError {
         let message = message.into();
         crate::cov::hit_message(&message);
-        CompileError::Syntax(SyntaxError {
+        CompileError::Syntax(Box::new(Diagnostic {
             line: self.line,
             message,
             near: None,
-        })
+            _charge: None,
+        }))
     }
 
     fn where_(&self) -> String {
@@ -362,26 +470,13 @@ impl Compiler<'_> {
         }
     }
 
-    /// Counts `bytes` the functions being compiled grew by. Past the
-    /// limit the parser fails at the next token, as `emit` cannot fail.
-    fn charge(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        match self.heap.mem.charge(bytes) {
-            Ok(()) => self.charged += bytes,
-            Err(_) => self.out_of_memory = true,
-        }
-    }
-
-    fn emit(&mut self, op: Op) -> usize {
+    fn emit(&mut self, op: Op) -> R<usize> {
         crate::cov::hit_op(&op);
-        let line = self.line;
-        let f = self.f();
-        let grown = push(&mut f.code, op) + push(&mut f.lines, line);
-        let pc = f.code.len() - 1;
-        self.charge(grown);
-        pc
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        let pc = f.code.len();
+        push(&self.heap.mem, &mut f.room, &mut f.code, op)?;
+        push(&self.heap.mem, &mut f.room, &mut f.lines, self.line)?;
+        Ok(pc)
     }
 
     fn pc(&self) -> usize {
@@ -395,40 +490,38 @@ impl Compiler<'_> {
         pc
     }
 
-    fn name(&mut self, pc: usize, slot: u8, info: &Option<VarInfo>) {
+    fn name(&mut self, pc: usize, slot: u8, info: &Option<VarInfo<'a>>) -> R<()> {
         if let Some((kind, name)) = info {
             let named = OperandName {
                 pc: pc as u32,
-                name: self.intern(name),
+                name: self.intern(name)?,
                 slot,
                 kind: *kind,
             };
-            let grown = push(&mut self.f().names, named);
-            self.charge(grown);
+            let f = self.funcs.last_mut().ok_or(MemoryError)?;
+            push(&self.heap.mem, &mut f.room, &mut f.names, named)?;
         }
+        Ok(())
     }
 
-    /// Where `name` is among the chunk's names, put there when first met.
-    /// A name whose hash another one has takes the next hash free.
-    fn intern(&mut self, name: &[u8]) -> u32 {
-        let mut h = hash_bytes(self.heap.seed, name);
-        while let Some(&at) = self.name_index.get(&h) {
-            if self.names.get(at) == name {
-                return at;
-            }
-            h = h.wrapping_add(1);
+    /// Where the name is in the chunk's shared bytes, added on first use.
+    fn intern(&mut self, name: &[u8]) -> R<u32> {
+        let hash = (hash_bytes(self.heap.seed, name) as u32).max(1);
+        if let Some(at) = self.name_index.get(hash, |at| self.names.get(at) == name) {
+            return Ok(at);
         }
         let bytes = &mut self.names.bytes;
-        let (at, before) = (bytes.len() as u32, bytes.capacity());
-        bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        let at = u32::try_from(bytes.len()).map_err(|_| MemoryError)?;
+        let len = u32::try_from(name.len()).map_err(|_| MemoryError)?;
+        grow(&self.heap.mem, &mut self.room, bytes, name.len() + 4)?;
+        bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(name);
-        let grown = bytes.capacity() - before;
-        self.name_index.insert(h, at);
-        self.charge(grown + NAME_ENTRY);
-        at
+        self.name_index
+            .insert(&self.heap.mem, &mut self.room, hash, at)?;
+        Ok(at)
     }
 
-    fn jump(&mut self) -> usize {
+    fn jump(&mut self) -> R<usize> {
         self.emit(Op::Jmp { off: 0 })
     }
 
@@ -441,19 +534,12 @@ impl Compiler<'_> {
         }
     }
 
-    fn patch_here(&mut self, jumps: &[usize]) {
-        let here = self.label_here();
-        for &j in jumps {
-            self.patch(j, here);
-        }
-    }
-
     // ---- jump lists ----
 
     /// A jump not aimed yet: a list of one. Its offset -1, a jump to
     /// itself, which no aimed jump is, ends a list.
-    fn pending_jump(&mut self) -> u32 {
-        self.emit(Op::Jmp { off: -1 }) as u32
+    fn pending_jump(&mut self) -> R<u32> {
+        Ok(self.emit(Op::Jmp { off: -1 })? as u32)
     }
 
     /// The jump after `jump` in its list.
@@ -559,14 +645,14 @@ impl Compiler<'_> {
         }
     }
 
-    fn free_exp(&mut self, e: &E) {
+    fn free_exp(&mut self, e: &E<'a>) {
         if let E::Reg(r) | E::Not(r, _) = e {
             self.free_reg(*r);
         }
     }
 
     /// Frees two operands, the higher register first.
-    fn free_exps(&mut self, a: &E, b: &E) {
+    fn free_exps(&mut self, a: &E<'a>, b: &E<'a>) {
         let ra = if let E::Reg(r) = a { Some(*r) } else { None };
         let rb = if let E::Reg(r) = b { Some(*r) } else { None };
         match (ra, rb) {
@@ -593,42 +679,56 @@ impl Compiler<'_> {
 
     // ---- constants ----
 
-    fn constant(&mut self, key: ConstKey) -> R<u32> {
-        if let Some(&k) = self.fr().const_map.get(&key) {
+    fn constant(&mut self, key: ConstKey<'a>) -> R<u32> {
+        let seed = self.heap.seed;
+        let hash = (match &key {
+            ConstKey::Int(i) => hash_bytes(seed, &i.to_le_bytes()),
+            ConstKey::Float(bits) => hash_bytes(!seed, &bits.to_le_bytes()),
+            ConstKey::Str(s) => hash_bytes(seed, s),
+        } as u32)
+            .max(1);
+        let f = self.fr();
+        if let Some(k) = f
+            .const_map
+            .get(hash, |k| match (&key, f.consts[k as usize]) {
+                (ConstKey::Int(i), Value::Int(j)) => *i == j,
+                (ConstKey::Float(i), Value::Float(j)) => *i == j.to_bits(),
+                (ConstKey::Str(s), Value::Str(r)) => &**s == self.heap.bytes(r),
+                _ => false,
+            })
+        {
             return Ok(k);
         }
-        let value = match &key {
-            ConstKey::Int(i) => Value::Int(*i),
-            ConstKey::Float(bits) => Value::Float(f64::from_bits(*bits)),
+        let value = match key {
+            ConstKey::Int(i) => Value::Int(i),
+            ConstKey::Float(bits) => Value::Float(f64::from_bits(bits)),
             ConstKey::Str(s) if s.len() <= crate::heap::SHORT_STRING => {
-                Value::Str(self.heap.new_str(s)?)
+                Value::Str(self.heap.new_str(&s)?)
             }
-            ConstKey::Str(s) => match self.long_strings.get(s) {
-                Some(&r) => Value::Str(r),
+            ConstKey::Str(s) => match self.long_strings.get(hash, |r| self.heap.bytes(r) == &*s) {
+                Some(r) => Value::Str(r),
                 None => {
-                    let r = self.heap.new_str(s)?;
-                    self.long_strings.insert(s.clone(), r);
+                    let r = self.heap.new_str(&s)?;
+                    self.long_strings
+                        .insert(&self.heap.mem, &mut self.room, hash, r)?;
                     Value::Str(r)
                 }
             },
         };
-        let f = self.f();
-        let k = f.consts.len() as u32;
-        let room = f.const_map.capacity();
-        let grown = push(&mut f.consts, value);
-        f.const_map.insert(key, k);
-        let grown = grown + (f.const_map.capacity() - room) * CONST_ENTRY;
-        self.charge(grown);
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        let k = u32::try_from(f.consts.len()).map_err(|_| MemoryError)?;
+        push(&self.heap.mem, &mut f.room, &mut f.consts, value)?;
+        f.const_map.insert(&self.heap.mem, &mut f.room, hash, k)?;
         Ok(k)
     }
 
-    fn str_const(&mut self, s: &Rc<[u8]>) -> R<u32> {
+    fn str_const(&mut self, s: &Name<'a>) -> R<u32> {
         self.constant(ConstKey::Str(s.clone()))
     }
 
     // ---- variables ----
 
-    fn find_var(&mut self, level: usize, name: &[u8]) -> R<Option<Var>> {
+    fn find_var(&mut self, level: usize, name: &[u8]) -> R<Option<Var<'a>>> {
         let current = level == self.funcs.len() - 1;
         let names = &self.names;
         let f = &mut self.funcs[level];
@@ -658,7 +758,7 @@ impl Compiler<'_> {
             Some(Var::Local(r)) => (true, r),
             Some(Var::Upval(u)) => (false, u),
         };
-        let name = self.intern(name);
+        let name = self.intern(name)?;
         let f = &mut self.funcs[level];
         if f.upvals.len() >= MAX_UPVALS {
             let where_ = if f.line_defined == 0 {
@@ -675,13 +775,12 @@ impl Compiler<'_> {
             idx,
             name,
         };
-        let grown = push(&mut f.upvals, desc);
+        push(&self.heap.mem, &mut f.room, &mut f.upvals, desc)?;
         let u = (f.upvals.len() - 1) as u8;
-        self.charge(grown);
         Ok(Some(Var::Upval(u)))
     }
 
-    fn single_var(&mut self, name: &Name) -> R<Exp> {
+    fn single_var(&mut self, name: &Name<'a>) -> R<Exp<'a>> {
         let level = self.funcs.len() - 1;
         match self.find_var(level, name)? {
             Some(Var::Local(r)) => Ok(Exp::named(E::Local(r), (NameKind::Local, name.clone()))),
@@ -689,7 +788,7 @@ impl Compiler<'_> {
             Some(Var::Const(k)) => Ok(ctc_exp(k)),
             None => {
                 // A global: _ENV.name.
-                let env_name: Name = Rc::from(&b"_ENV"[..]);
+                let env_name: Name = Name::Source(b"_ENV");
                 let env = match self.find_var(level, b"_ENV")? {
                     Some(Var::Local(r)) => Exp::named(E::Local(r), (NameKind::Local, env_name)),
                     Some(Var::Upval(u)) => Exp::named(E::Upval(u), (NameKind::Upvalue, env_name)),
@@ -706,7 +805,7 @@ impl Compiler<'_> {
 
     /// `t[key]` as an expression not yet loaded.
     /// `exp` in a register, its names kept.
-    fn put_any_named(&mut self, exp: Exp) -> R<Exp> {
+    fn put_any_named(&mut self, exp: Exp<'a>) -> R<Exp<'a>> {
         let info = exp.info.clone();
         let local = matches!(exp.e, E::Local(_)) && !exp.has_jumps();
         let r = self.put_any(exp)?;
@@ -717,7 +816,7 @@ impl Compiler<'_> {
         })
     }
 
-    fn index(&mut self, t: Exp, key: Exp) -> R<Exp> {
+    fn index(&mut self, t: Exp<'a>, key: Exp<'a>) -> R<Exp<'a>> {
         let field = if let E::Str(s) = &key.e {
             Some(s.clone())
         } else {
@@ -736,10 +835,10 @@ impl Compiler<'_> {
             (Some(s), _) if env => (NameKind::Global, s.clone()),
             (Some(s), _) => (NameKind::Field, s.clone()),
             (None, E::Int(i)) if (0..=255).contains(i) => {
-                (NameKind::Field, Rc::from(&b"integer index"[..]))
+                (NameKind::Field, Name::Source(b"integer index"))
             }
-            (None, _) if env => (NameKind::Global, Rc::from(&b"?"[..])),
-            (None, _) => (NameKind::Field, Rc::from(&b"?"[..])),
+            (None, _) if env => (NameKind::Global, Name::Source(b"?")),
+            (None, _) => (NameKind::Field, Name::Source(b"?")),
         });
         if let (E::Upval(up), Some(s)) = (&t.e, &field) {
             let k = self.str_const(s)?;
@@ -769,7 +868,7 @@ impl Compiler<'_> {
     // ---- loading expressions into registers ----
 
     /// Turns a variable into a value in a register (or keeps a local's).
-    fn discharge(&mut self, exp: Exp) -> R<Exp> {
+    fn discharge(&mut self, exp: Exp<'a>) -> R<Exp<'a>> {
         let Exp {
             e,
             info,
@@ -780,20 +879,20 @@ impl Compiler<'_> {
         let e = match e {
             E::Upval(up) => {
                 let a = self.reserve(1)?;
-                self.emit(Op::GetUpval { a, up });
+                self.emit(Op::GetUpval { a, up })?;
                 E::Reg(a)
             }
             E::IndexUp { up, k } => {
                 let a = self.reserve(1)?;
-                let pc = self.emit(Op::GetTabUp { a, up, k });
-                self.name(pc, 0, &tinfo);
+                let pc = self.emit(Op::GetTabUp { a, up, k })?;
+                self.name(pc, 0, &tinfo)?;
                 E::Reg(a)
             }
             E::Index { t, key } => {
                 self.free_rks(key, u16::from(t));
                 let a = self.reserve(1)?;
-                let pc = self.emit(Op::GetTable { a, t, key });
-                self.name(pc, 0, &tinfo);
+                let pc = self.emit(Op::GetTable { a, t, key })?;
+                self.name(pc, 0, &tinfo)?;
                 E::Reg(a)
             }
             E::Call(pc) => {
@@ -823,39 +922,39 @@ impl Compiler<'_> {
     }
 
     /// Puts the value of `exp` into register `reg`.
-    fn put_in(&mut self, exp: Exp, reg: u8) -> R<()> {
+    fn put_in(&mut self, exp: Exp<'a>, reg: u8) -> R<()> {
         let exp = self.discharge(exp)?;
         let (mut t, f) = (exp.t, exp.f);
         let comparison = matches!(exp.e, E::Jmp(_));
         match exp.e {
             E::Nil => {
-                self.load_nil(reg, 1);
+                self.load_nil(reg, 1)?;
             }
             E::True => {
-                self.emit(Op::LoadBool { a: reg, b: true });
+                self.emit(Op::LoadBool { a: reg, b: true })?;
             }
             E::False => {
-                self.emit(Op::LoadBool { a: reg, b: false });
+                self.emit(Op::LoadBool { a: reg, b: false })?;
             }
             E::Int(i) => {
                 if let Ok(i) = i32::try_from(i) {
-                    self.emit(Op::LoadInt { a: reg, i });
+                    self.emit(Op::LoadInt { a: reg, i })?;
                 } else {
                     let k = self.constant(ConstKey::Int(i))?;
-                    self.emit(Op::LoadK { a: reg, k });
+                    self.emit(Op::LoadK { a: reg, k })?;
                 }
             }
             E::Float(x) => {
                 let k = self.constant(ConstKey::Float(x.to_bits()))?;
-                self.emit(Op::LoadK { a: reg, k });
+                self.emit(Op::LoadK { a: reg, k })?;
             }
             E::Str(s) => {
                 let k = self.str_const(&s)?;
-                self.emit(Op::LoadK { a: reg, k });
+                self.emit(Op::LoadK { a: reg, k })?;
             }
             E::Local(r) | E::Reg(r) => {
                 if r != reg {
-                    self.emit(Op::Move { a: reg, b: r });
+                    self.emit(Op::Move { a: reg, b: r })?;
                 }
             }
             E::Not(r, line) => {
@@ -864,7 +963,7 @@ impl Compiler<'_> {
                     op: UnaryOp::Not,
                     a: reg,
                     b: r,
-                });
+                })?;
                 self.line = saved;
             }
             E::Upval(_) | E::IndexUp { .. } | E::Index { .. } | E::Call(_) | E::Vararg(_) => {}
@@ -880,19 +979,19 @@ impl Compiler<'_> {
         let (mut on_false, mut on_true, mut over) = (None, None, NO_JUMP);
         let (pad_false, pad_true) = (comparison || self.needs_pad(f), self.needs_pad(t));
         if (pad_false || pad_true) && !comparison {
-            over = self.pending_jump();
+            over = self.pending_jump()?;
         }
         if pad_false {
             on_false = Some(self.label_here());
-            self.emit(Op::LoadBool { a: reg, b: false });
+            self.emit(Op::LoadBool { a: reg, b: false })?;
         }
         if pad_false && pad_true {
-            let skip = self.pending_jump();
+            let skip = self.pending_jump()?;
             self.join(&mut over, skip);
         }
         if pad_true {
             on_true = Some(self.label_here());
-            self.emit(Op::LoadBool { a: reg, b: true });
+            self.emit(Op::LoadBool { a: reg, b: true })?;
         }
         let end = self.label_here();
         self.patch_list(f, on_false.unwrap_or(end), Some(reg), end);
@@ -955,7 +1054,7 @@ impl Compiler<'_> {
     }
 
     /// `LoadNil`, merged with a `LoadNil` just before it when they touch.
-    fn load_nil(&mut self, from: u8, n: u32) {
+    fn load_nil(&mut self, from: u8, n: u32) -> R<()> {
         let pc = self.pc();
         if pc > 0
             && self.fr().last_target != pc
@@ -965,16 +1064,17 @@ impl Compiler<'_> {
             if start <= u32::from(from) && u32::from(from) <= end + 1 {
                 let new_end = end.max(u32::from(from) + n - 1);
                 *m = (new_end - start) as u8;
-                return;
+                return Ok(());
             }
         }
         self.emit(Op::LoadNil {
             a: from,
             n: (n - 1) as u8,
-        });
+        })?;
+        Ok(())
     }
 
-    fn put_next(&mut self, exp: Exp) -> R<u8> {
+    fn put_next(&mut self, exp: Exp<'a>) -> R<u8> {
         let exp = self.discharge(exp)?;
         self.free_exp(&exp.e);
         let r = self.reserve(1)?;
@@ -982,7 +1082,7 @@ impl Compiler<'_> {
         Ok(r)
     }
 
-    fn put_any(&mut self, exp: Exp) -> R<u8> {
+    fn put_any(&mut self, exp: Exp<'a>) -> R<u8> {
         let exp = self.discharge(exp)?;
         match exp.e {
             E::Local(r) | E::Reg(r) if !exp.has_jumps() => Ok(r),
@@ -995,7 +1095,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn put_rk(&mut self, exp: Exp) -> R<u16> {
+    fn put_rk(&mut self, exp: Exp<'a>) -> R<u16> {
         let key = match &exp.e {
             _ if exp.has_jumps() => None,
             E::Int(i) => Some(ConstKey::Int(*i)),
@@ -1013,7 +1113,7 @@ impl Compiler<'_> {
     }
 
     /// Fixes how many results a call or `...` gives: `n`, or all for -1.
-    fn set_returns(&mut self, exp: &Exp, n: i32) -> R<()> {
+    fn set_returns(&mut self, exp: &Exp<'a>, n: i32) -> R<()> {
         match exp.e {
             E::Call(pc) => {
                 if let Some(Op::Call { c, .. }) = self.f().code.get_mut(pc) {
@@ -1034,8 +1134,8 @@ impl Compiler<'_> {
 
     // ---- blocks and scopes ----
 
-    fn open_block(&mut self, is_loop: bool) {
-        let f = self.f();
+    fn open_block(&mut self, is_loop: bool) -> R<()> {
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
         let info = BlockInfo {
             nactive: f.actives.len(),
             first_label: f.labels.len(),
@@ -1044,9 +1144,11 @@ impl Compiler<'_> {
             has_upval: false,
             has_tbc: false,
             breaks: Vec::new(),
+            room: self.heap.mem.temporary(0)?,
             break_close: false,
         };
-        f.blocks.push(info);
+        push(&self.heap.mem, &mut f.room, &mut f.blocks, info)?;
+        Ok(())
     }
 
     /// Ends the innermost block: its locals go out of scope, its gotos
@@ -1073,12 +1175,14 @@ impl Compiler<'_> {
         }
         // Breaks land here, before the block closes what it holds.
         if block.is_loop {
-            let breaks: Vec<usize> = block.breaks.iter().map(|&(pc, _)| pc).collect();
-            self.patch_here(&breaks);
+            let here = self.label_here();
+            for &(pc, _) in &block.breaks {
+                self.patch(pc, here);
+            }
         }
         let level = self.level(block.nactive);
         if (block.has_upval || block.has_tbc || block.break_close) && has_enclosing {
-            self.emit(Op::Close { a: level as u8 });
+            self.emit(Op::Close { a: level as u8 })?;
         }
         // Pending gotos now leave this block's locals, and so do the
         // enclosing loop's breaks from inside it. As C Lua's
@@ -1115,76 +1219,99 @@ impl Compiler<'_> {
             // The end of the function: no goto may be left. As C Lua, the
             // first one is reported, from where the function closes.
             if let Some(g) = self.fr().gotos.first() {
-                let msg = if &*g.name == b"break" {
-                    format!("break outside loop at line {}", g.line)
-                } else {
-                    format!(
+                let line = self.fr().close_line;
+                if &*g.name == b"break" {
+                    return Err(Diagnostic::formatted(
+                        &self.heap.mem,
+                        line,
+                        format_args!("break outside loop at line {}", g.line),
+                    ));
+                }
+                return Err(Diagnostic::formatted(
+                    &self.heap.mem,
+                    line,
+                    format_args!(
                         "no visible label '{}' for <goto> at line {}",
-                        String::from_utf8_lossy(&g.name),
+                        crate::text::Lossy(&g.name),
                         g.line
-                    )
-                };
-                self.line = self.fr().close_line;
-                return Err(self.error(msg));
+                    ),
+                ));
             }
         }
         Ok(())
     }
 
-    fn add_local(&mut self, name: Name, attrib: Attrib) {
+    fn add_local(&mut self, name: Name<'a>, attrib: Attrib) -> R<()> {
         let level = self.nactive() + 1;
         let var = LocVar {
-            name: self.intern(&name),
+            name: self.intern(&name)?,
             start_pc: self.pc() as u32,
             end_pc: u32::MAX,
         };
-        let f = self.f();
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
         let locvar = f.locvars.len();
-        let grown = push(&mut f.locvars, var);
-        f.actives.push(Local {
-            name,
-            attrib,
-            level,
-            ctc: None,
-            locvar: Some(locvar),
-        });
-        self.charge(grown);
+        push(&self.heap.mem, &mut f.room, &mut f.locvars, var)?;
+        push(
+            &self.heap.mem,
+            &mut f.room,
+            &mut f.actives,
+            Local {
+                name,
+                attrib,
+                level,
+                ctc: None,
+                locvar: Some(locvar),
+            },
+        )?;
+        Ok(())
     }
 
     /// A `<const>` local whose value `k` is known now: no register.
-    fn add_ctc(&mut self, name: Name, k: E) {
+    fn add_ctc(&mut self, name: Name<'a>, k: E<'a>) -> R<()> {
         let level = self.nactive();
-        self.f().actives.push(Local {
-            name,
-            attrib: Attrib::Const,
-            level,
-            ctc: Some(k),
-            locvar: None,
-        });
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        push(
+            &self.heap.mem,
+            &mut f.room,
+            &mut f.actives,
+            Local {
+                name,
+                attrib: Attrib::Const,
+                level,
+                ctc: Some(k),
+                locvar: None,
+            },
+        )?;
+        Ok(())
     }
 
     // ---- statements ----
 
     /// The local `name` in register `r` is closed when it goes out of
     /// scope.
-    fn tbc(&mut self, r: u8, name: Name) {
+    fn tbc(&mut self, r: u8, name: Name<'a>) -> R<()> {
         self.f().needs_close = true;
         if let Some(b) = self.f().blocks.last_mut() {
             b.has_tbc = true;
         }
-        let pc = self.emit(Op::Tbc { a: r });
+        let pc = self.emit(Op::Tbc { a: r })?;
         // For "variable 'x' got a non-closable value".
-        self.name(pc, 0, &Some((NameKind::Local, name)));
+        self.name(pc, 0, &Some((NameKind::Local, name)))?;
+        Ok(())
     }
 
     fn const_error(&self, name: &[u8]) -> CompileError {
-        self.error(format!(
-            "attempt to assign to const variable '{}'",
-            String::from_utf8_lossy(name)
-        ))
+        Diagnostic::formatted(
+            &self.heap.mem,
+            self.line,
+            format_args!(
+                "attempt to assign to const variable '{}'",
+                crate::text::Lossy(name)
+            ),
+        )
     }
 
-    fn check_assignable(&mut self, t: &Exp) -> R<()> {
+    fn check_assignable(&mut self, t: &Exp<'a>) -> R<()> {
         if let E::Local(r) = t.e {
             let local = self
                 .fr()
@@ -1217,7 +1344,7 @@ impl Compiler<'_> {
         false
     }
 
-    fn check_conflict(&mut self, lhs: &mut [Exp], local: u8) -> R<()> {
+    fn check_conflict(&mut self, lhs: &mut [Exp<'a>], local: u8) -> R<()> {
         let mut conflict = false;
         for e in lhs.iter() {
             if let E::Index { t, key } = e.e
@@ -1228,7 +1355,7 @@ impl Compiler<'_> {
         }
         if conflict {
             let copy = self.reserve(1)?;
-            self.emit(Op::Move { a: copy, b: local });
+            self.emit(Op::Move { a: copy, b: local })?;
             for e in lhs.iter_mut() {
                 if let E::Index { t, key } = &mut e.e {
                     if *t == local {
@@ -1248,7 +1375,7 @@ impl Compiler<'_> {
     /// is assigned, so they index a copy of it taken now. (An upvalue used
     /// as a table with any other key, or as a key, is in a register
     /// already.)
-    fn check_conflict_up(&mut self, lhs: &mut [Exp], up: u8) -> R<()> {
+    fn check_conflict_up(&mut self, lhs: &mut [Exp<'a>], up: u8) -> R<()> {
         if !lhs
             .iter()
             .any(|e| matches!(e.e, E::IndexUp { up: u, .. } if u == up))
@@ -1256,7 +1383,7 @@ impl Compiler<'_> {
             return Ok(());
         }
         let copy = self.reserve(1)?;
-        self.emit(Op::GetUpval { a: copy, up });
+        self.emit(Op::GetUpval { a: copy, up })?;
         for e in lhs.iter_mut() {
             if let E::IndexUp { up: u, k } = e.e
                 && u == up
@@ -1268,7 +1395,7 @@ impl Compiler<'_> {
                     self.emit(Op::LoadK {
                         a: r,
                         k: u32::from(k),
-                    });
+                    })?;
                     u16::from(r)
                 };
                 e.e = E::Index { t: copy, key };
@@ -1278,7 +1405,7 @@ impl Compiler<'_> {
     }
 
     /// Stores `value` into the variable `target` and frees what both use.
-    fn store(&mut self, target: Exp, value: Exp) -> R<()> {
+    fn store(&mut self, target: Exp<'a>, value: Exp<'a>) -> R<()> {
         match target.e {
             E::Local(r) => {
                 let mut value = self.discharge(value)?;
@@ -1295,13 +1422,13 @@ impl Compiler<'_> {
             }
             E::Upval(up) => {
                 let r = self.put_any(value)?;
-                self.emit(Op::SetUpval { a: r, up });
+                self.emit(Op::SetUpval { a: r, up })?;
                 self.free_exp(&E::Reg(r));
             }
             E::IndexUp { up, k } => {
                 let v = self.put_rk(value)?;
-                let pc = self.emit(Op::SetTabUp { up, k, v });
-                self.name(pc, 0, &target.tinfo);
+                let pc = self.emit(Op::SetTabUp { up, k, v })?;
+                self.name(pc, 0, &target.tinfo)?;
                 self.free_rk(v);
             }
             E::Index { t, key } => {
@@ -1309,8 +1436,8 @@ impl Compiler<'_> {
                 // may sit below other targets' values (`a[i], a[j] = x, y`)
                 // and are freed when the statement ends.
                 let v = self.put_rk(value)?;
-                let pc = self.emit(Op::SetTable { t, key, v });
-                self.name(pc, 0, &target.tinfo);
+                let pc = self.emit(Op::SetTable { t, key, v })?;
+                self.name(pc, 0, &target.tinfo)?;
                 self.free_rk(v);
             }
             _ => return Err(self.error("syntax error")),
@@ -1318,14 +1445,14 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// `jumps` leave the innermost loop, as breaks from here.
-    fn add_breaks(&mut self, jumps: Vec<usize>) {
+    /// `jump` leaves the innermost loop, as breaks from here.
+    fn add_break(&mut self, jump: usize) -> R<()> {
         let Some(loop_idx) = self.fr().blocks.iter().rposition(|b| b.is_loop) else {
-            return;
+            return Ok(());
         };
         let n = self.fr().actives.len();
-        let b = &mut self.f().blocks[loop_idx];
-        b.breaks.extend(jumps.into_iter().map(|j| (j, n)));
+        let b = &mut self.funcs.last_mut().ok_or(MemoryError)?.blocks[loop_idx];
+        push(&self.heap.mem, &mut b.room, &mut b.breaks, (jump, n))
     }
 
     fn break_stat(&mut self) -> R<()> {
@@ -1333,55 +1460,65 @@ impl Compiler<'_> {
             // An error when the function closes, unless an earlier goto
             // without a label is reported first.
             let g = GotoInfo {
-                name: Rc::from(&b"break"[..]),
+                name: Name::Source(b"break"),
                 pc: self.f().code.len(),
                 line: self.line,
                 nactive: self.fr().actives.len(),
                 close: false,
             };
-            self.f().gotos.push(g);
+            let f = self.funcs.last_mut().ok_or(MemoryError)?;
+            push(&self.heap.mem, &mut f.room, &mut f.gotos, g)?;
             return Ok(());
         };
-        let j = self.jump();
-        self.add_breaks(vec![j]);
+        let j = self.jump()?;
+        self.add_break(j)?;
         Ok(())
     }
 
-    fn goto_stat(&mut self, label: &Name, line: u32) -> R<()> {
+    fn goto_stat(&mut self, label: &Name<'a>, line: u32) -> R<()> {
         let nactive = self.fr().actives.len();
         if let Some(l) = self.fr().labels.iter().rev().find(|l| l.name == *label) {
             // A backward jump: close what it leaves (registers, as C Lua;
             // a constant has none).
             let (pc, level) = (l.pc, self.level(l.nactive));
             if self.level(nactive) > level {
-                self.emit(Op::Close { a: level as u8 });
+                self.emit(Op::Close { a: level as u8 })?;
             }
-            let j = self.jump();
+            let j = self.jump()?;
             self.patch(j, pc);
             return Ok(());
         }
-        let pc = self.jump();
-        self.f().gotos.push(GotoInfo {
-            name: label.clone(),
-            pc,
-            line,
-            nactive,
-            close: false,
-        });
+        let pc = self.jump()?;
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        push(
+            &self.heap.mem,
+            &mut f.room,
+            &mut f.gotos,
+            GotoInfo {
+                name: label.clone(),
+                pc,
+                line,
+                nactive,
+                close: false,
+            },
+        )?;
         Ok(())
     }
 
     /// Makes the label `name` here, `last` in its block, and lands the
     /// pending gotos to it: the level its caller closes if one of them
     /// leaves a captured or to-be-closed variable.
-    fn label_stat(&mut self, name: &Name, line: u32, last: bool) -> R<Option<u8>> {
+    fn label_stat(&mut self, name: &Name<'a>, line: u32, last: bool) -> R<Option<u8>> {
         if let Some(l) = self.fr().labels.iter().find(|l| l.name == *name) {
-            let msg = format!(
-                "label '{}' already defined on line {}",
-                String::from_utf8_lossy(name),
-                l.line
-            );
-            return Err(self.error(msg));
+            return Err(Diagnostic::formatted(
+                &self.heap.mem,
+                self.line,
+                format_args!(
+                    "label '{}' already defined on line {}",
+                    crate::text::Lossy(name),
+                    l.line
+                ),
+            ));
         }
         let block_start = self.fr().blocks.last().map_or(0, |b| b.nactive);
         // A label at the end of its block is outside the scope of the
@@ -1392,12 +1529,18 @@ impl Compiler<'_> {
             self.fr().actives.len()
         };
         let pc = self.label_here();
-        self.f().labels.push(LabelInfo {
-            name: name.clone(),
-            pc,
-            nactive,
-            line,
-        });
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        push(
+            &self.heap.mem,
+            &mut f.room,
+            &mut f.labels,
+            LabelInfo {
+                name: name.clone(),
+                pc,
+                nactive,
+                line,
+            },
+        )?;
         // Pending gotos of this block (and of inner ones, already moved
         // here) to this label.
         let first_goto = self.fr().blocks.last().map_or(0, |b| b.first_goto);
@@ -1408,13 +1551,16 @@ impl Compiler<'_> {
                 let g = self.f().gotos.remove(i);
                 if g.nactive < nactive {
                     let local = self.fr().actives[g.nactive].name.clone();
-                    let msg = format!(
-                        "<goto {}> at line {} jumps into the scope of local '{}'",
-                        String::from_utf8_lossy(name),
-                        g.line,
-                        String::from_utf8_lossy(&local)
-                    );
-                    return Err(self.error(msg));
+                    return Err(Diagnostic::formatted(
+                        &self.heap.mem,
+                        self.line,
+                        format_args!(
+                            "<goto {}> at line {} jumps into the scope of local '{}'",
+                            crate::text::Lossy(name),
+                            g.line,
+                            crate::text::Lossy(&local)
+                        ),
+                    ));
                 }
                 needs_close |= g.close;
                 self.patch(g.pc, pc);
@@ -1436,7 +1582,7 @@ impl Compiler<'_> {
         f.vararg = vararg;
         self.reserve(n)?;
         if vararg {
-            self.emit(Op::VarargPrep { n: n as u8 });
+            self.emit(Op::VarargPrep { n: n as u8 })?;
         }
         Ok(())
     }
@@ -1451,26 +1597,26 @@ impl Compiler<'_> {
             a: 0,
             b: 1,
             close: false,
-        });
+        })?;
         let Some(func) = self.funcs.pop() else {
             return Err(self.error("no function to close"));
         };
         let proto = self.finish(func, end_line)?;
-        let f = self.f();
-        let grown = push(&mut f.protos, proto);
+        let f = self.funcs.last_mut().ok_or(MemoryError)?;
+        push(&self.heap.mem, &mut f.room, &mut f.protos, proto)?;
         let index = (f.protos.len() - 1) as u32;
-        self.charge(grown);
         Ok(index)
     }
 
-    fn finish(&mut self, mut f: Func, last_line: u32) -> R<Rc<Proto>> {
-        self.charge(size_of::<Proto>());
+    fn finish(&mut self, mut f: Func<'a>, last_line: u32) -> R<Rc<Proto>> {
+        self.tree
+            .extend(&self.heap.mem, size_of::<Proto>() + 2 * size_of::<usize>())?;
         // The libraries' own Lua code (chunk `=[C]`) stands in for C Lua's
         // C functions, whose errors name no variables.
         if &*self.chunk.chunkname == "=[C]" {
             f.names.clear();
         }
-        f.names.sort_by_key(|n| (n.pc, n.slot));
+        f.names.sort_unstable_by_key(|n| (n.pc, n.slot));
         // As C Lua's `luaK_finish`: a jump to a jump goes where that one
         // goes (`finaltarget`, at most 100 of them).
         // And returns: with variables to close, each closes them; without,
@@ -1504,86 +1650,118 @@ impl Compiler<'_> {
         for v in &mut f.locvars {
             v.end_pc = v.end_pc.min(end);
         }
-        // A small function's buffers stay, emptied, for the next to begin
-        // (`spare`): copying its items out is cheaper than growing them
-        // again. The chunk's and a big function's shrink in place: nothing
-        // follows the chunk, and the copy of a big one would double it for
-        // a moment, for room few functions use.
+        // Copying a small nested function costs less than growing the same
+        // buffers again for the next one. Nothing follows the main chunk.
         let keep = !self.funcs.is_empty() && f.code.len() <= 256;
-        let lines = Lines::new(&f.lines, f.line_defined);
-        self.charge(lines.heap_size());
+        if !keep {
+            let bytes = std::mem::size_of_val(f.const_map.slots.as_slice());
+            f.const_map = Index::new();
+            f.room.release(bytes);
+        }
+        let lines = Lines::new(&f.lines, f.line_defined, &self.heap.mem, &mut self.tree)?;
+        if !keep {
+            let bytes = f.lines.capacity() * size_of::<u32>();
+            f.lines = Vec::new();
+            f.room.release(bytes);
+        }
         let p = Proto {
-            locvars: self.exact(&mut f.locvars, keep).into_boxed_slice(),
-            code: self.exact(&mut f.code, keep),
+            locvars: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.locvars,
+                keep,
+            )?
+            .into_boxed_slice(),
+            code: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.code,
+                keep,
+            )?,
             lines,
-            consts: self.exact(&mut f.consts, keep),
-            protos: self.exact(&mut f.protos, keep).into_boxed_slice(),
-            upvals: self.exact(&mut f.upvals, keep),
+            consts: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.consts,
+                keep,
+            )?,
+            protos: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.protos,
+                keep,
+            )?
+            .into_boxed_slice(),
+            upvals: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.upvals,
+                keep,
+            )?,
             nparams: f.nparams,
             vararg: f.vararg,
             max_stack: f.max_stack.min(255) as u8,
             chunk: self.chunk.clone(),
             line_defined: f.line_defined,
             last_line,
-            names: self.exact(&mut f.names, keep).into_boxed_slice(),
+            names: exact(
+                &self.heap.mem,
+                &mut self.tree,
+                &mut f.room,
+                &mut f.names,
+                keep,
+            )?
+            .into_boxed_slice(),
             traced: Cell::new(u32::MAX),
         };
         if keep {
             f.lines.clear();
-            f.const_map.clear();
+            f.const_map.slots.fill(None);
+            f.const_map.len = 0;
             f.actives.clear();
             f.blocks.clear();
             f.labels.clear();
             f.gotos.clear();
-            self.spare.push(f);
+            push(&self.heap.mem, &mut self.room, &mut self.spare, f)?;
         }
         Ok(Rc::new(p))
-    }
-
-    /// `v`'s items with no room to spare. With `keep`, a copy, charged:
-    /// `v` keeps its room, emptied, for the next function.
-    fn exact<T>(&mut self, v: &mut Vec<T>, keep: bool) -> Vec<T> {
-        if keep {
-            let mut copy = Vec::with_capacity(v.len());
-            copy.append(v);
-            self.charge(copy.capacity() * size_of::<T>());
-            return copy;
-        }
-        let mut items = std::mem::take(v);
-        items.shrink_to_fit();
-        items
     }
 
     // ---- expressions ----
 
     /// `obj:name`, before its arguments: the method and `obj` in two new
     /// registers, the first returned.
-    fn method(&mut self, exp: Exp, name: &Name) -> R<u8> {
+    fn method(&mut self, exp: Exp<'a>, name: &Name<'a>) -> R<u8> {
         let obj_info = exp.info.clone();
         let obj = self.put_any(exp)?;
         self.free_exp(&E::Reg(obj));
         let base = self.reserve(2)?;
         let key = self.put_rk(Exp::new(E::Str(name.clone())))?;
-        let pc = self.emit(Op::Method { a: base, obj, key });
-        self.name(pc, 0, &obj_info);
+        let pc = self.emit(Op::Method { a: base, obj, key })?;
+        self.name(pc, 0, &obj_info)?;
         self.free_rk(key);
         Ok(base)
     }
 
     /// The call of the function in `base` with `b - 1` arguments after it
     /// (0: up to the top), at `line`, the line of its `(`.
-    fn call(&mut self, base: u8, b: u8, info: Option<VarInfo>, line: u32) -> Exp {
+    fn call(&mut self, base: u8, b: u8, info: Option<VarInfo<'a>>, line: u32) -> R<Exp<'a>> {
         let saved = std::mem::replace(&mut self.line, line);
-        let pc = self.emit(Op::Call { a: base, b, c: 2 });
+        let pc = self.emit(Op::Call { a: base, b, c: 2 })?;
         self.line = saved;
-        self.name(pc, 0, &info);
+        self.name(pc, 0, &info)?;
         // The call leaves one register, its base, for its result.
         self.f().free_reg = u32::from(base) + 1;
-        Exp::new(E::Call(pc))
+        Ok(Exp::new(E::Call(pc)))
     }
 
     /// A unary operator applied to its operand, once it is read.
-    fn unary_op(&mut self, op: UnOp, exp: Exp) -> R<Exp> {
+    fn unary_op(&mut self, op: UnOp, exp: Exp<'a>) -> R<Exp<'a>> {
         // Fold what is known now.
         match (op, &exp.e) {
             (UnOp::Neg, E::Int(i)) => return Ok(Exp::new(E::Int(i.wrapping_neg()))),
@@ -1611,15 +1789,15 @@ impl Compiler<'_> {
             UnOp::Len => UnaryOp::Len,
             UnOp::BNot => UnaryOp::BNot,
         };
-        let pc = self.emit(Op::Unary { op, a, b });
-        self.name(pc, 1, &info);
+        let pc = self.emit(Op::Unary { op, a, b })?;
+        self.name(pc, 1, &info)?;
         Ok(Exp::new(E::Reg(a)))
     }
 
     /// An arithmetic operator's left operand, once the operator is read: a
     /// numeral waits, as it may fold; any other is evaluated now, before
     /// the right one.
-    fn arith_left(&mut self, left: Exp) -> R<Exp> {
+    fn arith_left(&mut self, left: Exp<'a>) -> R<Exp<'a>> {
         if matches!(left.e, E::Int(_) | E::Float(_)) {
             return Ok(left);
         }
@@ -1633,7 +1811,7 @@ impl Compiler<'_> {
 
     /// The arithmetic, once both operands are read (the left one as
     /// `arith_left` left it).
-    fn arith_right(&mut self, left: Exp, op: BinOp, right: Exp) -> R<Exp> {
+    fn arith_right(&mut self, left: Exp<'a>, op: BinOp, right: Exp<'a>) -> R<Exp<'a>> {
         let aop = match op {
             BinOp::Add => ArithOp::Add,
             BinOp::Sub => ArithOp::Sub,
@@ -1665,8 +1843,8 @@ impl Compiler<'_> {
             } else {
                 Op::SubI { a, b, i }
             };
-            let pc = self.emit(op);
-            self.name(pc, 1, &linfo);
+            let pc = self.emit(op)?;
+            self.name(pc, 1, &linfo)?;
             return Ok(Exp::new(E::Reg(a)));
         }
         // A number on the right is a constant operand.
@@ -1681,8 +1859,8 @@ impl Compiler<'_> {
                 let b = self.put_any(left)?;
                 self.free_exp(&E::Reg(b));
                 let a = self.reserve(1)?;
-                let pc = self.emit(aop.op_rk(a, b, k));
-                self.name(pc, 1, &linfo);
+                let pc = self.emit(aop.op_rk(a, b, k))?;
+                self.name(pc, 1, &linfo)?;
                 return Ok(Exp::new(E::Reg(a)));
             }
         }
@@ -1690,9 +1868,9 @@ impl Compiler<'_> {
         let b = self.put_any(left)?;
         self.free_exps(&E::Reg(b), &E::Reg(c));
         let a = self.reserve(1)?;
-        let pc = self.emit(aop.op_rr(a, b, c));
-        self.name(pc, 1, &linfo);
-        self.name(pc, 2, &rinfo);
+        let pc = self.emit(aop.op_rr(a, b, c))?;
+        self.name(pc, 1, &linfo)?;
+        self.name(pc, 2, &rinfo)?;
         Ok(Exp::new(E::Reg(a)))
     }
 
@@ -1701,7 +1879,7 @@ impl Compiler<'_> {
     /// now, as a constant or in a register, so it is evaluated first and
     /// its register is below the right's (`nil`, booleans, and constants
     /// past the constant operands' range need one too).
-    fn compare_left(&mut self, left: Exp) -> R<Exp> {
+    fn compare_left(&mut self, left: Exp<'a>) -> R<Exp<'a>> {
         if matches!(left.e, E::Int(i) if i32::try_from(i).is_ok()) {
             return Ok(left);
         }
@@ -1717,7 +1895,7 @@ impl Compiler<'_> {
 
     /// A comparison's operands, once both are read (the left one as
     /// `compare_left` left it).
-    fn compare_right(&mut self, left: Exp, op: BinOp, right: Exp) -> R<Cmp> {
+    fn compare_right(&mut self, left: Exp<'a>, op: BinOp, right: Exp<'a>) -> R<Cmp> {
         // A small integer on the left: the comparison turns around (`2 < x`
         // is `x > 2`), unless the right is a constant too.
         if let E::Int(i) = left.e
@@ -1751,19 +1929,20 @@ impl Compiler<'_> {
         Ok(Cmp::rk(l, r, op))
     }
 
-    fn emit_compare(&mut self, cmp: Cmp, k: bool) {
+    fn emit_compare(&mut self, cmp: Cmp, k: bool) -> R<()> {
         match cmp {
-            Cmp::Rk(a, b, BinOp::Eq) => self.emit(Op::Eq { a, b, k }),
-            Cmp::Rk(a, b, BinOp::Ne) => self.emit(Op::Eq { a, b, k: !k }),
-            Cmp::Rk(a, b, BinOp::Lt) => self.emit(Op::Lt { a, b, k }),
-            Cmp::Rk(a, b, _) => self.emit(Op::Le { a, b, k }),
-            Cmp::Imm(a, i, BinOp::Eq) => self.emit(Op::EqI { a, i, k }),
-            Cmp::Imm(a, i, BinOp::Ne) => self.emit(Op::EqI { a, i, k: !k }),
-            Cmp::Imm(a, i, BinOp::Lt) => self.emit(Op::LtI { a, i, k }),
-            Cmp::Imm(a, i, BinOp::Le) => self.emit(Op::LeI { a, i, k }),
-            Cmp::Imm(a, i, BinOp::Gt) => self.emit(Op::GtI { a, i, k }),
-            Cmp::Imm(a, i, _) => self.emit(Op::GeI { a, i, k }),
+            Cmp::Rk(a, b, BinOp::Eq) => self.emit(Op::Eq { a, b, k })?,
+            Cmp::Rk(a, b, BinOp::Ne) => self.emit(Op::Eq { a, b, k: !k })?,
+            Cmp::Rk(a, b, BinOp::Lt) => self.emit(Op::Lt { a, b, k })?,
+            Cmp::Rk(a, b, _) => self.emit(Op::Le { a, b, k })?,
+            Cmp::Imm(a, i, BinOp::Eq) => self.emit(Op::EqI { a, i, k })?,
+            Cmp::Imm(a, i, BinOp::Ne) => self.emit(Op::EqI { a, i, k: !k })?,
+            Cmp::Imm(a, i, BinOp::Lt) => self.emit(Op::LtI { a, i, k })?,
+            Cmp::Imm(a, i, BinOp::Le) => self.emit(Op::LeI { a, i, k })?,
+            Cmp::Imm(a, i, BinOp::Gt) => self.emit(Op::GtI { a, i, k })?,
+            Cmp::Imm(a, i, _) => self.emit(Op::GeI { a, i, k })?,
         };
+        Ok(())
     }
 
     // ---- conditions: jump lists ----
@@ -1812,7 +1991,7 @@ impl Compiler<'_> {
     /// aimed at it past it (`finish`), and its line would not be reported
     /// to a line hook; without the label, a `nil` after it would be merged
     /// into one before (`local a if true then local b end` loads two).
-    fn jump_if_exp(&mut self, exp: Exp, when: bool) -> R<Exp> {
+    fn jump_if_exp(&mut self, exp: Exp<'a>, when: bool) -> R<Exp<'a>> {
         let mut exp = self.discharge(exp)?;
         let jump = match exp.e {
             E::Jmp(pc) => {
@@ -1830,13 +2009,13 @@ impl Compiler<'_> {
                     a: NO_REG,
                     b: r,
                     k: when,
-                });
-                self.pending_jump()
+                })?;
+                self.pending_jump()?
             }
             E::Not(r, _) => {
                 self.free_reg(r);
-                self.emit(Op::Test { a: r, k: !when });
-                self.pending_jump()
+                self.emit(Op::Test { a: r, k: !when })?;
+                self.pending_jump()?
             }
             E::Local(r) | E::Reg(r) => {
                 self.free_reg(r);
@@ -1844,8 +2023,8 @@ impl Compiler<'_> {
                     a: NO_REG,
                     b: r,
                     k: when,
-                });
-                self.pending_jump()
+                })?;
+                self.pending_jump()?
             }
             // Loaded by `discharge`.
             E::Upval(_) | E::IndexUp { .. } | E::Index { .. } | E::Call(_) | E::Vararg(_) => {
@@ -1868,12 +2047,12 @@ impl Compiler<'_> {
     /// the right operand's code. A constant that does not decide gives no
     /// code, and the right operand is the value. The value of `and`/`or`
     /// has no name (`("x" or 1) >> 1` names no operand).
-    fn and_or_left(&mut self, left: Exp, is_and: bool) -> R<Exp> {
+    fn and_or_left(&mut self, left: Exp<'a>, is_and: bool) -> R<Exp<'a>> {
         self.jump_if_exp(Exp { info: None, ..left }, !is_and)
     }
 
     /// `left and right` (`or`), `left` as `and_or_left` left it.
-    fn and_or_right(&mut self, left: Exp, right: Exp, is_and: bool) -> R<Exp> {
+    fn and_or_right(&mut self, left: Exp<'a>, right: Exp<'a>, is_and: bool) -> R<Exp<'a>> {
         if is_constant(&left.e) && !left.has_jumps() {
             // `1 and x` is x, one value as any operand.
             return if is_multi(&right.e) {
@@ -1901,7 +2080,7 @@ impl Compiler<'_> {
     /// folds, a comparison turns round, a value waits as `E::Not`. The
     /// lists swap, and their jumps no longer carry the value they tested.
     /// No name: `not` raises no error to name its operand in.
-    fn negate(&mut self, exp: Exp, line: u32) -> R<Exp> {
+    fn negate(&mut self, exp: Exp<'a>, line: u32) -> R<Exp<'a>> {
         let Exp { e, t, f, .. } = self.discharge(exp)?;
         let e = match e {
             E::Nil | E::False => E::True,
@@ -1926,7 +2105,7 @@ impl Compiler<'_> {
     /// `left .. right`, `left` in its register (see `put_next`), at `line`,
     /// the `..`'s. A run of them is one `Concat`: when `right` is the one
     /// just made above `left`, it takes `left` in, and keeps its line.
-    fn concat_right(&mut self, left: Exp, right: Exp, line: u32) -> R<Exp> {
+    fn concat_right(&mut self, left: Exp<'a>, right: Exp<'a>, line: u32) -> R<Exp<'a>> {
         let linfo = left.info.clone();
         let base = match left.e {
             E::Reg(r) => r,
@@ -1944,7 +2123,7 @@ impl Compiler<'_> {
                 for n in f.names.iter_mut().rev().take_while(|n| n.pc == pc as u32) {
                     n.slot += 1;
                 }
-                self.name(pc, 1, &linfo);
+                self.name(pc, 1, &linfo)?;
             }
             _ => {
                 let saved = std::mem::replace(&mut self.line, line);
@@ -1952,10 +2131,10 @@ impl Compiler<'_> {
                     a: base,
                     b: base,
                     n: 2,
-                });
+                })?;
                 self.line = saved;
-                self.name(pc, 1, &linfo);
-                self.name(pc, 2, &rinfo);
+                self.name(pc, 1, &linfo)?;
+                self.name(pc, 2, &rinfo)?;
             }
         }
         self.f().free_reg = u32::from(base) + 1;
@@ -1964,7 +2143,7 @@ impl Compiler<'_> {
 
     /// `exp` as a value in a register if jumps or a `not` are still to
     /// make it: an operand of anything but `and`, `or` and `not`.
-    fn settle(&mut self, exp: Exp) -> R<Exp> {
+    fn settle(&mut self, exp: Exp<'a>) -> R<Exp<'a>> {
         if !exp.has_jumps() && !matches!(exp.e, E::Not(..)) {
             return Ok(exp);
         }
@@ -1973,7 +2152,7 @@ impl Compiler<'_> {
 
     /// Evaluates `exp` for its effects only: its jumps land where it
     /// ends, with no value to carry.
-    fn drop_value(&mut self, exp: Exp) -> R<()> {
+    fn drop_value(&mut self, exp: Exp<'a>) -> R<()> {
         let exp = self.discharge(exp)?;
         self.free_exp(&exp.e);
         let mut jumps = exp.t;
@@ -1989,7 +2168,7 @@ impl Compiler<'_> {
 }
 
 /// Folds arithmetic on two numerals when the result is certain now.
-fn fold(op: ArithOp, a: &E, b: &E) -> Option<E> {
+fn fold<'a>(op: ArithOp, a: &E<'a>, b: &E<'a>) -> Option<E<'a>> {
     use crate::number::*;
     let num = |e: &E| match e {
         E::Int(i) => Some(Value::Int(*i)),
@@ -2071,7 +2250,7 @@ fn is_constant(e: &E) -> bool {
 
 /// A compile-time constant where it is used: named as C Lua names a
 /// loaded constant in messages, a string by its value, others not at all.
-fn ctc_exp(k: E) -> Exp {
+fn ctc_exp<'a>(k: E<'a>) -> Exp<'a> {
     match &k {
         E::Str(s) => {
             let s = s.clone();
@@ -2095,9 +2274,7 @@ mod tests {
         ] {
             let mut heap = crate::heap::Heap::new();
             let guard = crate::stack::StackGuard::new();
-            assert!(
-                super::compile(src.as_bytes(), "t".into(), "t".into(), &mut heap, guard).is_ok()
-            );
+            assert!(super::compile(src.as_bytes(), "t".into(), "t", &mut heap, guard).is_ok());
         }
     }
 }
