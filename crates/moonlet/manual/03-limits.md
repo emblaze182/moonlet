@@ -1,6 +1,6 @@
 # Limits
 
-A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. Two cases are not mended yet: [unwinding a deep stack](#unwinding-a-deep-stack) can hold the program up after a limit was reached, and [table keys chosen to collide](#steps) can make steps slow.
+A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. One case is not mended yet: [unwinding a deep stack](#unwinding-a-deep-stack) can hold the program up after a limit was reached.
 
 ```rust
 use moonlet::{Error, Lua};
@@ -66,8 +66,6 @@ The collector is charged for its own work, including when a script asks for it w
 - **A host function's own work** counts only if the function charges it ([Writing a library](07-libraries.md)). A host function that blocks or loops is outside the limit.
 
 Steps are not time. To learn what a limit means on your machine, measure your own scripts. On the machine moonlet is developed on, two million steps of plain Lua took 10 to 60 ms. Arithmetic and calls are at the low end of that range; building tables and strings is at the high end. A wall-clock limit can be built on pausable calls ([Pausing](06-pausing.md)).
-
-One case is not mended yet: a script can choose numbers that all fall into one place of a table, and a lookup then takes thousands of times as long, though it costs one step as any other. With 32,768 such keys a million steps took 33 seconds (measured on 2026-12-20 on the same machine).
 
 ## Depth
 

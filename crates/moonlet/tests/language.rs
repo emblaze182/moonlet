@@ -41,6 +41,90 @@ fn integers_and_floats() {
 }
 
 #[test]
+fn numeric_keys_in_index_chains() {
+    let lua = Lua::new();
+    let lookup: moonlet::Function = lua
+        .load("return function(t, k) return t[k] end")
+        .eval()
+        .unwrap();
+    let direct: moonlet::Table = lua.load("return {hit = 42}").eval().unwrap();
+    let budget = (1..100)
+        .find(|&n| {
+            lua.set_step_limit(Some(n));
+            lookup.call::<i64>((&direct, "hit")).is_ok()
+        })
+        .unwrap();
+    lua.set_step_limit(None);
+    for depth in [2, 3, 5, 9, 10] {
+        for handler in [false, true] {
+            let t: moonlet::Table = lua
+                .load(
+                    r#"
+                    local depth, handler = ...
+                    local last = {42, 0, 42, [-17] = 42, hit = 42}
+                    last[2] = nil
+                    if handler then
+                        setmetatable(last, {__index = function(self, k)
+                            assert(self == last)
+                            return 99
+                        end})
+                    end
+                    local t = last
+                    for i = 2, depth do t = setmetatable({}, {__index = t}) end
+                    return t
+                    "#,
+                )
+                .call((depth, handler))
+                .unwrap();
+            for (name, keys, expected) in [
+                ("hit", [1, -17], Some(42)),
+                ("miss", [2, -18], handler.then_some(99)),
+            ] {
+                for key in keys {
+                    assert_eq!(lookup.call::<Option<i64>>((&t, key)).unwrap(), expected);
+                }
+                // Eight links cost a short string no more than a direct lookup.
+                lua.set_step_limit(Some(budget));
+                let result = lookup.call::<Option<i64>>((&t, name));
+                lua.set_step_limit(None);
+                if depth <= 9 && !(handler && name == "miss") {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    assert!(matches!(result, Err(moonlet::Error::StepLimit)));
+                    assert_eq!(lookup.call::<Option<i64>>((&t, name)).unwrap(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn numeric_keys_survive_growth_and_clearing_during_next() {
+    run(
+        "numeric keys",
+        r##"
+        local t, order = {}, {}
+        for i = 1, 1024 do
+            t[i << 54 | 5] = i
+            t[i + 0.5] = -i
+        end
+        for i = 1, 1024 do
+            assert(t[i << 54 | 5] == i and t[i + 0.5] == -i)
+        end
+        for k in next, t do order[#order + 1] = k end
+        assert(#order == 2048)
+        local k
+        for _, expected in ipairs(order) do
+            k = next(t, k)
+            assert(k == expected and t[k] ~= nil)
+            t[k] = nil
+        end
+        assert(next(t, k) == nil and next(t) == nil)
+    "##,
+    );
+}
+
+#[test]
 fn strings() {
     run(
         "strings",

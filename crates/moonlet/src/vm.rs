@@ -35,9 +35,8 @@ pub(crate) const WINDOW: usize = 256 + 16;
 pub(crate) const MIN_NATIVE_STACK: usize = 20;
 /// How long an `__index` or `__newindex` chain may be.
 const MAX_META_CHAIN: usize = 2000;
-/// How many `__index` tables the hot loop's index follows (an
-/// inheritance chain), costing no step; longer chains the slow path
-/// follows, and charges.
+/// Short strings can follow this many `__index` links without extra
+/// steps. Integers get one free link. Longer chains pay for every link.
 const FAST_INDEX_CHAIN: usize = 8;
 /// The bytes allocated between two steps of the collector.
 const STEP_BYTES: usize = 8 << 10;
@@ -3457,13 +3456,10 @@ impl Vm {
                         }
                     };
                 }
-                // `t[k]` for a table: its own field, or one through a chain
-                // of `__index` tables: one (the object pattern) straight,
-                // more (inheritance) in a loop, up to `FAST_INDEX_CHAIN`.
-                // `None` when it needs more (a function `__index`, a longer
-                // chain, a key `get_hot` does not take). Only the rare
-                // levels are a loop: around the first, the compiler would
-                // hash the key ahead, for the tables up the chain.
+                // Try short strings and integers in the first two tables.
+                // Only short strings continue in the loop. Including integers
+                // there makes the compiler hash them before the array check.
+                // None leaves the whole lookup to the slow path.
                 macro_rules! index_fast {
                     ($tr:expr, $k:expr) => {{
                         let tables = &self.heap.tables;
@@ -3499,7 +3495,7 @@ impl Vm {
                                                     }
                                                     let owner = tables.get(ht.idx, ht.generation);
                                                     match (
-                                                        owner.get_hot($k, self.heap.seed),
+                                                        owner.get_field($k, self.heap.seed),
                                                         owner.meta,
                                                     ) {
                                                         (Some(Value::Nil), Some(m)) => {

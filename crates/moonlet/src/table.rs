@@ -138,10 +138,24 @@ fn normalize(key: Value) -> Value {
     key
 }
 
+const K: u64 = 0x9E37_79B9_7F4A_7C15;
+
 #[inline]
 fn mix(x: u64) -> u64 {
-    let x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let x = x.wrapping_mul(K);
     x ^ (x >> 31)
+}
+
+/// A script can choose both halves of a number. Multiply them after
+/// seeding so changes in either half affect the product. Fold its high
+/// bits back in and keep the key too, since swapping factors preserves
+/// their product. Take the top bits of the final multiply for the bucket.
+#[inline(always)]
+fn number_hash(x: u64, seed: u64) -> u64 {
+    let x = x ^ seed;
+    let product = u64::from(x as u32) * (x >> 32);
+    let folded = product ^ (product >> 32) ^ x;
+    folded.wrapping_mul(K) >> 32
 }
 
 /// The hash of a short string: interned, so its arena slot names it.
@@ -195,8 +209,8 @@ impl Table {
     /// interpreter's fast path leaves those keys to the slow path.
     fn hash(&self, key: Value, strings: Option<&Arena<LuaStr>>, seed: u64) -> Option<u64> {
         Some(match key {
-            Value::Int(i) => mix(i as u64 ^ seed),
-            Value::Float(f) => mix(f.to_bits() ^ seed ^ 1),
+            Value::Int(i) => number_hash(i as u64, seed),
+            Value::Float(f) => number_hash(f.to_bits(), seed ^ 1),
             Value::Bool(b) => mix(u64::from(b) ^ seed ^ 2),
             Value::Str(s) => {
                 if s.is_long() {
@@ -292,7 +306,7 @@ impl Table {
     #[inline(always)]
     fn find_int(&self, i: i64, seed: u64) -> Option<usize> {
         let mask = self.nodes.len().checked_sub(1)?;
-        self.walk(mix(i as u64 ^ seed) as usize & mask, |n| {
+        self.walk(number_hash(i as u64, seed) as usize & mask, |n| {
             n.tag == K_INT && n.key == i as u64
         })
     }
@@ -362,21 +376,27 @@ impl Table {
         true
     }
 
-    /// `t[key]` for the interpreter's fast path, with no call: a short
-    /// string key, an integer key (in either part). None for any other,
-    /// which `get` does (a long string's bytes the slow path also reads
-    /// and charges).
+    /// Short strings and integers in the first two tables of `t[key]`.
     #[inline(always)]
     pub(crate) fn get_hot(&self, key: Value, seed: u64) -> Option<Value> {
         match key {
             Value::Str(s) if !s.is_long() => Some(self.get_short(s, seed)),
-            Value::Int(i) if i >= 1 && (i as u64) <= self.arr.len() as u64 => {
-                Some(self.arr[(i - 1) as usize])
+            Value::Int(i) if (i as u64).wrapping_sub(1) < self.arr.len() as u64 => {
+                Some(self.arr[(i as u64).wrapping_sub(1) as usize])
             }
             Value::Int(i) => Some(match self.find_int(i, seed) {
                 Some(j) => self.nodes[j].val,
                 None => Value::Nil,
             }),
+            _ => None,
+        }
+    }
+
+    /// Keep integer hashing out of the loop over further `__index` tables.
+    #[inline(always)]
+    pub(crate) fn get_field(&self, key: Value, seed: u64) -> Option<Value> {
+        match key {
+            Value::Str(s) if !s.is_long() => Some(self.get_short(s, seed)),
             _ => None,
         }
     }
@@ -1017,6 +1037,39 @@ mod tests {
 
     fn len(heap: &Heap, t: TableRef) -> i64 {
         heap.table(t).len(&heap.strings, heap.seed)
+    }
+
+    /// At half load a drawn key shares its bucket with 0.25 earlier keys
+    /// on average. Check each shape separately for every seed.
+    #[test]
+    fn number_buckets_spread_for_each_seed() {
+        const N: usize = 1024;
+        let (heap, t) = setup();
+        let table = heap.table(t);
+        let mut seed = 0x37b4_18fa_cade_42d1u64;
+        for _ in 0..64 {
+            for shape in 0..=57 {
+                let mut buckets = [0u16; 2 * N];
+                let mut pairs = 0;
+                for i in 0..N {
+                    let key = match shape {
+                        55 => Value::Float(i as f64 + 0.5),
+                        56 => Value::Float(-(i as f64) - 0.25),
+                        57 => Value::Float(1.0 / (i as f64 + 2.0)),
+                        // Slide ten varying bits across the whole word.
+                        shift => Value::Int((i as i64) << shift),
+                    };
+                    let at = table.hash(key, None, seed).unwrap() as usize % buckets.len();
+                    pairs += usize::from(buckets[at]);
+                    buckets[at] += 1;
+                }
+                assert!(
+                    pairs <= N / 2,
+                    "seed {seed:x}, shape {shape}: {pairs} pairs"
+                );
+            }
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        }
     }
 
     #[test]
