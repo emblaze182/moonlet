@@ -15,6 +15,7 @@ pub(crate) type HostFn = dyn Fn(&Lua, MultiValue) -> Result<MultiValue>;
 
 pub(crate) struct Inner {
     pub vm: RefCell<Vm>,
+    globals: Table,
     /// Root slots of dropped handles, to free at the next chance.
     pub released: RefCell<Vec<u32>>,
     /// Bytes of buffers dropped while the state was in use, to stop
@@ -397,11 +398,12 @@ impl PartialEq<&str> for String {
     }
 }
 
-/// A root slot: keeps a table or function alive while the host holds it.
+/// Keeps an object alive while the host holds it.
 pub(crate) struct Root {
     lua: Weak<Inner>,
+    /// Globals are marked directly and need no slot (u32::MAX).
     slot: u32,
-    /// The object in the slot: alive while the root is, so no other
+    /// The object: alive while the root is, so no other
     /// object has its reference meanwhile.
     obj: V,
 }
@@ -722,6 +724,14 @@ impl Inner {
 }
 
 impl Vm {
+    #[inline]
+    fn root_bytes(&self) -> usize {
+        if self.free_roots.is_empty() && self.roots.len() == self.roots.capacity() {
+            return ROOT_BYTES + self.roots.len().max(4) * size_of::<Option<V>>();
+        }
+        ROOT_BYTES
+    }
+
     /// A callback dropped during a sweep cannot borrow the VM. Its
     /// handles were roots of this cycle, so their objects need another.
     pub(crate) fn release_dropped(&mut self) -> bool {
@@ -819,10 +829,7 @@ impl Lua {
         let mut vm = self.inner.vm()?;
         vm.check_gc();
         let v = with_room(&mut vm, |vm| {
-            let mut need = ROOT_BYTES;
-            if vm.free_roots.is_empty() && vm.roots.len() == vm.roots.capacity() {
-                need += vm.roots.len().max(4) * size_of::<Option<V>>();
-            }
+            let need = vm.root_bytes();
             vm.heap.mem.charge(need)?;
             let result = make(vm);
             vm.heap.mem.release(need);
@@ -853,24 +860,39 @@ impl Lua {
         })
     }
 
+    fn existing_root(&self, vm: &mut Vm, v: V, keep: V) -> Result<Rc<Root>> {
+        if vm.root_bytes() > vm.heap.mem.limit.saturating_sub(vm.heap.mem.total()) {
+            // The value may have just been compiled or read from a weak table.
+            let roots = vm.keep_values(|out| out.extend([v, keep]));
+            let result = collect_for_host(vm);
+            vm.registry.truncate(roots);
+            result?;
+            if vm.root_bytes() > vm.heap.mem.limit.saturating_sub(vm.heap.mem.total()) {
+                return Err(memory_error());
+            }
+        }
+        Ok(self.root(vm, v))
+    }
+
     /// The host's view of an engine value.
-    pub(crate) fn host_value(&self, vm: &mut Vm, v: V) -> Value {
-        match v {
+    #[inline(always)]
+    fn host_value(&self, vm: &mut Vm, v: V, keep: V) -> Result<Value> {
+        Ok(match v {
             V::Nil => Value::Nil,
             V::Bool(b) => Value::Boolean(b),
             V::Int(i) => Value::Integer(i),
             V::Float(f) => Value::Number(f),
             V::Str(s) => Value::String(String::of(s.idx, vm.heap.str(s))),
             V::Table(_) => Value::Table(Table {
-                root: self.root(vm, v),
+                root: self.existing_root(vm, v, keep)?,
             }),
             V::Closure(_) | V::Native(_) => Value::Function(Function {
-                root: self.root(vm, v),
+                root: self.existing_root(vm, v, keep)?,
             }),
             V::Thread(_) => Value::Thread(Thread {
-                root: self.root(vm, v),
+                root: self.existing_root(vm, v, keep)?,
             }),
-        }
+        })
     }
 
     #[inline]
@@ -879,7 +901,7 @@ impl Lua {
             return Err(Error::StateUnavailable("a value of another Lua state"));
         }
         // Only the last owner's drop can release this slot.
-        debug_assert!(vm.roots[root.slot as usize].is_some());
+        debug_assert!(root.slot == u32::MAX || vm.roots[root.slot as usize].is_some());
         Ok(root.obj)
     }
 
@@ -971,10 +993,18 @@ impl Lua {
     pub fn new_with(libs: StdLib, _options: LuaOptions) -> Result<Lua> {
         let mut vm = Vm::new().map_err(|_| memory_error())?;
         crate::stdlib::open(&mut vm, libs).map_err(|e| to_error(&mut vm, e))?;
+        vm.heap.mem.charge(ROOT_BYTES).map_err(|_| memory_error())?;
         Ok(Lua {
             inner: Rc::new_cyclic(|host| {
                 vm.host = host.clone();
                 Inner {
+                    globals: Table {
+                        root: Rc::new(Root {
+                            lua: host.clone(),
+                            slot: u32::MAX,
+                            obj: V::Table(vm.globals),
+                        }),
+                    },
                     vm: RefCell::new(vm),
                     released: RefCell::new(Vec::new()),
                     freed: Cell::new(0),
@@ -1007,30 +1037,13 @@ impl Lua {
             }
         };
         Ok(Table {
-            root: self.root(&mut vm, V::Table(t)),
+            root: self.existing_root(&mut vm, V::Table(t), V::Nil)?,
         })
     }
 
     /// The table of global variables.
     pub fn globals(&self) -> Table {
-        let mut vm = match self.inner.vm() {
-            Ok(vm) => vm,
-            Err(_) => {
-                // Busy only during one of its own operations, which never
-                // calls back here; give a handle that resolves to nothing.
-                return Table {
-                    root: Rc::new(Root {
-                        lua: Weak::new(),
-                        slot: u32::MAX,
-                        obj: V::Nil,
-                    }),
-                };
-            }
-        };
-        let g = V::Table(vm.globals);
-        Table {
-            root: self.root(&mut vm, g),
-        }
+        self.inner.globals.clone()
     }
 
     /// A string with these bytes.
@@ -1397,12 +1410,12 @@ impl Lua {
             Err(e) => return Err(to_error(&mut vm, e)),
         };
         loop {
-            if let Some((pending, host_fn, args)) = vm.take_pending() {
+            if let Some((pending, host_fn)) = vm.take_pending() {
                 let native = pending.native;
-                let public: Vec<Value> =
-                    args.iter().map(|v| self.host_value(&mut vm, *v)).collect();
+                let first = pending.func + 1;
+                let args = self.host_values(&mut vm, first, first + pending.nargs);
                 drop(vm);
-                let outcome = host_fn(self, MultiValue(public));
+                let outcome = args.and_then(|args| host_fn(self, args));
                 vm = self.inner.vm()?;
                 let outcome = match outcome {
                     Ok(results) => {
@@ -1449,13 +1462,18 @@ impl Lua {
             }
         }
         let top = vm.top.max(func);
-        let values: Vec<V> = vm.stack[func..top].to_vec();
+        let out = self.host_values(&mut vm, func, top);
         vm.end_call();
-        let out = values
-            .into_iter()
-            .map(|v| self.host_value(&mut vm, v))
-            .collect();
-        Ok(MultiValue(out))
+        out
+    }
+
+    /// Keep every slot live until the last handle has been made.
+    fn host_values(&self, vm: &mut Vm, first: usize, end: usize) -> Result<MultiValue> {
+        let mut values = Vec::with_capacity(end - first);
+        for i in first..end {
+            values.push(self.host_value(vm, vm.stack[i], V::Nil)?);
+        }
+        Ok(MultiValue(values))
     }
 }
 
@@ -1574,7 +1592,7 @@ impl Chunk<'_> {
                 crate::stdlib::LoadError::Memory => memory_error(),
             })?;
         Ok(Function {
-            root: self.lua.root(&mut vm, f),
+            root: self.lua.existing_root(&mut vm, f, V::Nil)?,
         })
     }
 
@@ -1785,7 +1803,7 @@ impl Table {
             match (t, vm.metatable(t)) {
                 (V::Table(tr), None) => {
                     let v = vm.raw_get(tr, k);
-                    Some(lua.host_value(&mut vm, v))
+                    Some(lua.host_value(&mut vm, v, V::Nil)?)
                 }
                 _ => None,
             }
@@ -1839,7 +1857,7 @@ impl Table {
                 return Err(Error::runtime("not a table"));
             };
             let v = vm.raw_get(tr, k);
-            lua.host_value(&mut vm, v)
+            lua.host_value(&mut vm, v, V::Nil)?
         };
         R::from_lua(v, &lua)
     }
@@ -1865,8 +1883,11 @@ impl Table {
         let V::Table(t) = lua.rooted(&vm, &self.root)? else {
             return Err(Error::runtime("not a table"));
         };
-        Ok(vm.heap.table(t).meta.map(|m| Table {
-            root: lua.root(&mut vm, V::Table(m)),
+        let Some(m) = vm.heap.table(t).meta else {
+            return Ok(None);
+        };
+        Ok(Some(Table {
+            root: lua.existing_root(&mut vm, V::Table(m), V::Nil)?,
         }))
     }
 
@@ -2002,7 +2023,7 @@ impl<K: FromLua, W: FromLua> Iterator for TablePairs<K, W> {
         };
         let step = (|| -> Result<Option<(Value, Value)>> {
             let mut vm = lua.inner.vm()?;
-            let V::Table(tr) = lua.rooted(&vm, &self.table.root)? else {
+            let V::Table(tr) = self.table.root.obj else {
                 return Err(Error::runtime("not a table"));
             };
             let k = match &self.key {
@@ -2016,10 +2037,11 @@ impl<K: FromLua, W: FromLua> Iterator for TablePairs<K, W> {
             match found {
                 None => Err(Error::runtime("invalid key to 'next'")),
                 Some(None) => Ok(None),
-                Some(Some((k, v))) => Ok(Some((
-                    lua.host_value(&mut vm, k),
-                    lua.host_value(&mut vm, v),
-                ))),
+                Some(Some((k, v))) => {
+                    // A weak value must survive a collection for the key.
+                    let key = lua.host_value(&mut vm, k, v)?;
+                    Ok(Some((key, lua.host_value(&mut vm, v, V::Nil)?)))
+                }
             }
         })();
         match step {
@@ -2118,7 +2140,7 @@ impl Lua {
             }
         };
         Ok(Function {
-            root: self.root(&mut vm, v),
+            root: self.existing_root(&mut vm, v, V::Nil)?,
         })
     }
 
@@ -2139,7 +2161,7 @@ impl Lua {
         if let Some(v) = cached {
             let mut vm = self.inner.vm()?;
             return Ok(Function {
-                root: self.root(&mut vm, v),
+                root: self.existing_root(&mut vm, v, V::Nil)?,
             });
         }
         let f: Function = self.load(source).set_name("=helper").eval()?;

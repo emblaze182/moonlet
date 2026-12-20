@@ -3228,8 +3228,8 @@ const TIGHT: &[Tight] = &[
             end",
     },
     Tight {
-        what: "a coroutine's error finds no room in its resumer",
-        right: "false not enough memory",
+        what: "a coroutine's error comes back whole into a resumer with no room to spare",
+        right: "true false",
         room: 0,
         ns: 250..252,
         script: "local function g()
@@ -3242,8 +3242,8 @@ const TIGHT: &[Tight] = &[
             end",
     },
     Tight {
-        what: "a closed coroutine's error finds no room in its resumer",
-        right: "false not enough memory 1",
+        what: "a closed coroutine's error comes back whole into a resumer with no room to spare",
+        right: "false mine 1",
         room: 0,
         ns: 250..252,
         script: "local filling = setmetatable({}, {__close = function()
@@ -3259,7 +3259,7 @@ const TIGHT: &[Tight] = &[
             return function(n)
                 local ok, e = pcall(down, n, g)
                 loose()
-                return tostring(ok) .. ' ' .. tostring(e) .. ' ' .. closed
+                return tostring(ok) .. ' ' .. (tostring(e):gsub('^.-:%d+: ', '')) .. ' ' .. closed
             end",
     },
     Tight {
@@ -3618,6 +3618,153 @@ fn host_stack_floor_stays_on_its_thread() {
     assert_eq!(seen, 1);
 }
 
+/// What `f()`, the function `script` returns, gives at every limit from
+/// what the state holds at `mark()` to 16 KB above it, 64 bytes apart,
+/// with the collector stopped and running: each result, and how often.
+/// `mark()` collects first, so no garbage is left to make room, and the
+/// threads that wait give back the stack they do not use. `loose()` lifts
+/// the limit. `down(n, g)` calls `g` from `n` calls deep, where a stack
+/// that grows again takes more than a coroutine's frame gives back.
+/// `NAMES` in the script stands for `a1, ..., a40`.
+fn at_every_limit(script: &str) -> std::collections::BTreeMap<String, usize> {
+    let names: Vec<String> = (1..=40).map(|i| format!("a{i}")).collect();
+    let script = format!(
+        "local function down(n, g) if n == 0 then return g() end return (down(n - 1, g)) end\n{}",
+        script.replace("NAMES", &names.join(", "))
+    );
+    let mut seen = std::collections::BTreeMap::new();
+    for stopped in [true, false] {
+        for room in (0..16 << 10).step_by(64) {
+            let got = std::panic::catch_unwind(|| {
+                let lua = Lua::new();
+                if stopped {
+                    lua.load("collectgarbage('stop')").exec().unwrap();
+                }
+                let mark = lua.create_function(move |lua, ()| {
+                    lua.gc_collect()?;
+                    lua.set_memory_limit(lua.used_memory() + room)
+                });
+                lua.globals().set("mark", mark.unwrap()).unwrap();
+                let loose = lua.create_function(|lua, ()| lua.set_memory_limit(0));
+                lua.globals().set("loose", loose.unwrap()).unwrap();
+                lua.set_step_limit(Some(2_000_000));
+                let f: Function = lua.load(&script).eval().unwrap();
+                match f.call::<String>(()) {
+                    Ok(s) => s,
+                    Err(e) => format!("error: {e}"),
+                }
+            });
+            let got = got.unwrap_or_else(|_| "panic".to_string());
+            *seen.entry(got).or_insert(0) += 1;
+        }
+    }
+    seen
+}
+
+/// Memory runs out on the way back into a thread that waited while a
+/// collection gave back its stack: each script's `f()` gives these
+/// results, and only these.
+const COMING_BACK: &[(&str, &str, &[&str])] = &[
+    (
+        "an error comes back through a wrap function into pcall",
+        "local co = coroutine.wrap(function()
+             mark()
+             local t = {} for i = 1, 20 do t[i] = {} end
+             return 'ran'
+         end)
+         return function()
+             return (down(200, function()
+                 local ok, e = pcall(co)
+                 loose()
+                 return tostring(ok) .. ' ' .. tostring(e)
+             end))
+         end",
+        &["false not enough memory", "true ran"],
+    ),
+    (
+        "an error comes back into a pcall that wants five results",
+        "local co = coroutine.wrap(function()
+             mark()
+             local t = {} for i = 1, 20 do t[i] = {} end
+             return 'ran'
+         end)
+         return function()
+             return (down(200, function()
+                 local a, b, c, d, e = pcall(co)
+                 loose()
+                 return tostring(a) .. ' ' .. tostring(b) .. ' ' .. tostring(e)
+             end))
+         end",
+        &["false not enough memory nil", "true ran nil"],
+    ),
+    (
+        "an error comes back into resume",
+        "local co = coroutine.create(function()
+             mark()
+             local t = {} for i = 1, 20 do t[i] = {} end
+             return 'ran'
+         end)
+         return function()
+             return (down(200, function()
+                 local ok, e = coroutine.resume(co)
+                 loose()
+                 return tostring(ok) .. ' ' .. tostring(e)
+             end))
+         end",
+        &["false not enough memory", "true ran"],
+    ),
+    (
+        "a coroutine resumed in its own pcall",
+        "local co = coroutine.wrap(function()
+             local NAMES = pcall(coroutine.yield)
+             return a1
+         end)
+         co()
+         return function()
+             mark()
+             local ok, e = pcall(co)
+             loose()
+             return tostring(ok) .. ' ' .. tostring(e)
+         end",
+        &["false not enough memory", "true true"],
+    ),
+];
+
+#[test]
+fn an_error_coming_back_into_a_thread_finds_its_room() {
+    let wrong: Vec<String> = COMING_BACK
+        .iter()
+        .filter_map(|(what, script, right)| {
+            let seen = at_every_limit(script);
+            let got: Vec<&str> = seen.keys().map(String::as_str).collect();
+            (got != *right).then(|| format!("{what}: {seen:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_coroutine_refused_its_room_waits_to_be_resumed_again() {
+    let seen = at_every_limit(
+        "local co = coroutine.create(function() local ok = pcall(coroutine.yield) return ok end)
+         coroutine.resume(co)
+         return function()
+             mark()
+             local ok, e = coroutine.resume(co)
+             loose()
+             if ok then return 'ran ' .. tostring(e) end
+             local again, r = coroutine.resume(co)
+             return 'refused: ' .. tostring(e) .. ', then ' .. tostring(again) .. ' ' .. tostring(r)
+         end",
+    );
+    let got: Vec<&str> = seen.keys().map(String::as_str).collect();
+    assert_eq!(
+        got,
+        ["ran true", "refused: not enough memory, then true true"],
+        "{seen:?}"
+    );
+}
+
 #[test]
 fn impossible_capacities_are_memory_errors() {
     let lua = Lua::new();
@@ -3921,4 +4068,54 @@ fn marking_host_functions_stays_within_the_limit() {
         "{} excess bytes",
         lua.used_memory() - limit
     );
+}
+
+#[test]
+fn existing_handles_obey_the_limit() {
+    let lua = Lua::new();
+    let globals = lua.globals();
+    lua.load("t = {}").exec().unwrap();
+    lua.gc_collect().unwrap();
+    let limit = lua.used_memory() + 4096;
+    lua.set_memory_limit(limit).unwrap();
+    let kept: moonlet::Result<Vec<Table>> = (0..512).map(|_| globals.get("t")).collect();
+    assert!(matches!(kept, Err(Error::MemoryError(_))));
+}
+
+#[test]
+fn retained_arguments_raise_memory_errors_in_lua() {
+    let lua = Lua::new();
+    let kept = RefCell::new(Vec::new());
+    let keep = lua
+        .create_function(move |_, t: Table| {
+            kept.borrow_mut().push(t);
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("keep", keep).unwrap();
+    let f: Function = lua
+        .load("return function() local t = {} for i = 1, 2000 do keep(t) end end")
+        .eval()
+        .unwrap();
+    lua.gc_collect().unwrap();
+    lua.set_memory_limit(lua.used_memory() + 16384).unwrap();
+    assert!(matches!(f.call::<()>(()), Err(Error::MemoryError(_))));
+}
+
+#[test]
+fn globals_share_one_handle_and_do_not_keep_the_state_alive() {
+    let lua = Lua::new();
+    let before = lua.used_memory();
+    lua.set_memory_limit(before).unwrap();
+    let kept: Vec<_> = (0..1000).map(|_| lua.globals()).collect();
+    assert_eq!(lua.used_memory(), before);
+    lua.set_memory_limit(0).unwrap();
+    kept[0].set("answer", 42).unwrap();
+    lua.close().unwrap();
+    assert_eq!(lua.globals().get::<i64>("answer").unwrap(), 42);
+    drop(lua);
+    assert!(matches!(
+        kept[0].get::<i64>("answer"),
+        Err(Error::StateUnavailable(_))
+    ));
 }

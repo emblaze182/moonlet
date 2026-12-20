@@ -67,6 +67,8 @@ pub(crate) struct Info {
     /// Where its state is in `Vm::saved` (empty while it runs). Its own
     /// for good: an id used again keeps it.
     pub home: u32,
+    /// End of the Lua window to restore after a collection.
+    pub restore: u32,
 }
 
 impl Vm {
@@ -104,7 +106,10 @@ impl Vm {
         std::mem::swap(&mut self.concat_pending, &mut next.concat_pending);
         std::mem::swap(&mut self.hook, &mut next.hook);
         self.info[me].home = there;
-        self.info[id as usize].home = here;
+        let info = &mut self.info[id as usize];
+        info.home = here;
+        info.status = Status::Running;
+        info.restore = 0;
         self.current = id;
     }
 
@@ -160,6 +165,7 @@ impl Vm {
                     object: None,
                     error: None,
                     closing: None,
+                    restore: 0,
                     home: self.saved.len() as u32,
                 });
                 self.saved.push(Saved::default());
@@ -206,6 +212,7 @@ impl Vm {
         }
         let info = &mut self.info[id as usize];
         info.status = Status::Fresh;
+        info.restore = (2 + crate::vm::WINDOW) as u32;
         info.object = Some(object);
         info.error = None;
         info.closing = None;
@@ -261,6 +268,10 @@ impl Vm {
     /// frame. `Some`: the coroutine runs now (how its first call went, or
     /// its `yield` returned). `None`: it could not, and the results are in
     /// place as `false, message`.
+    /// A trimmed coroutine gets its room back before the switch, as the
+    /// resumer's own allocation (`room_back`): short of memory, `resume`
+    /// returns `false` and the memory error (a `wrap` function raises it),
+    /// and the coroutine waits as it was, nothing in it having run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn do_resume(
         &mut self,
@@ -282,49 +293,67 @@ impl Vm {
                 return Err(self.rt_msg(msg));
             }
             let m = self.new_string(msg.as_bytes())?;
-            self.ensure_stack(func + 3)?;
-            self.stack[func + 1] = Value::Bool(false);
-            self.stack[func + 2] = m;
-            return Ok(match self.native_return(func, func + 1, 2, nres, ret)? {
-                crate::vm::Called::Done => None,
-                c => Some(c),
-            });
+            return self.refuse(func, m, nres, ret);
         }
         let id = self.heap.thread(co).id;
+        // Pushing the continuation can itself collect and trim the target.
         let then = if wrap { Cont::Wrap } else { Cont::Resume };
         self.push_resumer(func, nres, ret, then)?;
-        let me = self.current;
-        let fresh = self.info[id as usize].status == Status::Fresh;
-        let paused = self.info[id as usize].status == Status::Paused;
-        self.switch_to(id);
-        self.info[id as usize].status = Status::Running;
-        if fresh {
-            // The first resume calls its function with the arguments: the
-            // stack grows once, to what a Lua function's frame takes.
-            self.ensure_stack(2 + (n + crate::vm::MIN_NATIVE_STACK).max(crate::vm::WINDOW))?;
-            self.take_values(me, base, n, 2);
-            self.top = 2 + n;
-            return Ok(Some(self.call_requested(1)?));
-        }
-        // A library function waiting on top, after a `yield` or where a
-        // slice ended, gets back the room it had: the collector trims the
-        // stack of a thread that is not running to what its frames hold.
-        let at = match self.frames.last() {
-            Some(Frame {
-                kind: Kind::Cont { at },
-                ..
-            }) => *at as usize,
+        let info = &self.info[id as usize];
+        let fresh = info.status == Status::Fresh;
+        let paused = info.status == Status::Paused;
+        let home = info.home as usize;
+        let s = &self.saved[home];
+        let at = match s.frames.last().map(|f| &f.kind) {
+            Some(Kind::Cont { at }) => *at as usize,
+            _ if fresh => 2,
             _ => 0,
         };
-        self.ensure_stack(at + n + crate::vm::MIN_NATIVE_STACK)?;
+        let need = (at + n + crate::vm::MIN_NATIVE_STACK).max(info.restore as usize);
+        if need > s.stack.len()
+            && let Err(e) = self.room_back(id, need, base + n)
+        {
+            self.frames.pop();
+            self.conts.pop();
+            self.resume_chain.pop();
+            self.info[self.current as usize].status = Status::Running;
+            if wrap {
+                return Err(e);
+            }
+            let m = self.memory_value();
+            return self.refuse(func, m, nres, ret);
+        }
+        let me = self.current;
+        self.switch_to(id);
         if paused {
             // It goes on where its slice ended; nothing to deliver.
             return Ok(Some(crate::vm::Called::Lua));
         }
-        // Later ones return the arguments from its `yield`.
+
         self.take_values(me, base, n, at);
         self.top = at + n;
+        if fresh {
+            return Ok(Some(self.call_requested(1)?));
+        }
         Ok(Some(self.finish_switch()?))
+    }
+
+    /// `resume` at `func` returns `false, message`: the coroutine was not
+    /// resumed.
+    fn refuse(
+        &mut self,
+        func: usize,
+        message: Value,
+        nres: i32,
+        ret: Ret,
+    ) -> Result<Option<crate::vm::Called>, RtError> {
+        self.ensure_stack(func + 3)?;
+        self.stack[func + 1] = Value::Bool(false);
+        self.stack[func + 2] = message;
+        Ok(match self.native_return(func, func + 1, 2, nres, ret)? {
+            crate::vm::Called::Done => None,
+            c => Some(c),
+        })
     }
 
     /// Copies `n` values from `base` on the stack of thread `from`, which
@@ -407,7 +436,6 @@ impl Vm {
             return Err(RtError::msg("moonlet: no thread to return to".into()));
         };
         self.switch_to(resumer);
-        self.info[resumer as usize].status = Status::Running;
         Ok(match self.frames.last() {
             Some(Frame {
                 kind: Kind::Cont { at },
@@ -663,9 +691,14 @@ impl Vm {
     /// that waits gives back the stack and frame space it does not use,
     /// the register window of its innermost Lua function above all, and
     /// the room its innermost frame keeps for work. The running one keeps
-    /// its own (`Vm::shrink`); a waiting one's grows back when it runs
-    /// again, as the values it is given are put in place (`do_resume`,
-    /// `room_for_results`) and as its Lua frame is entered.
+    /// its own (`Vm::shrink`). A coroutine gets its room back before it is
+    /// resumed (`room_back`); a resumer as the values it is given are put
+    /// in place (`room_for_results`) and as its Lua frame is entered.
+    /// An error coming back into a resumer finds its room; nothing is
+    /// grown on that way. So a thread that waits for the coroutine it
+    /// resumed keeps the room that way needs: memory
+    /// short there would raise an error past the `pcall` meant to catch
+    /// the first, or leave it no room for its values.
     /// Only the threads marking reached: the others are freed by the
     /// sweep that follows.
     pub(crate) fn shrink_waiting(&mut self) {
@@ -685,21 +718,47 @@ impl Vm {
             // An error can unwind straight to a catcher below the waiting
             // call. Keep its pair and every fixed result window, including
             // nil padding, without making the spare slots GC roots.
+            let resumer = info.status == Status::Normal;
             let mut returns = s.top;
+            if resumer {
+                let at = match s.frames.last().map(|f| &f.kind) {
+                    Some(Kind::Cont { at }) => *at as usize,
+                    _ => s.top,
+                };
+                returns = returns.max(at + 2 + crate::vm::MIN_NATIVE_STACK);
+            }
+            let mut window = 0;
             let mut conts = s.conts.iter();
-            for frame in &s.frames {
+            for (i, frame) in s.frames.iter().enumerate() {
                 returns = returns.max(frame.func + frame.nres.max(0) as usize);
-                if matches!(frame.kind, Kind::Cont { .. })
-                    && matches!(
-                        conts.next(),
-                        Some(
-                            Cont::Pcall
-                                | Cont::Xpcall { .. }
-                                | Cont::Lib(crate::stdlib::LibCont::Load(_))
-                        )
-                    )
-                {
-                    returns = returns.max(frame.base + 2);
+                if matches!(frame.kind, Kind::Lua { .. }) {
+                    window = frame.base + crate::vm::WINDOW;
+                    continue;
+                }
+                if !matches!(frame.kind, Kind::Cont { .. }) {
+                    continue;
+                }
+                match conts.next() {
+                    Some(
+                        Cont::Pcall
+                        | Cont::Xpcall { .. }
+                        | Cont::Lib(crate::stdlib::LibCont::Load(_)),
+                    ) => {}
+                    Some(Cont::Resume) if resumer => {}
+                    _ => continue,
+                }
+                returns = returns.max(frame.base + 2);
+                if resumer && i > 0 {
+                    // A catch can return directly to its caller.
+                    let caller = &s.frames[i - 1];
+                    returns = returns.max(match caller.kind {
+                        Kind::Lua { .. } => window,
+                        Kind::Cont { at } => {
+                            (at as usize).max(caller.base) + crate::vm::MIN_NATIVE_STACK
+                        }
+                        Kind::Boundary => caller.base + crate::vm::MIN_NATIVE_STACK,
+                        Kind::CoBase => 2,
+                    });
                 }
             }
             let keep = match s.frames.split_last() {
@@ -731,6 +790,9 @@ impl Vm {
             let Some(s) = self.saved.get_mut(home) else {
                 continue;
             };
+            if matches!(info.status, Status::Suspended | Status::Paused) {
+                self.info[id].restore = window as u32;
+            }
             let before = s.stack_bytes();
             // Into a block of its own, and the old one freed whole: shrunk
             // in place, the old block's rest would be a hole too small for
@@ -750,6 +812,25 @@ impl Vm {
             let after = s.stack_bytes();
             self.heap.mem.release_thread(before - after);
         }
+    }
+
+    /// A coroutine the collector trimmed while it waited gets back, before
+    /// it runs, the room its frames had: its innermost Lua function's
+    /// window, which every return and every catch below it fits in. The
+    /// stack grows as the running one's does, swapped in for it meanwhile
+    /// (no collection comes in between: `or_collect` collects only after a
+    /// try, with the stacks back in place).
+    #[cold]
+    fn room_back(&mut self, id: u32, need: usize, end: usize) -> Result<(), RtError> {
+        self.or_collect(Some(end), move |vm| {
+            let info = &vm.info[id as usize];
+            let home = info.home as usize;
+            let need = need.max(info.restore as usize);
+            std::mem::swap(&mut vm.stack, &mut vm.saved[home].stack);
+            let grown = vm.ensure_stack(need);
+            std::mem::swap(&mut vm.stack, &mut vm.saved[home].stack);
+            grown
+        })
     }
 
     /// After a sweep: frees the threads whose objects were collected.
@@ -808,7 +889,6 @@ impl Vm {
             self.switch_to(id);
             let floor = self.frames.len();
             let info = &mut self.info[id as usize];
-            info.status = Status::Running;
             info.closing = Some(floor);
             info.error = None;
             return Err(if dead {

@@ -1954,7 +1954,7 @@ mod tests {
     #[test]
     fn small_root_lists_are_reused() {
         let lua = crate::Lua::new();
-        drop(lua.globals());
+        drop(lua.loaded().unwrap());
         assert!(lua.inner.vm.borrow().roots.capacity() > 0);
     }
 

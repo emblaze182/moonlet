@@ -12,7 +12,7 @@
 [Site](https://emblaze182.github.io/moonlet/) · [Get started](https://emblaze182.github.io/moonlet/manual/01-getting-started.html) · [Recipes](https://emblaze182.github.io/moonlet/recipes.html) · [API](https://emblaze182.github.io/moonlet/api/moonlet/) · [Will my scripts run?](https://emblaze182.github.io/moonlet/compatibility.html) · [Can I trust it?](https://emblaze182.github.io/moonlet/trust.html) · [Speed](https://emblaze182.github.io/moonlet/speed.html)
 
 - **Pure safe Rust.** `#![forbid(unsafe_code)]`, no C, no build script and no dependencies, so it builds wherever Rust's standard library does. CI tests it on 32-bit ARM too.
-- **Limits for scripts you do not trust.** You say how much memory a state may hold and how many steps a call may run. The engine holds scripts to both, and bounds how deep calls go. No panic is reachable from a script or from source text, and fuzzing checks it.
+- **Limits for scripts you do not trust.** You say how much memory a state may hold and how many steps a call may run. The engine holds scripts to both, with [two known exceptions](#what-it-promises), and bounds how deep calls go. No panic is reachable from a script or from source text, and fuzzing checks it.
 - **Calls that pause.** A call can run in slices, or wait for the host (an event, a reply), without threads or async.
 - **C Lua's results.** 24 of the 32 files of the official test suite pass; most of the others need `io`, binary chunks or the module system. Scripts and generated programs are compared with C Lua 5.4.7, output byte for byte.
 

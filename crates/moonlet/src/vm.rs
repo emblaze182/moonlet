@@ -719,6 +719,7 @@ impl Vm {
                 object: Some(main_thread),
                 error: None,
                 closing: None,
+                restore: 0,
                 home: 0,
             }],
             free_ids: Vec::new(),
@@ -6012,22 +6013,21 @@ impl Vm {
         }
     }
 
-    /// Takes the pending host call: the function, its arguments, and what
+    /// Takes the pending host call: the function and what
     /// to give back to `host_results` or `host_failed`. Its slots stay
     /// reserved until then.
-    pub(crate) fn take_pending(&mut self) -> Option<(Pending, Rc<crate::api::HostFn>, Vec<Value>)> {
+    pub(crate) fn take_pending(&mut self) -> Option<(Pending, Rc<crate::api::HostFn>)> {
         let p = self.pending.take()?;
         let NativeKind::Host(f) = &self.heap.native(p.native).kind else {
             return None;
         };
         let f = f.clone();
-        let args = self.stack[p.func + 1..p.func + 1 + p.nargs].to_vec();
         crate::heap::push_kept!(
             self.heap.mem,
             self.host_floors,
             (self.current, p.func + 1 + p.nargs)
         );
-        Some((p, f, args))
+        Some((p, f))
     }
 
     /// Puts the host function's results in place and goes on. If it cannot,
@@ -6370,7 +6370,8 @@ mod frame_tests {
             + vm.saved.capacity() * size_of::<crate::coro::Saved>()
             + vm.roots.capacity() * size_of::<Option<Value>>()
             + vm.free_roots.capacity() * size_of::<u32>()
-            + vm.roots.iter().flatten().count()
+            // The globals handle has no slot.
+            + (vm.roots.iter().flatten().count() + 1)
                 * (size_of::<crate::api::Root>() + 2 * size_of::<usize>())
             + (vm.events.capacity() + vm.arith_events.capacity()) * size_of::<StrRef>()
             + vm.host_floors.capacity() * size_of::<(u32, usize)>()
