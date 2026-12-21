@@ -1,6 +1,6 @@
 # Limits
 
-A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text. One case is not mended yet: [unwinding a deep stack](#unwinding-a-deep-stack) can hold the program up after a limit was reached.
+A script you did not write may loop, allocate or recurse without end. moonlet stops all three by itself: none of them can crash the program that runs it, take more memory than you allow, or run on without end. No panic is reachable from a script or from source text.
 
 ```rust
 use moonlet::{Error, Lua};
@@ -82,13 +82,9 @@ Deep recursion takes memory: 200,000 frames of a small function hold 24.6 MB (me
 
 ## Unwinding a deep stack
 
-When an error or the step limit ends many nested calls at once, moonlet goes through their frames. In three cases this takes seconds on a very deep stack, as the work grows with the square of the depth, and the step limit does not count it:
+When an error or the step limit ends many nested calls at once, moonlet unwinds the stack. Each call already paid for its frame in steps. Removing the frames and their open variables takes time proportional to how many there are. On an error, `__close` functions run and spend steps as usual. At the step limit no more Lua code runs, including `__close`.
 
-- deep calls that each hold a `<close>` variable open;
-- errors caught again and again by `xpcall` on a deep stack;
-- calls that fail again and again at the limit of 200,000 frames.
-
-Measured on 2026-12-13, under Docker on Apple silicon: the first held the program up for 5.6 s after the step limit had stopped the script, and for up to 7 minutes with no memory limit; the second for 12.6 s and the third for 8.0 s, each within a million steps. The memory limit bounds how deep a script can go, so always set one.
+In a test with one `<close>` variable per call, unwinding an error through 4,000 frames took 3.0 million instructions and through 16,000 took 12.1 million, excluding the calls that built the stack. A step limit sets no deadline in milliseconds. The memory limit also bounds how deep a script can go.
 
 ## Choosing limits
 

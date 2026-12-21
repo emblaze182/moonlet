@@ -12,31 +12,29 @@ The engine and moonlet-json are `#![forbid(unsafe_code)]`: the compiler refuses 
 |---|---|
 | crash the program | no panic is reachable from a script or from source text. Deep recursion is a Lua error, "stack overflow", as Lua calls never use the Rust stack. Source nested too deeply is refused |
 | take more memory than allowed | every object and its contents are counted, and so are compiled code and what the compiler and the library work with. At the limit the script gets an error |
-| run on without end | each call from the host has a limit of steps, which `pcall` cannot catch. The library functions and the collector charge their work to it. [One exception is known](#a-known-exception) |
+| run on without end | each call from the host has a limit of steps, which `pcall` cannot catch. The library functions and the collector charge their work to it. |
 | reach files, processes or the network | there is no `io`, no `require` and no `os.execute`. A script reaches what the program hands it |
 
 A state starts with no limits; the program sets them. [Limits](../crates/moonlet/manual/03-limits.md) says how to choose them, and [Sandboxing](../crates/moonlet/manual/04-sandboxing.md) what to hand out.
 
 A function the program writes for its scripts is outside these promises. If it panics, the panic goes to the program; if it blocks, no limit stops it.
 
-## A known exception
+## Unwinding a deep stack
 
-Unwinding a very deep stack can hold the program up for seconds, and the step limit does not count that work. When an error or the step limit ends many nested calls at once, the engine goes through their frames, and in three cases the work grows with the square of the depth:
+When an error ends many calls at once, the engine removes their frames and closes their open variables. Each call paid for its frame when it was made. A `__close` function spends steps like any other Lua code. Once the step limit stops the script, the engine removes the frames without running any more Lua code.
 
-- deep calls that each hold a `<close>` variable open;
-- errors caught again and again by `xpcall` on a deep stack;
-- calls that fail again and again at the limit of 200,000 frames.
+Counted on 2026-12-21 under Docker, excluding the instructions that built the stack. Each frame held one `<close>` variable.
 
-Measured on 2026-12-13, under Docker on Apple silicon:
+| How the calls ended | 4,000 frames | 16,000 frames |
+|---|---:|---:|
+| An error caught by `pcall` | 3.0 million | 12.1 million |
+| Each `__close` raised another error | 20.3 million | 79.1 million |
+| The same with an `xpcall` handler for each error | 32.1 million | 127.8 million |
+| `coroutine.close` on a suspended coroutine | 3.2 million | 12.6 million |
 
-| Case | The program waited |
-|---|---|
-| `<close>` variables, after the step limit had stopped the script | 5.6 s |
-| `<close>` variables, with no memory limit | up to 7 minutes |
-| `xpcall` on a stack 190,000 calls deep, a million steps | 12.6 s |
-| calls failing at the frame limit, a million steps | 8.0 s |
+Catching an error just above a deep stack costs little. With 1,000 calls below it, `xpcall` took 4,081 instructions per error. With 50,000 it took 4,110.
 
-A deep stack needs memory: 200,000 frames of a small function hold 24.6 MB (measured on 2026-12-14 on a 64-bit machine). So the memory limit also bounds how deep a script can go. Running the script as a [pausable call](../crates/moonlet/manual/06-pausing.md) does not help, as unwinding is not cut into slices.
+A deep stack needs memory. On a 64-bit machine, 200,000 frames of a small function held 24.6 MB on 2026-12-14 and again on 2026-12-21. The memory limit therefore bounds the depth. A [pausable call](../crates/moonlet/manual/06-pausing.md) can still spend part of its last slice removing many frames at once.
 
 ## The results are C Lua's
 

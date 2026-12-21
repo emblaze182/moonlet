@@ -33,6 +33,17 @@ const GC_UNITS_PER_STEP: usize = 64;
 pub(crate) const WINDOW: usize = 256 + 16;
 /// Slots a library function may use without asking.
 pub(crate) const MIN_NATIVE_STACK: usize = 20;
+/// The closer starts two slots above the registers. A vararg
+/// closer can move its base past both arguments too.
+const CLOSE_ROOM: usize = 4 + WINDOW;
+
+/// When trimming, even an outer function can have registers past the
+/// live top. Its base is at most the slot of its last open variable.
+pub(crate) fn close_top(tbc: &[usize]) -> usize {
+    tbc.last()
+        .map_or(0, |slot| slot + u8::MAX as usize + CLOSE_ROOM)
+}
+
 /// How long an `__index` or `__newindex` chain may be.
 const MAX_META_CHAIN: usize = 2000;
 /// Short strings can follow this many `__index` links without extra
@@ -101,9 +112,8 @@ pub(crate) enum Cont {
     Pcall,
     /// `xpcall`: as `pcall`, with a handler for errors.
     Xpcall { handler: Value },
-    /// The message handler of the `xpcall` at frame `depth` runs where the
-    /// error happened; its result is what that `xpcall` returns after
-    /// `false`.
+    /// The handler of the `xpcall` at continuation `depth` runs where
+    /// the error happened. Its result follows `false`.
     Handler {
         depth: u32,
         raised_by: Option<NativeRef>,
@@ -114,9 +124,8 @@ pub(crate) enum Cont {
     /// error becomes a warning), the next one runs, then the code it
     /// interrupted goes on.
     Finalize,
-    /// A `__close` runs while an error unwinds; when it returns, the error
-    /// (kept in `Vm::unwinding`) goes on.
-    Unwind,
+    /// An error raised by the closer has the same catcher below this frame.
+    Unwind(Catcher),
     /// The place of a continuation that is running (taken out meanwhile).
     Running,
     /// `coroutine.resume` waiting for the coroutine: `true, ...` or
@@ -139,6 +148,13 @@ pub(crate) enum Cont {
     /// coroutine, which keeps its frames as they were, as C Lua's does,
     /// for `debug.traceback` and the like. It never runs again.
     Raised,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Catcher {
+    Xpcall(u32),
+    Protected,
+    Coroutine,
 }
 
 /// The host's function for warnings.
@@ -166,8 +182,8 @@ pub(crate) enum Raised {
     /// An error a host function returned (boxed again: it is large, and
     /// the common errors stay small).
     Host(Box<crate::Error>),
-    /// What the message handler of the `xpcall` at frame `depth` made of
-    /// an error, on its way to that `xpcall`.
+    /// The result of the handler, on its way to the `xpcall` at
+    /// continuation `depth`.
     Handled {
         depth: usize,
         value: Value,
@@ -312,11 +328,14 @@ pub(crate) struct Guards {
     /// waiting for Lua they called. A pausable call may pause above
     /// them: moonlet keeps no Rust stack there.
     pub c_calls: u8,
-    /// Hooks running (at most one per thread): no other runs above one.
-    pub hooks: u8,
+    /// A hook and a message handler may both be active.
+    pub flags: u8,
 }
 
 impl Guards {
+    pub const HOOK: u8 = 1;
+    const HANDLER: u8 = 2;
+
     /// The counts of a frame pushed on top of these, for a host boundary
     /// or a continuation.
     fn with(self, boundary: bool, cont: Option<&Cont>) -> Guards {
@@ -328,7 +347,7 @@ impl Guards {
             c_calls: self
                 .c_calls
                 .saturating_add(u8::from(cont.is_some_and(|c| !c.lets_yield()))),
-            hooks: self.hooks,
+            flags: self.flags,
         }
     }
 
@@ -358,7 +377,7 @@ impl Cont {
             Cont::HookCall { .. } | Cont::HookRet { .. } | Cont::Raised => false,
             // A `__close` while `pcall` unwinds an error may yield, as in
             // C Lua 5.4.
-            Cont::Unwind => true,
+            Cont::Unwind(_) => true,
             Cont::Running | Cont::Resume | Cont::Wrap | Cont::Yield => true,
         }
     }
@@ -474,7 +493,7 @@ pub(crate) struct Vm {
     pub(crate) open_upvals: Vec<(usize, UpvalRef)>,
     /// Slots of to-be-closed variables, ascending.
     pub(crate) tbc: Vec<usize>,
-    /// Errors waiting while a `__close` runs for them (one per
+    /// Errors waiting while a `__close` runs (one per
     /// `Cont::Unwind` frame).
     pub(crate) unwinding: Vec<RtError>,
     /// A concatenation waiting for its `__concat` result: (a, b, total).
@@ -642,20 +661,21 @@ impl Mem {
         frame: Frame,
     ) -> Result<(), MemoryError> {
         if frames.len() == frames.capacity() {
-            self.grow_frames(frames, None)?;
+            self.grow_frames(frames, None, 1)?;
         }
         frames.push(frame);
         Ok(())
     }
 
     #[cold]
-    fn grow_frames(
+    pub(crate) fn grow_frames(
         &mut self,
         frames: &mut Vec<Frame>,
         conts: Option<&mut Vec<Cont>>,
+        needed: usize,
     ) -> Result<(), MemoryError> {
-        let more = if frames.len() == frames.capacity() {
-            frames.len().max(4)
+        let more = if frames.len() + needed > frames.capacity() {
+            frames.capacity().max(4)
         } else {
             0
         };
@@ -663,7 +683,9 @@ impl Mem {
         // A coroutine waiting in yield often needs just one continuation.
         let extra = full.as_ref().map_or(0, |c| c.len().max(1));
         self.charge_thread(more * size_of::<Frame>() + extra * size_of::<Cont>())?;
-        frames.reserve_exact(more);
+        if more > 0 {
+            frames.reserve_exact(frames.capacity() + more - frames.len());
+        }
         if let Some(c) = full {
             c.reserve_exact(extra);
         }
@@ -838,10 +860,10 @@ impl Vm {
     }
 
     /// Whether a message handler runs (or is starting), which may go past
-    /// the limits by a little. Asked only at a limit, so a walk is fine.
+    /// the limits by a little. Repeated failures at a limit must stay cheap.
     #[cold]
     fn in_handler(&self) -> bool {
-        self.starting_handler || self.conts.iter().any(|c| matches!(c, Cont::Handler { .. }))
+        self.starting_handler || self.guards().flags & Guards::HANDLER != 0
     }
 
     /// At the frame limit: whether a message handler may still push one.
@@ -1562,16 +1584,15 @@ impl Vm {
             top = top.max(p.func + p.nargs + 1);
         }
         let len = self.stack.len();
-        match (call_end, self.frames.split_last()) {
+        match (call_end, self.frames.last()) {
             // A library function called from the topmost Lua function: the
             // call sits above all of that function's live registers, so the
             // registers past its arguments hold only garbage, and the frames
             // below end where that function begins.
-            (Some(end), Some((last, rest)))
+            (Some(end), Some(last))
                 if matches!(last.kind, Kind::Lua { .. }) && last.base <= end =>
             {
-                let below = self.extent(rest, 0, len).min(last.base);
-                top.max(below).max(end).min(len)
+                top.max(end).min(len)
             }
             _ => {
                 let top = top.max(self.top).max(call_end.unwrap_or(0));
@@ -1583,34 +1604,28 @@ impl Vm {
     /// The first stack slot that frames `frames` (and a `top`) do not use,
     /// for a stack of `len` slots.
     pub(crate) fn extent(&self, frames: &[Frame], top: usize, len: usize) -> usize {
-        let mut top = top;
-        for (i, f) in frames.iter().enumerate() {
-            let own = match &f.kind {
-                Kind::Lua {
-                    closure, nvarargs, ..
-                } => {
-                    // Before its first instruction a vararg function's
-                    // arguments may go past its registers.
-                    let args = if f.pc == 0 { *nvarargs as usize } else { 0 };
-                    let registers = self.heap.closure(*closure).proto.max_stack as usize;
-                    f.base + args.max(registers + EXTRA)
-                }
-                // A continuation keeps values below its call. Arguments
-                // and results above it are covered by top. Its spare native
-                // slots can still contain objects awaiting finalization.
-                Kind::Cont { at } => (*at as usize).max(f.base),
-                Kind::Boundary => f.base + MIN_NATIVE_STACK,
-                Kind::CoBase => 2,
-            };
-            // A frame with another above it lives below that one's base;
-            // the room it keeps for its own work is needed only on top.
-            let extent = match frames.get(i + 1) {
-                Some(next) => own.min(next.base),
-                None => own,
-            };
-            top = top.max(extent);
-        }
-        top.min(len)
+        // Each frame below the last ends at the next frame's base.
+        let Some(f) = frames.last() else {
+            return top.min(len);
+        };
+        let own = match &f.kind {
+            Kind::Lua {
+                closure, nvarargs, ..
+            } => {
+                // Before its first instruction a vararg function's
+                // arguments may go past its registers.
+                let args = if f.pc == 0 { *nvarargs as usize } else { 0 };
+                let registers = self.heap.closure(*closure).proto.max_stack as usize;
+                f.base + args.max(registers + EXTRA)
+            }
+            // A continuation keeps values below its call. Arguments
+            // and results above it are covered by top. Its spare native
+            // slots can still contain objects awaiting finalization.
+            Kind::Cont { at } => (*at as usize).max(f.base),
+            Kind::Boundary => f.base + MIN_NATIVE_STACK,
+            Kind::CoBase => 2,
+        };
+        top.max(own).min(len)
     }
 
     /// A full collection.
@@ -1623,6 +1638,10 @@ impl Vm {
     /// again from the roots.
     pub(crate) fn collect_from(&mut self, call_end: Option<usize>) -> bool {
         self.start_cycle();
+        self.finish_collection(call_end)
+    }
+
+    fn finish_collection(&mut self, call_end: Option<usize>) -> bool {
         self.atomic(call_end);
         let mut all = usize::MAX;
         self.sweep(&mut all).1
@@ -1829,7 +1848,7 @@ impl Vm {
     /// Gives back stack and frame space a deep call left behind, keeping
     /// room so they do not shrink and grow back and forth.
     fn shrink(&mut self, live: usize) {
-        let keep = live + live.max(256) + MIN_NATIVE_STACK;
+        let keep = (live + live.max(256) + MIN_NATIVE_STACK).max(close_top(&self.tbc));
         if self.stack.len() > keep * 2 {
             let before = self.stack.capacity();
             self.stack.truncate(keep);
@@ -2188,7 +2207,7 @@ impl Vm {
                 {
                     vm.heap
                         .mem
-                        .grow_frames(&mut vm.frames, Some(&mut vm.conts))?;
+                        .grow_frames(&mut vm.frames, Some(&mut vm.conts), 1)?;
                 }
                 let owned = cont.owned();
                 if owned > 0 {
@@ -2383,6 +2402,20 @@ impl Vm {
             Cont::HookCall { .. } | Cont::HookRet { .. } => {
                 return self.after_hook_stand_in(cont);
             }
+            Cont::Unwind(catcher) => {
+                let Some(error) = self.unwinding.pop() else {
+                    return Err(RtError::msg("moonlet: lost error".into()));
+                };
+                self.frames.pop();
+                self.conts.pop();
+                self.charge_string_work()?;
+                self.unwind_frames(error, catcher)?;
+                return Ok(if self.pending.is_some() {
+                    Called::Host
+                } else {
+                    Called::Lua
+                });
+            }
             cont => self.run_cont(cont, base, at, n)?,
         };
         match flow {
@@ -2488,7 +2521,12 @@ impl Vm {
                 self.or_collect(None, move |vm| {
                     vm.ensure_stack(base + n + 1 + MIN_NATIVE_STACK)
                 })?;
-                self.stack.copy_within(at..at + n, base + 1);
+                // As in finish_call, avoid a memmove for one result.
+                if n == 1 {
+                    self.stack[base + 1] = self.stack[at];
+                } else if n != 0 {
+                    self.stack.copy_within(at..at + n, base + 1);
+                }
                 self.stack[base] = Value::Bool(true);
                 Ok(Flow::Return(n + 1))
             }
@@ -2500,16 +2538,9 @@ impl Vm {
                 self.pop_for_unwind();
                 Err(RtError::handled(depth as usize, value))
             }
-            Cont::Unwind => {
-                // A `__close` returned: the error it was called for goes on.
-                self.frames.pop();
-                self.heap.mem.pop_cont(&mut self.conts);
-                let e = self.unwinding.pop();
-                Err(e
-                    .unwrap_or_else(|| RtError::msg("moonlet: an unwinding lost its error".into())))
-            }
-            // The first three `resume_cont` handles; the others never run.
+            // The first four `resume_cont` handles; the others never run.
             Cont::Lib(_)
+            | Cont::Unwind(_)
             | Cont::HookCall { .. }
             | Cont::HookRet { .. }
             | Cont::Running
@@ -2591,33 +2622,36 @@ impl Vm {
         }
     }
 
-    /// The frame index of the nearest `xpcall` that catches an error now,
-    /// and its handler, unless a `pcall`, a running handler, a boundary or
-    /// a coroutine's bottom comes first.
-    fn nearest_xpcall(&self, floor: usize) -> Option<(usize, Value)> {
-        let mut c = self.conts.len();
-        for (i, frame) in self.frames.iter().enumerate().rev() {
-            if i < floor {
-                return None;
-            }
+    /// Stop at the first protected call or thread boundary. A closer
+    /// already knows the answer for all the frames below it.
+    fn catcher(&self, floor: usize) -> Catcher {
+        let mut conts = self.conts.iter().enumerate().rev();
+        for frame in self.frames.iter().skip(floor).rev() {
             match frame.kind {
-                Kind::Cont { .. } => {
-                    c = c.checked_sub(1)?;
-                    match self.conts.get(c)? {
-                        Cont::Xpcall { handler } => return Some((i, *handler)),
-                        Cont::Pcall | Cont::Handler { .. } | Cont::Finalize => return None,
-                        // `load` catches its reader's errors first. (In
-                        // C Lua the handler of an `xpcall` around it still
-                        // sees them; here it does not.)
-                        Cont::Lib(crate::stdlib::LibCont::Load(_)) => return None,
-                        _ => {}
-                    }
-                }
-                Kind::Boundary | Kind::CoBase => return None,
-                Kind::Lua { .. } => {}
+                Kind::CoBase => return Catcher::Coroutine,
+                Kind::Boundary => break,
+                Kind::Lua { .. } => continue,
+                Kind::Cont { .. } => {}
+            }
+            let Some((i, cont)) = conts.next() else { break };
+            match cont {
+                Cont::Xpcall { .. } => return Catcher::Xpcall(i as u32),
+                Cont::Unwind(catcher) => return *catcher,
+                Cont::Pcall
+                | Cont::Handler { .. }
+                | Cont::Finalize
+                | Cont::Lib(crate::stdlib::LibCont::Load(_)) => break,
+                _ => {}
             }
         }
-        None
+        Catcher::Protected
+    }
+
+    fn discard_from(&mut self, level: usize) {
+        self.close_upvals(level);
+        while self.tbc.last().is_some_and(|&s| s >= level) {
+            self.tbc.pop();
+        }
     }
 
     /// A handler failed, either on entry or while running. Memory errors
@@ -2634,6 +2668,7 @@ impl Vm {
     }
 
     /// Pops a frame for unwinding, closing what it holds.
+    #[inline(always)]
     fn pop_for_unwind(&mut self) {
         let Some(frame) = self.frames.last() else {
             return;
@@ -2643,12 +2678,10 @@ impl Vm {
             frame.func,
             matches!(frame.kind, Kind::Cont { .. }),
         );
-        self.close_upvals(base.min(func));
-        self.tbc.retain(|&s| s < func);
+        self.discard_from(base.min(func));
         self.frames.pop();
         if is_cont {
-            // A `__close` that fails replaces the error it was called for.
-            if matches!(self.conts.last(), Some(Cont::Unwind)) {
+            if matches!(self.conts.last(), Some(Cont::Unwind(_))) {
                 self.unwinding.pop();
             }
             self.heap.mem.pop_cont(&mut self.conts);
@@ -2686,10 +2719,16 @@ impl Vm {
             let fresh = catchable && !matches!(*e.0, Raised::Handled { .. } | Raised::Closing);
             // While a coroutine is closed, its frames below this catch
             // nothing.
-            let mut floor = self.closing_floor();
+            let floor = self.closing_floor();
+            let catcher = match *e.0 {
+                Raised::Handled { depth, .. } => Catcher::Xpcall(depth as u32),
+                Raised::Closing | Raised::Steps => Catcher::Protected,
+                _ => self.catcher(floor.unwrap_or(0)),
+            };
             if fresh {
                 if !matches!(*e.0, Raised::Memory)
-                    && let Some((depth, handler)) = self.nearest_xpcall(floor.unwrap_or(0))
+                    && let Catcher::Xpcall(depth) = catcher
+                    && let Some(&Cont::Xpcall { handler }) = self.conts.get(depth as usize)
                 {
                     let v = self.error_value(e);
                     if self.heap.raw_eq(v, self.memory_value()) {
@@ -2703,13 +2742,13 @@ impl Vm {
                     let started = self
                         .or_collect(None, move |vm| vm.ensure_stack(room))
                         .and_then(|()| {
-                            let handler_cont = Cont::Handler {
-                                depth: depth as u32,
-                                raised_by,
-                            };
+                            let handler_cont = Cont::Handler { depth, raised_by };
                             // Growing the frame vectors may clear unused slots.
                             // Xpcall and error_slot root both values until then.
                             self.push_cont(at, -1, Ret::Values, handler_cont, at)?;
+                            if let Some(frame) = self.frames.last_mut() {
+                                frame.guards.flags |= Guards::HANDLER;
+                            }
                             self.stack[at] = handler;
                             self.stack[at + 1] = v;
                             self.call_or_collect(at + 2, move |vm| {
@@ -2720,7 +2759,7 @@ impl Vm {
                     match started {
                         Ok(_) => return Ok(()),
                         Err(err) => {
-                            e = self.handler_failed(depth, err);
+                            e = self.handler_failed(depth as usize, err);
                             continue 'threads;
                         }
                     }
@@ -2728,7 +2767,7 @@ impl Vm {
                 // A coroutine that nothing in it catches the error dies as
                 // it is, without unwinding: its to-be-closed variables wait
                 // for `coroutine.close`.
-                if floor.is_none() && self.current != 0 && self.uncaught_in_coroutine() {
+                if floor.is_none() && self.current != 0 && matches!(catcher, Catcher::Coroutine) {
                     match self.coroutine_failed(e, raised_by) {
                         Ok(None) => return Ok(()),
                         Ok(Some(again)) | Err(again) => {
@@ -2741,98 +2780,102 @@ impl Vm {
                     }
                 }
             }
-            loop {
-                let Some(frame) = self.frames.last() else {
-                    return Err(e);
-                };
-                let fi = self.frames.len() - 1;
-                let catches = fresh && !floor.is_some_and(|f| fi < f);
-                let is_cont = matches!(frame.kind, Kind::Cont { .. });
-                let cont = if is_cont { self.conts.last() } else { None };
-                let caught = match (&frame.kind, cont) {
-                    (Kind::Boundary, _) => return Err(e),
-                    (Kind::CoBase, _) => match self.coroutine_failed(e, None) {
-                        Ok(None) => Ok(()),
-                        // Raised again in the resumer, by the `wrap`
-                        // function that is in its frames already.
-                        Ok(Some(again)) | Err(again) => Err(again),
-                    },
-                    (Kind::Cont { .. }, Some(Cont::Pcall)) if catches => {
-                        let base = frame.base;
-                        self.close_upvals(base);
-                        self.tbc.retain(|&s| s < base);
-                        let v = self.error_value(e);
-                        self.deliver_failure(v)
-                    }
-                    // An error in `load`'s reader: `load` returns nil and
-                    // the error, as in C Lua.
-                    (Kind::Cont { .. }, Some(Cont::Lib(crate::stdlib::LibCont::Load(_))))
-                        if catches =>
+            match self.unwind_frames(e, catcher) {
+                Ok(()) => return Ok(()),
+                Err(again) => {
+                    if self
+                        .frames
+                        .last()
+                        .is_none_or(|f| matches!(f.kind, Kind::Boundary))
                     {
-                        let base = frame.base;
-                        self.close_upvals(base);
-                        self.tbc.retain(|&s| s < base);
-                        let v = self.error_value(e);
-                        self.deliver_results(Value::Nil, v)
+                        return Err(again);
                     }
-                    (Kind::Cont { .. }, Some(Cont::Xpcall { .. }))
-                        if (catches && matches!(*e.0, Raised::Memory))
-                            || matches!(*e.0, Raised::Handled { depth, .. } if depth == fi) =>
-                    {
-                        let base = frame.base;
-                        self.close_upvals(base);
-                        self.tbc.retain(|&s| s < base);
-                        let v = self.error_value(e);
-                        self.deliver_failure(v)
-                    }
-                    (Kind::Cont { at }, Some(Cont::Finalize)) if catches => {
-                        // An error in a finalizer is a warning; then as if
-                        // it had returned nothing.
-                        let (base, at) = (frame.base, *at as usize);
-                        self.close_upvals(base);
-                        self.tbc.retain(|&s| s < base);
-                        let v = self.error_value(e);
-                        self.warn_error(v);
-                        self.top = at;
-                        Ok(())
-                    }
-                    (Kind::Cont { .. }, Some(Cont::Handler { depth, .. })) if catches => {
-                        // The message handler failed itself.
-                        let depth = *depth as usize;
-                        self.pop_for_unwind();
-                        Err(self.handler_failed(depth, e))
-                    }
-                    _ => {
-                        // Before a frame goes, its to-be-closed variables
-                        // are closed, each with the error.
-                        let low = frame.func.min(frame.base);
-                        if catchable && self.tbc.last().is_some_and(|&s| s >= low) {
-                            self.close_for_unwind(e)
-                        } else {
-                            self.pop_for_unwind();
-                            if floor.is_some_and(|f| self.frames.len() < f) {
-                                floor = Some(self.frames.len());
-                                self.set_closing_floor(floor);
-                            }
-                            continue;
-                        }
-                    }
-                };
-                // An error raised on the way (a close that is no function,
-                // no memory for what catches it) replaces this one, and
-                // goes on from where it was raised: its continuation, if it
-                // left one, the next round takes away. A loop, not a
-                // recursion: a chain of these does not deepen the Rust
-                // stack.
-                match caught {
-                    Ok(()) => return Ok(()),
-                    Err(again) => {
-                        e = again;
-                        raised_by = None;
-                        continue 'threads;
-                    }
+                    e = again;
+                    raised_by = None;
                 }
             }
+        }
+    }
+
+    /// Continue after each successful close without looking for a handler
+    /// again. A failure on the way replaces the error at the new top.
+    fn unwind_frames(&mut self, e: RtError, catcher: Catcher) -> Result<(), RtError> {
+        let mut floor = self.closing_floor();
+        let catchable = !matches!(*e.0, Raised::Steps);
+        let fresh = catchable && !matches!(*e.0, Raised::Handled { .. } | Raised::Closing);
+        loop {
+            let Some(frame) = self.frames.last() else {
+                return Err(e);
+            };
+            let fi = self.frames.len() - 1;
+            let catches = fresh && !floor.is_some_and(|f| fi < f);
+            let is_cont = matches!(frame.kind, Kind::Cont { .. });
+            let cont = if is_cont { self.conts.last() } else { None };
+            return match (&frame.kind, cont) {
+                (Kind::Boundary, _) => Err(e),
+                (Kind::CoBase, _) => match self.coroutine_failed(e, None) {
+                    Ok(None) => Ok(()),
+                    // Raised again in the resumer, by the `wrap`
+                    // function that is in its frames already.
+                    Ok(Some(again)) | Err(again) => Err(again),
+                },
+                (Kind::Cont { .. }, Some(Cont::Pcall)) if catches => {
+                    let base = frame.base;
+                    self.discard_from(base);
+                    let v = self.error_value(e);
+                    self.deliver_failure(v)
+                }
+                // An error in `load`'s reader: `load` returns nil and
+                // the error, as in C Lua.
+                (Kind::Cont { .. }, Some(Cont::Lib(crate::stdlib::LibCont::Load(_))))
+                    if catches =>
+                {
+                    let base = frame.base;
+                    self.discard_from(base);
+                    let v = self.error_value(e);
+                    self.deliver_results(Value::Nil, v)
+                }
+                (Kind::Cont { .. }, Some(Cont::Xpcall { .. }))
+                    if (catches && matches!(*e.0, Raised::Memory))
+                        || matches!(*e.0, Raised::Handled { depth, .. } if depth + 1 == self.conts.len()) =>
+                {
+                    let base = frame.base;
+                    self.discard_from(base);
+                    let v = self.error_value(e);
+                    self.deliver_failure(v)
+                }
+                (Kind::Cont { at }, Some(Cont::Finalize)) if catches => {
+                    // An error in a finalizer is a warning; then as if
+                    // it had returned nothing.
+                    let (base, at) = (frame.base, *at as usize);
+                    self.discard_from(base);
+                    let v = self.error_value(e);
+                    self.warn_error(v);
+                    self.top = at;
+                    Ok(())
+                }
+                (Kind::Cont { .. }, Some(Cont::Handler { depth, .. })) if catches => {
+                    // The message handler failed itself.
+                    let depth = *depth as usize;
+                    self.pop_for_unwind();
+                    Err(self.handler_failed(depth, e))
+                }
+                _ => {
+                    // Before a frame goes, its to-be-closed variables
+                    // are closed, each with the error.
+                    let low = frame.func.min(frame.base);
+                    if catchable && self.tbc.last().is_some_and(|&s| s >= low) {
+                        self.close_for_unwind(e, catcher)
+                    } else {
+                        self.pop_for_unwind();
+                        if floor.is_some_and(|f| self.frames.len() < f) {
+                            floor = Some(self.frames.len());
+                            self.set_closing_floor(floor);
+                        }
+                        continue;
+                    }
+                }
+            };
         }
     }
 
@@ -2863,70 +2906,31 @@ impl Vm {
 
     /// Calls `__close` for the last to-be-closed variable, with the error
     /// `e`, which unwinding takes up again when the call returns.
-    fn close_for_unwind(&mut self, e: RtError) -> Result<(), RtError> {
+    fn close_for_unwind(&mut self, e: RtError, catcher: Catcher) -> Result<(), RtError> {
         crate::cov::hit_str("unwind: close");
         let Some(slot) = self.tbc.pop() else {
             return Err(e);
         };
         self.close_upvals(slot);
         let at = self.meta_slot();
-        // The collector must find the error even while the frame grows.
-        if self.unwinding.len() == self.unwinding.capacity() {
-            let roots = self.keep_values(|out| e.values(out));
-            let more = self.unwinding.len().max(4);
-            let room = self.or_collect(None, |vm| {
-                Ok(vm.heap.mem.charge(more * size_of::<RtError>())?)
-            });
-            self.registry.truncate(roots);
-            room?;
-            self.unwinding.reserve_exact(more);
-        }
+        // Growing the continuation can collect. Root the original error
+        // first and make its Lua string only after the last such growth.
         self.unwinding.push(e);
-        if let Err(e) = self.push_cont(at, 0, Ret::Discard, Cont::Unwind, at + 1) {
+        if let Err(e) = self.push_cont(at, 0, Ret::Discard, Cont::Unwind(catcher), at + 1) {
             self.unwinding.pop();
             return Err(e);
         }
-        self.or_collect(None, move |vm| vm.ensure_stack(at + 4 + MIN_NATIVE_STACK))?;
         let Some(e) = self.unwinding.pop() else {
-            return Ok(());
+            return Err(RtError::msg("moonlet: lost error".into()));
         };
-        // Making the message can collect and clear slots above the continuation.
         let error = self.error_value_of(&e);
+        self.unwinding.push(e);
         let v = self.stack[slot];
         self.stack[at + 1] = self.metamethod(v, self.event(Event::Close));
         self.stack[at + 2] = v;
         self.stack[at + 3] = error;
-        self.unwinding.push(e);
         self.call_or_collect(at + 4, move |vm| vm.call_value(at + 1, 2, -1, Ret::Values))?;
         Ok(())
-    }
-
-    /// Whether no frame of the running coroutine catches a new error.
-    fn uncaught_in_coroutine(&self) -> bool {
-        let mut c = self.conts.len();
-        for f in self.frames.iter().rev() {
-            match f.kind {
-                Kind::CoBase => return true,
-                Kind::Boundary => return false,
-                Kind::Cont { .. } => {
-                    c = c.saturating_sub(1);
-                    if matches!(
-                        self.conts.get(c),
-                        Some(
-                            Cont::Pcall
-                                | Cont::Xpcall { .. }
-                                | Cont::Finalize
-                                | Cont::Handler { .. }
-                                | Cont::Lib(crate::stdlib::LibCont::Load(_))
-                        )
-                    ) {
-                        return false;
-                    }
-                }
-                Kind::Lua { .. } => {}
-            }
-        }
-        false
     }
 
     /// While the running coroutine is closed, how many of its own frames
@@ -3152,7 +3156,20 @@ impl Vm {
                     return false;
                 }
             }
-            if !self.collect_from(end) {
+            self.start_cycle();
+            // Keep the order of registration across a retry. Finalizable
+            // objects cannot free space this cycle anyway. With automatic
+            // GC stopped, emergency cycles are the only ones that can
+            // schedule their finalizers, so let them do so.
+            if !self.gc_stopped {
+                let mut work = self.heap.finobj.len();
+                for i in 0..self.heap.finobj.len() {
+                    self.heap.mark_table(self.heap.finobj[i]);
+                    work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
+                }
+                self.steps = self.steps.saturating_sub((work / GC_UNITS_PER_STEP) as i64);
+            }
+            if !self.finish_collection(end) {
                 break;
             }
         }
@@ -3382,7 +3399,7 @@ impl Vm {
             let proto = &*cl.proto;
             let allow = TRACE && {
                 let g = self.frames.last().map(|f| f.guards).unwrap_or_default();
-                g.hooks == 0 && g.finalizers == 0
+                g.flags & Guards::HOOK == 0 && g.finalizers == 0
             };
             let mut hook_event = crate::hook::EV_NONE;
             {
@@ -3408,13 +3425,22 @@ impl Vm {
                         regs[$r as usize]
                     };
                 }
-                // A stack slot by absolute index, for open upvalues: below
-                // the window or in it (no frame above this one has open
-                // upvalues; the slow path would do one anyway).
+                // A closer often uses an open upvalue of the thread
+                // closing its coroutine. Both stacks are here already.
                 macro_rules! slot {
-                    ($op:expr, $s:expr) => {{
-                        let s: usize = $s;
-                        if s < base {
+                    ($op:expr, $thread:expr, $s:expr) => {{
+                        let s = $s as usize;
+                        if $thread != self.current {
+                            let Some(slot) = self
+                                .info
+                                .get($thread as usize)
+                                .and_then(|i| self.saved.get_mut(i.home as usize))
+                                .and_then(|t| t.stack.get_mut(s))
+                            else {
+                                break $op;
+                            };
+                            slot
+                        } else if s < base {
                             &mut below[s]
                         } else if s - base < WINDOW {
                             &mut regs[s - base]
@@ -3455,11 +3481,7 @@ impl Vm {
                         let u = upvals[$up as usize];
                         let cell = self.heap.upvals.get(u.idx, u.generation);
                         match cell {
-                            Upval::Open { thread, slot } if *thread == self.current => {
-                                *slot!($op, *slot as usize)
-                            }
-                            // On another thread's stack: the slow path.
-                            Upval::Open { .. } => break $op,
+                            Upval::Open { thread, slot } => *slot!($op, *thread, *slot),
                             Upval::Closed(v) => *v,
                         }
                     }};
@@ -3762,11 +3784,9 @@ impl Vm {
                             let v = reg!(a);
                             let u = upvals[up as usize];
                             match self.heap.upvals.get_mut(u.idx, u.generation) {
-                                Upval::Open { thread, slot } if *thread == self.current => {
-                                    let thread_slot = *slot as usize;
-                                    *slot!(code[at], thread_slot) = v
+                                Upval::Open { thread, slot } => {
+                                    *slot!(code[at], *thread, *slot) = v
                                 }
-                                Upval::Open { .. } => break code[at],
                                 // A barrier while the collector marks: the slow
                                 // path does it.
                                 Upval::Closed(_) if self.heap.gc.upval_store_needs_barrier(u) => {
@@ -5294,6 +5314,21 @@ impl Vm {
                 .unwrap_or(crate::text::Quoted(b"?"));
             return Err(self.rt_msg(format_args!("variable '{name}' got a non-closable value")));
         }
+        // Even after a memory error we must be able to enter the closer:
+        // its continuation, its Lua frame and its register window.
+        self.ensure_stack(self.meta_slot() + CLOSE_ROOM)?;
+        if self.frames.len() + 2 > self.frames.capacity()
+            || self.conts.len() == self.conts.capacity()
+        {
+            self.heap
+                .mem
+                .grow_frames(&mut self.frames, Some(&mut self.conts), 2)?;
+        }
+        if self.unwinding.len() == self.unwinding.capacity() {
+            let more = self.unwinding.len().max(1);
+            self.heap.mem.charge(more * size_of::<RtError>())?;
+            self.unwinding.reserve_exact(more);
+        }
         if self.tbc.len() == self.tbc.capacity() {
             let more = self
                 .heap
@@ -6099,7 +6134,7 @@ impl Vm {
         let at = self.live_top(None);
         self.ensure_stack(at + nargs + 2 + MIN_NATIVE_STACK)?;
         if self.frames.len() == self.frames.capacity() {
-            self.heap.mem.grow_frames(&mut self.frames, None)?;
+            self.heap.mem.grow_frames(&mut self.frames, None, 1)?;
         }
         Ok(at)
     }
@@ -6483,6 +6518,48 @@ mod frame_tests {
     }
 
     #[test]
+    fn trimmed_threads_restore_their_closers_on_resume_and_close() {
+        let lua = Lua::new();
+        lua.load(
+            "local function f(dead)
+                 local x <close> = setmetatable({}, {__close = function(_, e)
+                     closed = closed + (e and e.n or 1)
+                 end})
+                 if dead then error({n = 10}) end
+                 coroutine.yield()
+             end
+             closed = 0
+             a, b, c = coroutine.create(f), coroutine.create(f), coroutine.create(f)
+             assert(coroutine.resume(a))
+             assert(coroutine.resume(b))
+             assert(not coroutine.resume(c, true))",
+        )
+        .exec()
+        .unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        {
+            let vm = lua.inner.vm.borrow();
+            let mut trimmed = 0;
+            for s in &vm.saved {
+                if !s.tbc.is_empty() {
+                    assert!(s.stack.len() < WINDOW);
+                    trimmed += 1;
+                }
+            }
+            assert_eq!(trimmed, 3);
+        }
+        lua.load(
+            "assert(coroutine.resume(a))
+             assert(coroutine.close(b))
+             local ok, err = coroutine.close(c)
+             assert(not ok and err.n == 10 and closed == 12)",
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
     fn protected_wrap_after_waiting_stack_shrinks() {
         Lua::new()
             .load(
@@ -6655,6 +6732,24 @@ mod frame_tests {
     }
 
     #[test]
+    fn a_memory_retry_leaves_finalizers_for_the_next_collection() {
+        let lua = Lua::new();
+        lua.load(
+            "order = 0
+             function register(n)
+                 setmetatable({n}, {__gc = function(t) order = 10 * order + t[1] end})
+             end
+             register(1)
+             register(2)",
+        )
+        .exec()
+        .unwrap();
+        assert!(lua.inner.vm.borrow_mut().emergency_collection(None));
+        lua.load("register(3) collectgarbage()").exec().unwrap();
+        assert_eq!(lua.globals().get::<i64>("order").unwrap(), 321);
+    }
+
+    #[test]
     fn callback_chain_costs_at_most_two_collections() {
         for host in [true, false] {
             let lua = Lua::new();
@@ -6717,6 +6812,32 @@ mod frame_tests {
             bytes += c.owned();
         }
         assert_eq!(vm.heap.mem.total(), bytes);
+    }
+
+    #[test]
+    fn growing_the_close_continuation_keeps_the_error_alive() {
+        let lua = Lua::new();
+        lua.load("obj = setmetatable({}, {__close = function() end})")
+            .exec()
+            .unwrap();
+        let mut vm = lua.inner.vm.borrow_mut();
+        let key = vm.new_string(b"obj").unwrap();
+        let obj = vm.raw_get(vm.globals, key);
+        vm.ensure_stack(WINDOW + 8).unwrap();
+        vm.stack[0] = obj;
+        vm.top = 1;
+        vm.tbc.push(0);
+        // As after trimming a suspended coroutine, the continuation
+        // needs room. Refuse it once to collect during the push.
+        let bytes = vm.conts.capacity() * size_of::<Cont>();
+        vm.conts.shrink_to_fit();
+        vm.heap.mem.release_thread(bytes);
+        let error = vm.heap.new_table(0, 0).unwrap();
+        vm.heap.mem.refuse = 1;
+        vm.close_for_unwind(RtError::value(Value::Table(error)), Catcher::Protected)
+            .unwrap();
+        assert_eq!(vm.heap.mem.refuse, 0);
+        vm.heap.table(error);
     }
 
     #[test]

@@ -208,3 +208,25 @@ for i, f in ipairs(cases) do
   print(i, show(co()), show(co("r1", "r2")))
 end
 end
+
+-- A closer can start a second unwind, yield, then replace the first
+-- error. Each handler sees only the errors that reach its own call.
+do
+  local calls = 0
+  local function outer(e) calls = calls + 1 return "outer " .. e end
+  local function inner(e) return "inner " .. e end
+  local function fail()
+    local x <close> = setmetatable({}, {__close = function(_, e)
+      print("closing", e)
+      print(xpcall(error, inner, "nested", 0))
+      coroutine.yield("waiting")
+      error("replacement", 0)
+    end})
+    error("original", 0)
+  end
+  local co = coroutine.create(function() return xpcall(fail, outer) end)
+  print(coroutine.resume(co))
+  collectgarbage()
+  print(coroutine.resume(co))
+  print("outer calls", calls)
+end

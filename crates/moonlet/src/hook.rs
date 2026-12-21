@@ -17,7 +17,7 @@
 
 use crate::proto::{ABSOLUTE, Proto};
 use crate::value::Value;
-use crate::vm::{Called, Cont, Frame, Kind, MIN_NATIVE_STACK, Ret, RtError, Vm};
+use crate::vm::{Called, Cont, Frame, Guards, Kind, MIN_NATIVE_STACK, Ret, RtError, Vm};
 
 /// The events a hook asks for (C Lua's `LUA_MASK*`).
 pub(crate) const MASK_CALL: u8 = 1;
@@ -146,7 +146,7 @@ impl Vm {
     pub(crate) fn hooks_allowed(&self) -> bool {
         self.frames
             .last()
-            .is_none_or(|f| f.guards.hooks == 0 && f.guards.finalizers == 0)
+            .is_none_or(|f| f.guards.flags & Guards::HOOK == 0 && f.guards.finalizers == 0)
     }
 
     /// The table of hook functions by thread, `_HOOKKEY` in the registry.
@@ -201,7 +201,7 @@ impl Vm {
         self.stack[at + 2] = line.map_or(Value::Nil, |l| Value::Int(i64::from(l)));
         self.top = at + 3;
         if let Some(frame) = self.frames.last_mut() {
-            frame.guards.hooks = frame.guards.hooks.saturating_add(1);
+            frame.guards.flags |= Guards::HOOK;
             frame.guards.c_calls = frame.guards.c_calls.saturating_add(1);
         }
         let ret = Ret::Hook {
@@ -232,7 +232,7 @@ impl Vm {
             return;
         };
         if called {
-            frame.guards.hooks = frame.guards.hooks.saturating_sub(1);
+            frame.guards.flags &= !Guards::HOOK;
             frame.guards.c_calls = frame.guards.c_calls.saturating_sub(1);
         }
         if !matches!(frame.kind, Kind::Lua { .. }) {

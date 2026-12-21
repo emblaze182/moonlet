@@ -263,6 +263,13 @@ impl Vm {
         Ok(())
     }
 
+    fn cancel_resume(&mut self) {
+        self.frames.pop();
+        self.heap.mem.pop_cont(&mut self.conts);
+        self.resume_chain.pop();
+        self.info[self.current as usize].status = Status::Running;
+    }
+
     /// Resumes `co` with the `n` arguments from `base` on, the call of
     /// `resume` (or a `wrap` function) at `func` waiting in a continuation
     /// frame. `Some`: the coroutine runs now (how its first call went, or
@@ -313,10 +320,7 @@ impl Vm {
         if need > s.stack.len()
             && let Err(e) = self.room_back(id, need, base + n)
         {
-            self.frames.pop();
-            self.heap.mem.pop_cont(&mut self.conts);
-            self.resume_chain.pop();
-            self.info[self.current as usize].status = Status::Running;
+            self.cancel_resume();
             if wrap {
                 return Err(e);
             }
@@ -771,36 +775,48 @@ impl Vm {
                     });
                 }
             }
-            let keep = match s.frames.split_last() {
-                Some((last, below)) => {
-                    let own = match last.kind {
-                        Kind::Lua {
-                            closure, nvarargs, ..
-                        } => {
-                            // A tail call can pause before VarargPrep moves
-                            // arguments that extend past the registers.
-                            let args = if last.pc == 0 { nvarargs as usize } else { 0 };
-                            let registers = self.heap.closure(closure).proto.max_stack as usize;
-                            last.base + args.max(registers)
-                        }
-                        Kind::Cont { at } => (at as usize).max(last.base),
-                        Kind::Boundary => last.base,
-                        Kind::CoBase => 2,
-                    };
-                    self.extent(below, 0, len).min(last.base).max(own)
+            // Only a resumer can receive an error without first getting
+            // its stack back. Other threads restore the closer's room on
+            // resume or close, even after several collections.
+            if !s.tbc.is_empty() {
+                let close = crate::vm::close_top(&s.tbc).min(len);
+                if resumer {
+                    returns = returns.max(close);
+                } else {
+                    window = window.max(close).max(info.restore as usize);
                 }
+            }
+            let keep = match s.frames.last() {
+                Some(last) => match last.kind {
+                    Kind::Lua {
+                        closure, nvarargs, ..
+                    } => {
+                        // A tail call can pause before VarargPrep moves
+                        // arguments that extend past the registers.
+                        let args = if last.pc == 0 { nvarargs as usize } else { 0 };
+                        let registers = self.heap.closure(closure).proto.max_stack as usize;
+                        last.base + args.max(registers)
+                    }
+                    Kind::Cont { at } => (at as usize).max(last.base),
+                    Kind::Boundary => last.base,
+                    Kind::CoBase => 2,
+                },
                 None => 0,
             }
             .max(returns)
             .min(len);
-            let frames = s.frames.len();
-            if len <= keep + crate::vm::MIN_NATIVE_STACK && s.frames.capacity() == frames {
+            let closing = usize::from(!s.tbc.is_empty() && (resumer || keep >= window));
+            let frames = s.frames.len() + 2 * closing;
+            if len <= keep + crate::vm::MIN_NATIVE_STACK && s.frames.capacity() <= frames {
                 continue;
             }
             let Some(s) = self.saved.get_mut(home) else {
                 continue;
             };
-            if matches!(info.status, Status::Suspended | Status::Paused) {
+            if matches!(
+                info.status,
+                Status::Suspended | Status::Paused | Status::Dead
+            ) {
                 self.info[id].restore = window as u32;
             }
             let before = s.stack_bytes();
@@ -815,8 +831,8 @@ impl Vm {
             } else {
                 s.stack = s.stack[..keep].to_vec();
             }
-            s.frames.shrink_to_fit();
-            s.conts.shrink_to_fit();
+            s.frames.shrink_to(frames);
+            s.conts.shrink_to(s.conts.len() + closing);
             s.open_upvals.shrink_to_fit();
             s.tbc.shrink_to_fit();
             let after = s.stack_bytes();
@@ -836,6 +852,14 @@ impl Vm {
             let info = &vm.info[id as usize];
             let home = info.home as usize;
             let need = need.max(info.restore as usize);
+            // The stack length tells the next attempt whether the
+            // restore succeeded, so grow it last.
+            let s = &mut vm.saved[home];
+            if !s.tbc.is_empty() {
+                vm.heap
+                    .mem
+                    .grow_frames(&mut s.frames, Some(&mut s.conts), 2)?;
+            }
             std::mem::swap(&mut vm.stack, &mut vm.saved[home].stack);
             let grown = vm.ensure_stack(need);
             std::mem::swap(&mut vm.stack, &mut vm.saved[home].stack);
@@ -896,6 +920,14 @@ impl Vm {
             let dead = self.info[id as usize].status == Status::Dead;
             let value = self.info[id as usize].error.unwrap_or(Value::Nil);
             self.push_resumer(func, nres, ret, Cont::Resume)?;
+            let info = &self.info[id as usize];
+            let need = info.restore as usize;
+            if need > self.saved[info.home as usize].stack.len()
+                && let Err(e) = self.room_back(id, need, func + 2)
+            {
+                self.cancel_resume();
+                return Err(e);
+            }
             self.switch_to(id);
             let floor = self.frames.len();
             let info = &mut self.info[id as usize];

@@ -4154,3 +4154,49 @@ fn concat_keeps_the_separator_counted_while_index_runs() {
         .unwrap();
     assert!(held >= 1024.0, "{held} KB");
 }
+
+#[test]
+fn memory_errors_close_every_registered_variable_in_reverse_order() {
+    let mut full = false;
+    let mut partial = false;
+    for room in (0..=192 * 1024).step_by(2048) {
+        let lua = Lua::new();
+        let f = lua
+            .load(
+                r#"
+            opened, closed, wrong = 0, 0, false
+            local mt = {__close = function(o)
+                closed = closed + 1
+                if o[1] ~= opened - closed then wrong = true end
+                local t = {}
+                for i = 1, 4 do t[i] = {i} end
+            end}
+            local function f(n)
+                local x <close> = setmetatable({n}, mt)
+                opened = opened + 1
+                if n == 300 then error({}) end
+                return (f(n + 1))
+            end
+            xpcall(f, function() return {} end, 0)
+        "#,
+            )
+            .into_function()
+            .unwrap();
+        lua.gc_collect().unwrap();
+        lua.set_memory_limit(lua.used_memory() + room).unwrap();
+        let result = f.call::<()>(());
+        lua.set_memory_limit(0).unwrap();
+        assert!(matches!(result, Ok(()) | Err(Error::MemoryError(_))));
+        let globals = lua.globals();
+        let Ok(opened) = globals.get::<i64>("opened") else {
+            continue;
+        };
+        if opened > 0 {
+            assert_eq!(globals.get::<i64>("closed").unwrap(), opened, "{room}");
+            assert!(!globals.get::<bool>("wrong").unwrap(), "{room}");
+            partial |= opened < 301;
+            full |= opened == 301;
+        }
+    }
+    assert!(full && partial);
+}
