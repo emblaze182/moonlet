@@ -58,7 +58,7 @@ A step is what one instruction of a script costs. Scripts are charged at loops' 
 - a step per 64 bytes they parse or read through;
 - a step per 16 stack frames they look at.
 
-The collector is charged for its own work, including when a script asks for it with `collectgarbage`.
+The collector is charged for its own work, including when a script asks for it with `collectgarbage`. Chains of weak keys, where the value of one entry leads to the key of another, cost it time in proportion to their entries. Near the memory limit, where there is no room for its index of them (4 bytes for every object of the keys' kind, 24 for each entry that waits), the time grows with the square of a chain's length, and is still charged.
 
 - **Running out** ends the call with `Error::StepLimit`. `pcall` in the script cannot catch it.
 - **After it**, the state stays usable, and the next call has the whole limit again.

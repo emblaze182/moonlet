@@ -837,6 +837,84 @@ enum Gray {
     Thread(u32),
 }
 
+/// Marking never reuses a live arena slot. Allocate heads only for
+/// arenas with unresolved keys. Between steps entries can move or change,
+/// so a link names a table and key. During atomic (owner NONE) the value
+/// cannot change and can go straight into the link.
+#[derive(Default)]
+pub(crate) struct Ephemerons {
+    heads: [Vec<u32>; 4],
+    links: Vec<(Value, u32, u32)>,
+    scanned: usize,
+    position: usize,
+    moves: u32,
+    refused: bool,
+    pub(crate) bytes: usize,
+}
+
+impl Ephemerons {
+    /// False means the slice ended while initializing heads. Retry this entry.
+    fn wait(
+        &mut self,
+        mem: &mut Mem,
+        gc: &Gc,
+        key: Value,
+        entry: (Value, u32),
+        work: &mut usize,
+        limit: usize,
+    ) -> Result<bool, MemoryError> {
+        let (kind, slot, len) = match key {
+            Value::Table(t) => (0, t.idx, gc.tables.len()),
+            Value::Closure(c) => (1, c.idx, gc.closures.len()),
+            Value::Native(n) => (2, n.idx, gc.natives.len()),
+            Value::Thread(t) => (3, t.idx, gc.threads.len()),
+            _ => return Ok(true),
+        };
+        let heads = &mut self.heads[kind];
+        if heads.capacity() == 0 {
+            let bytes = len.checked_mul(size_of::<u32>()).ok_or(MemoryError)?;
+            mem.charge(bytes)?;
+            self.bytes += bytes;
+            heads.try_reserve_exact(len).map_err(|_| MemoryError)?;
+        }
+        // Reserve once, but initialize only as much as this slice pays
+        // for. A high slot can take several slices before we link it.
+        let slot = slot as usize;
+        if slot >= heads.len() {
+            let left = heads.capacity() - heads.len();
+            let add = left.min(limit.saturating_sub(*work));
+            heads.resize(heads.len() + add, NONE);
+            *work = work.saturating_add(add);
+            if slot >= heads.len() && slot < heads.capacity() {
+                return Ok(false);
+            }
+        }
+        let head = heads.get_mut(slot).ok_or(MemoryError)?;
+        let i = self.links.len();
+        if i >= NONE as usize {
+            return Err(MemoryError);
+        }
+        if i == self.links.capacity() {
+            let add = i.max(16);
+            let bytes = add
+                .checked_mul(size_of::<(Value, u32, u32)>())
+                .ok_or(MemoryError)?;
+            mem.charge(bytes)?;
+            self.bytes += bytes;
+            self.links.try_reserve_exact(add).map_err(|_| MemoryError)?;
+        }
+        self.links.push((entry.0, entry.1, *head));
+        *head = i as u32;
+        Ok(true)
+    }
+
+    pub(crate) fn release(&mut self, mem: &mut Mem) {
+        let bytes = self.bytes;
+        *self = Self::default();
+        mem.release(bytes);
+    }
+}
+
 /// The collector's state: where it is, the marks (one per arena slot) and
 /// the objects still to trace. Apart from the arenas, so the VM can pass a
 /// write barrier while it holds an object borrowed from one.
@@ -1589,12 +1667,16 @@ impl Heap {
     }
 
     /// Bound the gray stack when roots alone can fill it.
-    pub(crate) fn trace_batch(&mut self, info: &[crate::coro::Info]) -> usize {
+    pub(crate) fn trace_batch(
+        &mut self,
+        pending: &mut Ephemerons,
+        info: &[crate::coro::Info],
+    ) -> usize {
         if self.gc.gray.len() < BATCH {
             return 0;
         }
         let mut budget = BATCH;
-        self.propagate_some(info, &mut budget);
+        self.propagate_some(pending, info, &mut budget);
         BATCH - budget
     }
 
@@ -1603,162 +1685,199 @@ impl Heap {
     /// `thread_queue`. False if the budget ran out.
     pub(crate) fn propagate_some(
         &mut self,
+        pending: &mut Ephemerons,
         info: &[crate::coro::Info],
         budget: &mut usize,
     ) -> bool {
         let mut scratch: Vec<Value> = Vec::new();
-        while *budget > 0 {
-            let Some(gray) = self.gc.gray.pop() else {
-                return true;
-            };
-            scratch.clear();
-            match gray {
-                Gray::Table(i) | Gray::TablePart { idx: i, .. } => {
-                    if let Some(t) = self.tables.at(i) {
-                        if t.meta.is_none() && t.positions() == 0 {
-                            *budget -= 1;
-                            continue;
-                        }
-                        let (weak_keys, weak_values) = if t.meta.is_none() {
-                            (false, false)
-                        } else {
-                            self.weakness(t)
-                        };
-                        if !(weak_keys || weak_values) {
-                            // Entries that moved may have moved behind the
-                            // position reached: then trace again from 0.
-                            let from = match gray {
-                                Gray::TablePart { from, moves, .. } if moves == t.moves => {
-                                    crate::cov::hit_str("gc: table part");
-                                    from as usize
-                                }
-                                _ => 0,
-                            };
-                            // Positions are kept as u32: a table with more
-                            // is traced whole.
-                            let part = if t.positions() > u32::MAX as usize {
-                                usize::MAX
-                            } else if t.positions() <= BATCH
-                                || self.mem.limit.saturating_sub(self.mem.total()) >= 128 << 10
-                            {
-                                // Amortize the continuation on large tables when
-                                // there is room for a larger scratch buffer.
-                                1024
-                            } else {
-                                BATCH
-                            };
-                            if let Some(next) = t.values_for_gc_part(from, part, &mut scratch) {
-                                self.gc.enqueue(
-                                    &mut self.mem,
-                                    Gray::TablePart {
-                                        idx: i,
-                                        from: next as u32,
-                                        moves: t.moves,
-                                    },
-                                );
-                            }
-                        } else {
-                            // Strings are never removed from weak tables, so
-                            // they stay alive; objects only through strong
-                            // parts (and an ephemeron's value through its key).
-                            // Dead entries keep nothing alive.
-                            push_kept!(self.mem, self.weak, (i, weak_keys, weak_values));
-                            if let Some(m) = t.meta {
-                                self.gc.mark(&mut self.mem, Value::Table(m));
-                            }
-                            // A table weak both ways keeps nothing alive; the
-                            // strings of the entries that stay are marked
-                            // when the weak tables are cleared.
-                            let entries = t.entries().take(if weak_keys && weak_values {
-                                0
-                            } else {
-                                usize::MAX
-                            });
-                            for (k, v) in entries {
-                                *budget = budget.saturating_sub(2);
-                                if !weak_keys || !is_collectable(k) {
-                                    self.gc.mark(&mut self.mem, k);
-                                }
-                                let key_alive = !is_collectable(k) || self.gc.is_marked(k);
-                                if (!weak_values || !is_collectable(v))
-                                    && (!weak_keys || key_alive || !is_collectable(v))
-                                {
-                                    self.gc.mark(&mut self.mem, v);
-                                }
-                            }
-                        }
-                    }
-                }
-                Gray::Closure(i) => {
-                    let mut ups = Vec::new();
-                    if let Some(c) = self.closures.at(i) {
-                        ups.extend_from_slice(&c.upvals);
-                        c.proto.constants_for_gc(self.epoch, &mut scratch);
-                    }
-                    *budget = budget.saturating_sub(ups.len());
-                    for u in ups {
-                        self.gc.mark_upval(&mut self.mem, u);
-                    }
-                }
-                Gray::Upval(i) => match self.upvals.at(i) {
-                    Some(Upval::Closed(v)) => scratch.push(*v),
-                    Some(Upval::Open { thread, .. }) => {
-                        if let Some(o) = info.get(*thread as usize).and_then(|i| i.object) {
-                            self.gc.mark(&mut self.mem, Value::Thread(o));
-                        }
-                    }
-                    None => {}
-                },
-                Gray::Thread(i) => {
-                    self.thread_queue.push(i);
-                }
-                Gray::Native(i) => {
-                    if let Some(n) = self.natives.at(i) {
-                        scratch.extend_from_slice(&n.upvals);
-                    }
-                }
+        if pending.links.is_empty() {
+            while *budget > 0 {
+                let Some(gray) = self.gc.gray.pop() else {
+                    return true;
+                };
+                self.trace(gray, info, budget, &mut scratch);
             }
-            *budget = budget.saturating_sub(1 + scratch.len());
-            for &v in &scratch {
-                if !matches!(
-                    v,
-                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                ) {
-                    self.gc.mark(&mut self.mem, v);
+        } else {
+            while *budget > 0 {
+                let Some(gray) = self.gc.gray.pop() else {
+                    return true;
+                };
+                let (kind, slot) = match gray {
+                    Gray::Table(i) => (0, i),
+                    Gray::Closure(i) => (1, i),
+                    Gray::Native(i) => (2, i),
+                    Gray::Thread(i) => (3, i),
+                    Gray::TablePart { .. } | Gray::Upval(_) => {
+                        self.trace(gray, info, budget, &mut scratch);
+                        continue;
+                    }
+                };
+                if let Some(head) = pending.heads[kind].get_mut(slot as usize) {
+                    let mut link = std::mem::replace(head, NONE);
+                    while link != NONE {
+                        let (item, owner, next) = pending.links[link as usize];
+                        if owner == NONE {
+                            self.gc.mark(&mut self.mem, item);
+                        } else if let Some(t) = self.tables.at(owner) {
+                            self.gc
+                                .mark(&mut self.mem, t.get_hash(item, &self.strings, self.seed));
+                        }
+                        *budget -= 1;
+                        if *budget == 0 {
+                            // One key can occur in many weak tables. Finish
+                            // its list and trace the key in a later slice.
+                            *head = next;
+                            self.gc.enqueue(&mut self.mem, gray);
+                            return false;
+                        }
+                        link = next;
+                    }
                 }
+                self.trace(gray, info, budget, &mut scratch);
             }
         }
         self.gc.gray.is_empty()
     }
 
+    #[inline(always)]
+    fn trace(
+        &mut self,
+        gray: Gray,
+        info: &[crate::coro::Info],
+        budget: &mut usize,
+        scratch: &mut Vec<Value>,
+    ) {
+        match gray {
+            Gray::Table(i) | Gray::TablePart { idx: i, .. } => {
+                if let Some(t) = self.tables.at(i) {
+                    if t.positions() == 0 {
+                        if let Some(m) = t.meta {
+                            self.gc.mark(&mut self.mem, Value::Table(m));
+                        }
+                        *budget -= 1;
+                        return;
+                    }
+                    let (weak_keys, weak_values) = if t.meta.is_none() {
+                        (false, false)
+                    } else {
+                        self.weakness(t)
+                    };
+                    if !(weak_keys || weak_values) {
+                        // Entries that moved may have moved behind the
+                        // position reached: then trace again from 0.
+                        let from = match gray {
+                            Gray::TablePart { from, moves, .. } if moves == t.moves => {
+                                crate::cov::hit_str("gc: table part");
+                                from as usize
+                            }
+                            _ => 0,
+                        };
+                        // Positions are kept as u32: a table with more
+                        // is traced whole.
+                        let part = if t.positions() > u32::MAX as usize {
+                            usize::MAX
+                        } else if t.positions() <= BATCH
+                            || self.mem.limit.saturating_sub(self.mem.total()) >= 128 << 10
+                        {
+                            // Amortize the continuation on large tables
+                            // when the gray stack has room to grow.
+                            1024
+                        } else {
+                            BATCH
+                        };
+                        let next = from.saturating_add(part).min(t.positions());
+                        if next < t.positions() {
+                            self.gc.enqueue(
+                                &mut self.mem,
+                                Gray::TablePart {
+                                    idx: i,
+                                    from: next as u32,
+                                    moves: t.moves,
+                                },
+                            );
+                        }
+                        let work = t.mark_part(from, next, &mut self.gc, &mut self.mem);
+                        *budget = budget.saturating_sub(work);
+                    } else {
+                        push_kept!(self.mem, self.weak, (i, weak_keys, weak_values));
+                        if let Some(m) = t.meta {
+                            self.gc.mark(&mut self.mem, Value::Table(m));
+                        }
+                        // Process weak keys together after tracing the roots.
+                        // Clearing marks surviving strings.
+                        if !weak_keys {
+                            *budget = budget.saturating_sub(t.positions());
+                            for (k, _) in t.entries() {
+                                self.gc.mark(&mut self.mem, k);
+                            }
+                        }
+                    }
+                }
+            }
+            Gray::Closure(i) => {
+                if let Some(c) = self.closures.at(i) {
+                    c.proto.constants_for_gc(self.epoch, scratch);
+                    *budget = budget.saturating_sub(c.upvals.len());
+                    for &u in c.upvals.iter() {
+                        self.gc.mark_upval(&mut self.mem, u);
+                    }
+                }
+            }
+            Gray::Upval(i) => match self.upvals.at(i) {
+                Some(Upval::Closed(v)) => scratch.push(*v),
+                Some(Upval::Open { thread, .. }) => {
+                    if let Some(o) = info.get(*thread as usize).and_then(|i| i.object) {
+                        self.gc.mark(&mut self.mem, Value::Thread(o));
+                    }
+                }
+                None => {}
+            },
+            Gray::Thread(i) => {
+                self.thread_queue.push(i);
+            }
+            Gray::Native(i) => {
+                if let Some(n) = self.natives.at(i) {
+                    scratch.extend_from_slice(&n.upvals);
+                }
+            }
+        }
+        *budget = budget.saturating_sub(1 + scratch.len());
+        for &v in scratch.iter() {
+            if !matches!(
+                v,
+                Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            ) {
+                self.gc.mark(&mut self.mem, v);
+            }
+        }
+        scratch.clear();
+    }
+
     /// Traces everything still gray, and the values of ephemerons whose
     /// keys turn out to be alive.
     /// Stops when the VM needs to trace stacks. Returns the units of work done.
-    pub(crate) fn propagate(&mut self, info: &[crate::coro::Info]) -> usize {
+    pub(crate) fn propagate(
+        &mut self,
+        pending: &mut Ephemerons,
+        info: &[crate::coro::Info],
+    ) -> usize {
         let mut work = 0usize;
         loop {
             let mut all = usize::MAX;
-            self.propagate_some(info, &mut all);
+            self.propagate_some(pending, info, &mut all);
             work = work.saturating_add(usize::MAX - all);
             if !self.thread_queue.is_empty() {
                 break;
             }
-            self.mark_ephemerons();
+            work = work.saturating_add(self.mark_ephemerons(pending, None));
             if self.gc.gray.is_empty() {
+                if !self.weak.is_empty() {
+                    pending.release(&mut self.mem);
+                }
                 break;
             }
         }
         work
-    }
-
-    /// The slots of the weak tables found this cycle, which clearing them
-    /// looks at.
-    pub(crate) fn weak_slots(&self) -> usize {
-        self.weak
-            .iter()
-            .filter_map(|&(i, _, _)| self.tables.at(i))
-            .map(|t| t.positions())
-            .sum()
     }
 
     /// Whether a table's metatable makes its keys or values weak.
@@ -1778,19 +1897,83 @@ impl Heap {
         }
     }
 
-    /// Marks the values of weak-key tables whose keys are alive.
-    fn mark_ephemerons(&mut self) {
-        for &(i, weak_keys, weak_values) in &self.weak {
-            if !weak_keys || weak_values {
+    /// A key already marked needs no link. Other keys pass through the
+    /// gray stack if reached, including through a suspended thread.
+    /// New entries in a scanned table pass the normal write barrier.
+    /// Only atomic runs without a budget.
+    pub(crate) fn mark_ephemerons(
+        &mut self,
+        pending: &mut Ephemerons,
+        budget: Option<usize>,
+    ) -> usize {
+        let limit = budget.unwrap_or(usize::MAX);
+        if budget.is_some() && pending.refused {
+            return 0;
+        }
+        let mut work = 0usize;
+        'scan: while pending.scanned < self.weak.len() && work < limit {
+            let (i, weak_keys, weak_values) = self.weak[pending.scanned];
+            let Some(t) = self.tables.at(i).filter(|_| weak_keys && !weak_values) else {
+                work = work.saturating_add(1);
+                pending.scanned += 1;
                 continue;
-            }
-            let Some(t) = self.tables.at(i) else { continue };
-            for (k, v) in t.entries() {
-                if is_collectable(v) && !self.gc.is_marked(v) && self.gc.is_marked(k) {
+            };
+            // A rehash can move an unseen key behind the cursor. Existing
+            // links still look up the current entry by key.
+            let from = if pending.moves == t.moves {
+                pending.position
+            } else {
+                0
+            };
+            pending.moves = t.moves;
+            let end = if budget.is_some() {
+                t.positions().min(from.saturating_add(1024))
+            } else {
+                t.positions()
+            };
+            for (pos, k, v) in t.entries_in(from, end) {
+                if !is_collectable(v) || self.gc.is_marked(v) {
+                    continue;
+                }
+                if !is_collectable(k) || self.gc.is_marked(k) {
                     self.gc.mark(&mut self.mem, v);
+                    continue;
+                }
+                if pending.refused {
+                    continue;
+                }
+                let entry = if budget.is_some() { (k, i) } else { (v, NONE) };
+                match pending.wait(&mut self.mem, &self.gc, k, entry, &mut work, limit) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        pending.position = pos;
+                        return work.saturating_add((pos + 1 - from) * 2);
+                    }
+                    Err(_) => {
+                        // A partial index cannot prove convergence. Give it
+                        // back and pay for full passes in atomic.
+                        work = work.saturating_add((pos + 1 - from).saturating_mul(2));
+                        pending.release(&mut self.mem);
+                        pending.refused = true;
+                        if budget.is_some() {
+                            return work;
+                        }
+                        continue 'scan;
+                    }
                 }
             }
+            work = work.saturating_add((end - from).saturating_mul(2).max(1));
+            if end == t.positions() {
+                pending.scanned += 1;
+                pending.position = 0;
+            } else {
+                pending.position = end;
+            }
         }
+        if pending.refused {
+            pending.scanned = 0;
+        }
+        work
     }
 
     /// How many weak tables marking has found so far.
@@ -1798,29 +1981,21 @@ impl Heap {
         self.weak.len()
     }
 
-    /// Clears the entries of weak tables (from the `from`th found) whose
-    /// values were not reached; before the sweep frees them.
-    pub(crate) fn clear_weak_values(&mut self, from: usize) {
-        self.clear_weak(from, |gc, weak_keys, weak_values, k, v| {
-            let _ = (weak_keys, k);
-            weak_values && is_collectable(v) && !gc.is_marked(v)
-        });
-    }
-
-    /// Clears the entries of weak-key tables whose keys were not reached.
-    pub(crate) fn clear_weak_keys(&mut self) {
-        self.clear_weak(0, |gc, weak_keys, weak_values, k, v| {
-            let _ = (weak_values, v);
-            weak_keys && is_collectable(k) && !gc.is_marked(k)
-        });
-    }
-
-    fn clear_weak(&mut self, from: usize, doomed: impl Fn(&Gc, bool, bool, Value, Value) -> bool) {
+    /// Clear weak values before resurrection, weak keys afterwards.
+    pub(crate) fn clear_weak(&mut self, from: usize, keys: bool) -> usize {
+        let mut work = 0usize;
         for &(i, weak_keys, weak_values) in self.weak.get(from..).unwrap_or(&[]) {
+            work = work.saturating_add(1);
+            let weak = if keys { weak_keys } else { weak_values };
+            if !weak {
+                continue;
+            }
             let Some(t) = self.tables.at(i) else { continue };
+            work = work.saturating_add(t.positions().saturating_mul(2));
             let mut gone = Vec::new();
             for (k, v) in t.entries() {
-                if doomed(&self.gc, weak_keys, weak_values, k, v) {
+                let weak = if keys { k } else { v };
+                if is_collectable(weak) && !self.gc.is_marked(weak) {
                     gone.push(k);
                 } else {
                     // Strings are values, never removed from weak tables:
@@ -1850,6 +2025,7 @@ impl Heap {
                 }
             }
         }
+        work
     }
 
     // ---- finalizers ----
@@ -1933,12 +2109,16 @@ impl Heap {
     }
 
     /// Tables waiting for their finalizers are roots.
-    pub(crate) fn mark_finalizing(&mut self, info: &[crate::coro::Info]) -> usize {
+    pub(crate) fn mark_finalizing(
+        &mut self,
+        pending: &mut Ephemerons,
+        info: &[crate::coro::Info],
+    ) -> usize {
         let mut work = 0usize;
         for i in 0..self.tobefnz.len() {
             let t = self.tobefnz[i];
             self.gc.mark(&mut self.mem, Value::Table(t));
-            work = work.saturating_add(self.trace_batch(info));
+            work = work.saturating_add(self.trace_batch(pending, info));
         }
         work
     }
@@ -2121,15 +2301,184 @@ impl Heap {
 mod tests {
     use super::*;
 
+    fn store(h: &mut Heap, t: TableRef, key: Value, value: Value) {
+        h.tables
+            .get_mut(t.idx, t.generation)
+            .set(key, value, &h.strings, h.seed, &mut h.mem)
+            .unwrap();
+        h.barrier_table(t, key, value);
+    }
+
+    #[test]
+    fn waiting_entries_follow_edits_between_slices() {
+        let mut h = Heap::new();
+        let key = Value::Table(h.new_table(0, 0).unwrap());
+        let old = Value::Table(h.new_table(0, 0).unwrap());
+        let kept = Value::Table(h.new_table(0, 0).unwrap());
+        let mut owners = Vec::new();
+        for i in 0..32 {
+            let t = h.new_table(0, 1).unwrap();
+            let v = match i {
+                0 | 1 => old,
+                2 => kept,
+                _ => Value::Table(h.new_table(0, 0).unwrap()),
+            };
+            store(&mut h, t, key, v);
+            owners.push(t);
+        }
+        h.start_collection();
+        let mut pending = Ephemerons::default();
+        for &t in &owners {
+            set_mark(&mut h.gc.tables, t.idx);
+            push_kept!(h.mem, h.weak, (t.idx, true, false));
+        }
+        h.mark_ephemerons(&mut pending, Some(usize::MAX));
+        assert_eq!(pending.links.len(), owners.len());
+        assert_eq!(h.mem.total(), h.inventory() + pending.bytes);
+        let young = Value::Table(h.new_table(0, 0).unwrap());
+        store(&mut h, owners[0], key, Value::Nil);
+        store(&mut h, owners[1], key, young);
+        for i in 1..100 {
+            store(&mut h, owners[2], Value::Int(i), Value::Int(i));
+        }
+        assert!(!h.propagate_some(&mut pending, &[], &mut 1));
+        assert!(h.propagate(&mut pending, &[]) >= owners.len() - 1);
+        assert!(h.gc.is_marked(young) && h.gc.is_marked(kept));
+        assert!(!h.gc.is_marked(old));
+        assert_eq!(pending.bytes, 0);
+        assert_eq!(h.mem.total(), h.inventory() + pending.bytes);
+    }
+
+    fn chain_work(n: usize, many: bool, order: usize, refuse: usize, slice: usize) -> usize {
+        let mut h = Heap::new();
+        h.seed = 17;
+        let mode = h.new_str(b"__mode").unwrap();
+        let k = h.new_str(b"k").unwrap();
+        h.mode_key = Some(mode);
+        let mt = h.new_table(0, 1).unwrap();
+        store(&mut h, mt, Value::Str(mode), Value::Str(k));
+        let keys: Vec<_> = (0..=n)
+            .map(|_| Value::Table(h.new_table(0, 0).unwrap()))
+            .collect();
+        let mut tables = Vec::new();
+        for j in 0..n {
+            if many || j == 0 {
+                let t = h.new_table(0, 0).unwrap();
+                h.table_mut(t).meta = Some(mt);
+                tables.push(t);
+            }
+            let i = match order {
+                0 => j,
+                1 => n - 1 - j,
+                _ => (j * 137 + 31) % n,
+            };
+            let bridge = h.new_table(1, 0).unwrap();
+            store(&mut h, bridge, Value::Int(1), keys[i + 1]);
+            store(
+                &mut h,
+                *tables.last().unwrap(),
+                keys[i],
+                Value::Table(bridge),
+            );
+        }
+        h.start_collection();
+        let mut pending = Ephemerons::default();
+        for t in tables {
+            h.mark_table(t);
+            let mut budget = usize::MAX;
+            h.propagate_some(&mut pending, &[], &mut budget);
+        }
+        // A root reached after the weak tables have been traced.
+        h.mark(keys[0]);
+        let before = h.mem.used;
+        if refuse == usize::MAX {
+            h.mem.limit = h.mem.total();
+        } else {
+            h.mem.refuse = refuse;
+        }
+        let mut work = 0;
+        if slice != 0 {
+            loop {
+                let scan = h.mark_ephemerons(&mut pending, Some(slice));
+                assert!(scan <= slice + 2048, "{scan} units in a slice of {slice}");
+                if scan == 0 {
+                    break;
+                }
+                work += scan;
+            }
+            assert_eq!(pending.scanned, h.weak.len());
+        }
+        work += h.propagate(&mut pending, &[]);
+        assert!(keys.iter().all(|&v| h.gc.is_marked(v)));
+        assert_eq!(before, h.mem.used);
+        assert_eq!(h.inventory(), h.mem.total());
+        assert!(work >= n * 2, "unpaid scans: {work} for {n} links");
+        work
+    }
+
+    #[test]
+    fn rehash_during_ephemeron_scan() {
+        let mut h = Heap::new();
+        let mut pending = Ephemerons::default();
+        let t = h.new_table(0, 2048).unwrap();
+        let mut keys = Vec::new();
+        for _ in 0..1500 {
+            let k = Value::Table(h.new_table(0, 0).unwrap());
+            let v = Value::Table(h.new_table(0, 0).unwrap());
+            store(&mut h, t, k, v);
+            keys.push((k, v));
+        }
+        h.start_collection();
+        set_mark(&mut h.gc.tables, t.idx);
+        push_kept!(h.mem, h.weak, (t.idx, true, false));
+        h.mark_ephemerons(&mut pending, Some(3500));
+        assert_eq!(pending.position, 1024);
+        for i in 1..=2048 {
+            store(&mut h, t, Value::Int(-i), Value::Int(i));
+        }
+        assert_ne!(pending.moves, h.table(t).moves);
+        while h.mark_ephemerons(&mut pending, Some(100)) != 0 {}
+        for &(k, _) in &keys {
+            h.mark(k);
+        }
+        h.propagate(&mut pending, &[]);
+        assert!(keys.iter().all(|&(_, v)| h.gc.is_marked(v)));
+    }
+
+    #[test]
+    fn ephemeron_scans_stop_within_one_part() {
+        for many in [false, true] {
+            chain_work(8192, many, 2, 0, 127);
+        }
+    }
+
+    #[test]
+    fn ephemeron_work_tracks_links() {
+        for many in [false, true] {
+            for order in 0..3 {
+                let small = chain_work(128, many, order, 0, 0);
+                let large = chain_work(1024, many, order, 0, 0);
+                assert!(large <= 10 * small);
+                // One head array and links of capacities 16, 32, 64, 128.
+                // With no index only one bridge per pass becomes reachable.
+                for refuse in (1..=5).chain([usize::MAX]) {
+                    let work = chain_work(128, many, order, refuse, 0);
+                    assert!(work >= 128 * 128);
+                }
+            }
+        }
+    }
+
     #[test]
     fn waiting_threads_do_not_end_marking() {
         let mut h = Heap::new();
         h.start_collection();
+        let mut pending = Ephemerons::default();
         for i in 0..32 {
             let t = h.new_thread(i).unwrap();
             h.mark(Value::Thread(t));
         }
-        assert!(h.propagate_some(&[], &mut 128));
+        assert!(h.propagate_some(&mut pending, &[], &mut 128));
     }
 
     #[test]
@@ -2158,8 +2507,9 @@ mod tests {
         h.mem.limit = 1 << 26;
         let t = h.new_table(1024, 0).unwrap();
         h.start_collection();
+        let mut pending = Ephemerons::default();
         h.mark_table(t);
-        h.propagate_some(&[], &mut 1);
+        h.propagate_some(&mut pending, &[], &mut 1);
         assert!(h.gc.gray.is_empty());
     }
 
@@ -2171,10 +2521,11 @@ mod tests {
             h.register(t, false, true).unwrap();
         }
         h.start_collection();
+        let mut pending = Ephemerons::default();
         h.mark_table(h.finobj[0]);
         let before = h.mem.total();
         assert!(h.separate_unreached());
-        h.mark_finalizing(&[]);
+        h.mark_finalizing(&mut pending, &[]);
         assert_eq!(h.inventory(), h.mem.total());
         assert!(h.mem.total() <= before + 4096);
     }

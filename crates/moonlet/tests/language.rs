@@ -478,3 +478,75 @@ fn a_waiting_coroutine_keeps_only_what_it_uses() {
         "##,
     );
 }
+
+#[test]
+fn ephemeron_chains() {
+    run(
+        "ephemerons",
+        r#"
+        local function weak(mode) return setmetatable({}, {__mode = mode}) end
+        local function collect() collectgarbage() collectgarbage() end
+        local a, b = weak("k"), weak("k")
+        local values, both = weak("v"), weak("kv")
+        local root, other = {}, {}
+        do
+            local mid, join, tail = {}, {}, {}
+            a[root], a[other], b[mid], a[join] = mid, join, {join}, tail
+            values[1], values[2], values[3] = mid, join, tail
+            both[join] = tail
+        end
+        collect()
+        assert(a[a[other]] == values[3] and b[a[root]][1] == values[2])
+        assert(both[values[2]] == values[3] and values[3])
+        b[a[root]] = nil
+        collect()
+        assert(values[2] and values[3])
+        other = nil
+        collect()
+        assert(values[1] and not values[2] and not values[3] and not next(both))
+        root = nil
+        do
+            local x, y, z = {}, {}, {}
+            a[x], b[y], a[z] = y, x, {z}
+        end
+        collect()
+        assert(not next(a) and not next(b) and not next(values))
+
+        local seen = false
+        do
+            local k = setmetatable({}, {__gc = function(self)
+                seen = a[self] and b[a[self]] == 42 and values[1] == nil
+            end})
+            a[k] = {}
+            b[a[k]] = 42
+            values[1] = k
+        end
+        collect()
+        assert(seen and not next(a) and not next(b))
+
+        local t = weak("k")
+        t[1], t[1.5], t["keep"], t[print] = {}, {}, {}, {}
+        collect()
+        assert(t[1] and t[1.5] and t.keep and t[print])
+        setmetatable(t, nil)
+        t[{}] = 51
+        collect()
+        setmetatable(t, {__mode = "k"})
+        collect()
+        for _, v in pairs(t) do assert(v ~= 51) end
+
+        local function suspend(k) coroutine.yield() return k end
+        local co = coroutine.create(suspend)
+        a[co] = {}
+        do
+            local key = function() end
+            a[key] = {}
+            b[a[key]] = 42
+            assert(coroutine.resume(co, key))
+        end
+        collect()
+        local ok, key = coroutine.resume(co)
+        assert(ok and a[co] and b[a[key]] == 42)
+    "#,
+    );
+}

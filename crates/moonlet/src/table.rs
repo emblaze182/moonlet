@@ -9,7 +9,7 @@
 //! to nil keeps its node (a dead key) so `next` can go on from it during a
 //! traversal; dead keys are dropped when the part is rebuilt.
 
-use crate::heap::{Arena, LuaStr, Mem, MemoryError};
+use crate::heap::{Arena, Gc, LuaStr, Mem, MemoryError};
 use crate::number::float_to_int;
 use crate::value::{ClosureRef, NativeRef, StrRef, TableRef, ThreadRef, Value};
 
@@ -473,7 +473,7 @@ impl Table {
         }
     }
 
-    fn get_hash(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> Value {
+    pub(crate) fn get_hash(&self, key: Value, strings: &Arena<LuaStr>, seed: u64) -> Value {
         match self.find(key, strings, seed) {
             Some(i) => self.nodes[i].val,
             None => Value::Nil,
@@ -675,6 +675,7 @@ impl Table {
         Ok(())
     }
 
+    #[inline]
     fn reserve_arr(&mut self, extra: usize, mem: &mut Mem) -> Result<(), MemoryError> {
         let need = self.arr.len() + extra;
         if need > self.arr.capacity() {
@@ -947,61 +948,62 @@ impl Table {
         self.arr.len() + self.nodes.len()
     }
 
-    /// The values the table holds, keys included, for the collector: for
-    /// about `max` entries from position `from` (the array part's, then the
-    /// hash part's), with the metatable at position 0. Dead entries keep
-    /// nothing alive: their keys are compared by identity and generation
-    /// only, so a freed key can never match a new object. Returns the
-    /// position to go on from, if the table is not done.
-    pub(crate) fn values_for_gc_part(
-        &self,
-        from: usize,
-        max: usize,
-        out: &mut Vec<Value>,
-    ) -> Option<usize> {
+    /// Trace a range of positions directly, without copying the entries.
+    /// Dead keys are compared by identity and generation only.
+    pub(crate) fn mark_part(&self, from: usize, end: usize, gc: &mut Gc, mem: &mut Mem) -> usize {
+        let mut work = 0;
         if from == 0
             && let Some(m) = self.meta
         {
-            out.push(Value::Table(m));
+            gc.mark(mem, Value::Table(m));
+            work += 1;
         }
-        let total = self.arr.len() + self.nodes.len();
-        let end = from.saturating_add(max).min(total);
         let arr_end = end.min(self.arr.len());
         if from < arr_end {
-            out.extend(
-                self.arr[from..arr_end]
-                    .iter()
-                    .copied()
-                    .filter(|v| !v.is_nil()),
-            );
+            for &v in &self.arr[from..arr_end] {
+                if !v.is_nil() {
+                    gc.mark(mem, v);
+                    work += 1;
+                }
+            }
         }
-        let nodes_from = from.max(self.arr.len()) - self.arr.len();
+        let nodes_from = from.saturating_sub(self.arr.len());
         let nodes_end = end.saturating_sub(self.arr.len());
         if nodes_from < nodes_end {
             for node in &self.nodes[nodes_from..nodes_end] {
                 if !node.val.is_nil() {
-                    out.push(node.key());
-                    out.push(node.val);
+                    gc.mark(mem, node.key());
+                    gc.mark(mem, node.val);
+                    work += 2;
                 }
             }
         }
-        (end < total).then_some(end)
+        work
     }
 
     /// The live entries: the array part's (with integer keys), then the
     /// hash part's.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
-        let arr = self
-            .arr
+        self.entries_in(0, self.positions()).map(|(_, k, v)| (k, v))
+    }
+
+    /// Bound the scan by positions, including empty and dead slots.
+    pub(crate) fn entries_in(
+        &self,
+        from: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, Value, Value)> + '_ {
+        let n = self.arr.len();
+        let arr = self.arr[from.min(n)..end.min(n)]
             .iter()
             .enumerate()
             .filter(|(_, v)| !v.is_nil())
-            .map(|(i, v)| (Value::Int(i as i64 + 1), *v));
-        let hash = self
-            .nodes
+            .map(move |(i, v)| (from + i, Value::Int((from + i + 1) as i64), *v));
+        let hash = self.nodes[from.saturating_sub(n)..end.saturating_sub(n)]
             .iter()
-            .filter(|n| !n.val.is_nil())
-            .map(|n| (n.key(), n.val));
+            .enumerate()
+            .filter(|(_, node)| !node.val.is_nil())
+            .map(move |(i, node)| (from.max(n) + i, node.key(), node.val));
         arr.chain(hash)
     }
 }

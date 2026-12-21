@@ -1,7 +1,7 @@
 //! The virtual machine: one loop that runs Lua functions on its own stack
 //! of frames, never recursing on the Rust stack for Lua calls.
 
-use crate::heap::{Heap, Mem, MemoryError, Native, NativeKind, Phase, Upval};
+use crate::heap::{Ephemerons, Heap, Mem, MemoryError, Native, NativeKind, Phase, Upval};
 use crate::number::*;
 use crate::proto::*;
 use crate::table::KeyError;
@@ -564,6 +564,7 @@ pub(crate) struct Vm {
     then: Cont,
     pub(crate) host: std::rc::Weak<crate::api::Inner>,
     next_root: usize,
+    ephemerons: Ephemerons,
 }
 
 const _: () = {
@@ -773,6 +774,7 @@ impl Vm {
             then: Cont::Running,
             host: std::rc::Weak::new(),
             next_root: 0,
+            ephemerons: Ephemerons::default(),
         })
     }
 
@@ -1491,7 +1493,9 @@ impl Vm {
                 Phase::Pause => self.start_cycle(),
                 Phase::Mark => {
                     let before = left;
-                    let done = self.heap.propagate_some(&self.info, &mut left);
+                    let done =
+                        self.heap
+                            .propagate_some(&mut self.ephemerons, &self.info, &mut left);
                     self.heap.mark_work = self.heap.mark_work.saturating_add(before - left);
                     if !done {
                         break false;
@@ -1508,6 +1512,24 @@ impl Vm {
                         }
                         left -= end - self.next_root;
                         self.next_root = end;
+                        continue;
+                    }
+                    if left == 0 {
+                        break false;
+                    }
+                    let scan = self.heap.mark_ephemerons(&mut self.ephemerons, Some(left));
+                    if scan != 0 {
+                        self.heap.mark_work = self.heap.mark_work.saturating_add(scan);
+                        // Only the last part can exceed the slice. Charge
+                        // its excess here, the rest through the usual budget.
+                        let extra = scan.saturating_sub(left);
+                        self.steps = self
+                            .steps
+                            .saturating_sub((extra / GC_UNITS_PER_STEP) as i64);
+                        left = left.saturating_sub(scan);
+                        if left == 0 {
+                            break false;
+                        }
                         continue;
                     }
                     self.atomic(call_end);
@@ -1622,6 +1644,10 @@ impl Vm {
     fn start_cycle(&mut self) {
         self.release_dropped();
         crate::cov::hit_str("gc: cycle");
+        // A full or emergency collection can interrupt incremental marking.
+        if self.heap.weak_found() != 0 {
+            self.ephemerons.release(&mut self.heap.mem);
+        }
         self.heap.start_collection();
         self.next_root = 0;
         self.mark_fixed_roots();
@@ -1655,7 +1681,7 @@ impl Vm {
         if let Some(k) = self.heap.gc_key {
             self.heap.mark(Value::Str(k));
         }
-        let work = self.heap.mark_finalizing(&self.info);
+        let work = self.heap.mark_finalizing(&mut self.ephemerons, &self.info);
         self.steps = self.steps.saturating_sub((work / GC_UNITS_PER_STEP) as i64);
     }
 
@@ -1675,12 +1701,12 @@ impl Vm {
         for i in 0..top {
             let v = self.stack[i];
             self.heap.mark(v);
-            work += self.heap.trace_batch(&self.info);
+            work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
         }
         self.mark_fixed_roots();
         for &v in self.roots.iter().flatten() {
             self.heap.mark(v);
-            work += self.heap.trace_batch(&self.info);
+            work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
         }
         self.heap.mark(self.error_slot);
         // A dying coroutine may need to grow its traceback before it
@@ -1704,7 +1730,7 @@ impl Vm {
             for v in held.drain(..) {
                 self.heap.mark(v);
             }
-            work += self.heap.trace_batch(&self.info);
+            work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
         }
         for e in &self.unwinding {
             e.values(&mut held);
@@ -1720,7 +1746,7 @@ impl Vm {
             let id = self.resume_chain.get(i).copied().unwrap_or(0);
             if id != self.current {
                 work = work.saturating_add(self.mark_thread(id, &mut values));
-                work += self.heap.trace_batch(&self.info);
+                work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
             }
         }
         if let Some(o) = self.info.get(self.current as usize).and_then(|i| i.object) {
@@ -1731,16 +1757,15 @@ impl Vm {
         // Weak values go before finalizers can see them; weak keys only
         // after, so a finalizer still finds what its object keys.
         let found_before = self.heap.weak_found();
-        self.heap.clear_weak_values(0);
+        work = work.saturating_add(self.heap.clear_weak(0, false));
         if self.heap.separate_unreached() {
             self.heap.mark_work = self.heap.mark_work.saturating_add(work);
-            let pending = self.heap.mark_finalizing(&self.info);
+            let pending = self.heap.mark_finalizing(&mut self.ephemerons, &self.info);
             self.heap.revival_work = pending.saturating_add(self.mark_to_fixpoint(Vec::new()));
             work = work.saturating_add(self.heap.revival_work);
         }
-        self.heap.clear_weak_keys();
-        self.heap.clear_weak_values(found_before);
-        work = work.saturating_add(self.heap.weak_slots().saturating_mul(3));
+        work = work.saturating_add(self.heap.clear_weak(0, true));
+        work = work.saturating_add(self.heap.clear_weak(found_before, false));
         self.steps = self.steps.saturating_sub((work / GC_UNITS_PER_STEP) as i64);
         self.heap.gc.phase = Phase::Sweep;
         self.shrink(top);
@@ -1758,7 +1783,7 @@ impl Vm {
         held.extend(info.object.map(Value::Thread));
         for &v in &s.stack[..extent] {
             self.heap.mark(v);
-            work += self.heap.trace_batch(&self.info);
+            work += self.heap.trace_batch(&mut self.ephemerons, &self.info);
         }
         for f in &s.frames {
             if let Kind::Lua { closure, .. } = f.kind {
@@ -1786,7 +1811,7 @@ impl Vm {
     fn mark_to_fixpoint(&mut self, mut values: Vec<Value>) -> usize {
         let mut work = 0usize;
         loop {
-            work = work.saturating_add(self.heap.propagate(&self.info));
+            work = work.saturating_add(self.heap.propagate(&mut self.ephemerons, &self.info));
             if self.heap.thread_queue.is_empty() {
                 break;
             }
@@ -6671,7 +6696,7 @@ mod frame_tests {
                 .map(|s| s.unwinding.capacity())
                 .sum::<usize>())
             * size_of::<RtError>();
-        bytes += vm.heap.inventory()
+        bytes += vm.heap.inventory() + vm.ephemerons.bytes
             + vm.free_ids.capacity() * size_of::<u32>()
             + vm.info.capacity() * size_of::<crate::coro::Info>()
             + vm.saved.capacity() * size_of::<crate::coro::Saved>()
