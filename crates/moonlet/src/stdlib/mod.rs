@@ -555,7 +555,7 @@ impl Vm {
 
     /// Charges the long strings read through since the last charge (see
     /// `Arena::work`), once there is a step's worth.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn charge_string_work(&mut self) -> Result<(), RtError> {
         if self.heap.strings.work.get() >= BYTES_PER_STEP {
             self.charge_steps(0)?;

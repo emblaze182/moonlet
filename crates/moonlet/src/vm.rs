@@ -532,8 +532,8 @@ pub(crate) struct Vm {
     memory_message: StrRef,
     pub step_limit: Option<u64>,
     pub pending: Option<Pending>,
-    /// For each host call in progress: the slots below belong to it.
-    host_floors: Vec<(u32, usize)>,
+    /// The current host call's thread and first free slot. Zero means no call.
+    pub(crate) host_floor: (u32, u32),
     pub host_depth: u32,
     /// An error being handled (for `xpcall`), kept alive.
     pub error_slot: Value,
@@ -771,7 +771,7 @@ impl Vm {
             steps: i64::MAX,
             step_limit: None,
             pending: None,
-            host_floors: Vec::new(),
+            host_floor: (0, 0),
             concat_pending: None,
             host_depth: 0,
             error_slot: Value::Nil,
@@ -953,7 +953,7 @@ impl Vm {
     /// as a library function's error gives it; `None` outside a host
     /// function, or when no Lua code called it.
     pub(crate) fn host_caller_position(&self) -> Option<String> {
-        if self.host_floors.is_empty() {
+        if self.host_floor.1 == 0 {
             return None;
         }
         self.position(1)
@@ -1572,11 +1572,11 @@ impl Vm {
 
     /// The first stack slot no frame uses.
     pub(crate) fn live_top(&self, call_end: Option<usize>) -> usize {
-        let mut top = self
-            .host_floors
-            .last()
-            .filter(|(id, _)| *id == self.current)
-            .map_or(0, |&(_, floor)| floor);
+        let mut top = if self.host_floor.0 == self.current {
+            self.host_floor.1 as usize
+        } else {
+            0
+        };
         // A host call keeps its arguments just as a built-in does.
         // A nested Lua call starts above them (last.base > end).
         let call_end = call_end.or_else(|| (top != 0).then_some(top));
@@ -1881,7 +1881,9 @@ impl Vm {
     // ---- calls ----
 
     /// Calls the value at `func` with the `nargs` values after it.
-    #[inline]
+    /// Keep the host check out of the loop's library call. The other
+    /// calls need more registers saved than a host request does.
+    #[inline(never)]
     pub(crate) fn call_value(
         &mut self,
         func: usize,
@@ -1889,13 +1891,27 @@ impl Vm {
         nres: i32,
         ret: Ret,
     ) -> Result<Called, RtError> {
-        match self.stack[func] {
-            Value::Closure(c) => self.push_lua(c, func, nargs, nres, ret, false),
-            _ => self.call_other(func, nargs, nres, ret),
+        if let Some(&Value::Native(n)) = self.stack.get(func)
+            && n.generation & NativeRef::HOST != 0
+            && self.hook.mask & crate::hook::MASK_CALL == 0
+        {
+            self.request_host(n, func, nargs, nres, ret);
+            return Ok(Called::Host);
         }
+        self.call_other(func, nargs, nres, ret)
     }
 
-    /// `call_value` for anything but a Lua function.
+    fn request_host(&mut self, native: NativeRef, func: usize, nargs: usize, nres: i32, ret: Ret) {
+        self.pending = Some(Pending {
+            native,
+            func,
+            nargs,
+            nres,
+            ret,
+        });
+    }
+
+    /// Calls with a hook, Lua functions, built-ins and `__call`.
     #[inline(never)]
     fn call_other(
         &mut self,
@@ -1904,8 +1920,11 @@ impl Vm {
         nres: i32,
         ret: Ret,
     ) -> Result<Called, RtError> {
+        if let Value::Closure(c) = self.stack[func] {
+            return self.push_lua(c, func, nargs, nres, ret, false);
+        }
         if let Value::Native(n) = self.stack[func] {
-            return match self.heap.native(n).kind.clone() {
+            return match self.heap.native(n).kind {
                 NativeKind::Builtin(f) => self.call_builtin(f, n, func, nargs, nres, ret, false),
                 NativeKind::Host(_) => {
                     if self.hook.mask & crate::hook::MASK_CALL != 0
@@ -1913,13 +1932,7 @@ impl Vm {
                     {
                         return Ok(c);
                     }
-                    self.pending = Some(Pending {
-                        func,
-                        nargs,
-                        nres,
-                        ret,
-                        native: n,
-                    });
+                    self.request_host(n, func, nargs, nres, ret);
                     Ok(Called::Host)
                 }
             };
@@ -2492,13 +2505,7 @@ impl Vm {
                         vm.call_builtin_now(f, n, func, nargs, nres, ret, false)
                     }),
                     NativeKind::Host(_) => {
-                        self.pending = Some(Pending {
-                            func,
-                            nargs,
-                            nres,
-                            ret,
-                            native: n,
-                        });
+                        self.request_host(n, func, nargs, nres, ret);
                         Ok(Called::Host)
                     }
                 }
@@ -3096,9 +3103,23 @@ impl Vm {
 
     /// Runs until the boundary frame on top has its results, or until the
     /// host must call one of its functions.
+    #[inline(always)]
     pub(crate) fn run(&mut self) -> Result<Exit, RtError> {
         loop {
-            match self.run_frames() {
+            let result = if self.heap.tobefnz.is_empty()
+                && self.concat_pending.is_none()
+                && self.steps >= 0
+                && self.hook.mask == 0
+            {
+                match self.run_top::<false>() {
+                    Ok(Some(exit)) => return Ok(exit),
+                    Ok(None) => self.run_frames(false),
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.run_frames(true)
+            };
+            match result {
                 Ok(exit) => return Ok(exit),
                 Err(e) => {
                     self.unwind(e)?;
@@ -3271,10 +3292,28 @@ impl Vm {
         self.second_try(e, None, move |vm| vm.slow_step(op, base, fi, pc))
     }
 
-    fn run_frames(&mut self) -> Result<Exit, RtError> {
+    // The first frame after a host call is usually Lua. run_lua itself
+    // checks the frame kind and hands back any other frame unchanged.
+    #[inline(always)]
+    fn run_top<const TRACE: bool>(&mut self) -> Result<Option<Exit>, RtError> {
+        // Keep the stack pointer and length in registers while Lua runs.
+        // run_lua lends the stack back for any slow instruction.
+        let mut stack = std::mem::take(&mut self.stack);
+        let next = self.run_lua::<TRACE>(&mut stack);
+        drop(std::mem::replace(&mut self.stack, stack));
+        match next {
+            Err(e) => Ok(match self.again(e)? {
+                Next::Host => Some(Exit::HostCall),
+                _ => None,
+            }),
+            ok => ok,
+        }
+    }
+
+    fn run_frames(&mut self, entering: bool) -> Result<Exit, RtError> {
         // Entering Lua or returning from the host. Results are now on
         // the stack, including those past the caller's register window.
-        if !self.heap.tobefnz.is_empty() && !self.gc_stopped {
+        if entering && !self.heap.tobefnz.is_empty() && !self.gc_stopped {
             self.start_finalizers()?;
         }
         'frames: loop {
@@ -3320,23 +3359,13 @@ impl Vm {
                 }
                 Kind::Lua { .. } => {}
             }
-            // The stack is taken out of the state while Lua runs, so its
-            // pointer and length stay in registers; `run_lua` lends it back
-            // for anything slow.
-            let mut stack = std::mem::take(&mut self.stack);
             let next = if self.hook.mask != 0 {
-                self.run_lua::<true>(&mut stack)
+                self.run_top::<true>()?
             } else {
-                self.run_lua::<false>(&mut stack)
+                self.run_top::<false>()?
             };
-            self.stack = stack;
-            match next {
-                Err(e) => match self.again(e)? {
-                    Next::Host => return Ok(Exit::HostCall),
-                    _ => continue 'frames,
-                },
-                Ok(Some(exit)) => return Ok(exit),
-                Ok(None) => continue 'frames,
+            if let Some(exit) = next {
+                return Ok(exit);
             }
         }
     }
@@ -6194,8 +6223,9 @@ impl Vm {
         });
         let func = at + 1;
         self.stack[func] = f;
-        if let Err(e) = self.call_or_collect(func + 1 + nargs, |vm| {
-            vm.call_value(func, nargs, -1, Ret::Values)
+        if let Err(e) = self.call_or_collect(func + 1 + nargs, |vm| match f {
+            Value::Closure(c) => vm.push_lua(c, func, nargs, -1, Ret::Values, false),
+            _ => vm.call_value(func, nargs, -1, Ret::Values),
         }) {
             self.unwind_entry(e)?;
         }
@@ -6234,36 +6264,50 @@ impl Vm {
     /// Takes the pending host call: the function and what
     /// to give back to `host_results` or `host_failed`. Its slots stay
     /// reserved until then.
+    #[inline]
     pub(crate) fn take_pending(&mut self) -> Option<(Pending, Rc<crate::api::HostFn>)> {
         let p = self.pending.take()?;
         let NativeKind::Host(f) = &self.heap.native(p.native).kind else {
             return None;
         };
         let f = f.clone();
-        crate::heap::push_kept!(
-            self.heap.mem,
-            self.host_floors,
-            (self.current, p.func + 1 + p.nargs)
-        );
+        self.host_floor = (self.current, (p.func + 1 + p.nargs) as u32);
         Some((p, f))
+    }
+
+    // With the right arity and no hook, scalar results can go directly
+    // to the caller, without a second move down the stack.
+    #[inline(always)]
+    pub(crate) fn host_scalars(&mut self, p: &Pending, values: &[Value]) -> bool {
+        let n = values.len();
+        if p.nres as usize == n
+            && matches!(p.ret, Ret::Values)
+            && self.hook.mask == 0
+            && n <= VALUES_PER_STEP
+        {
+            if let [v] = values {
+                self.stack[p.func] = *v;
+            } else {
+                for (dst, src) in self.stack[p.func..p.func + n].iter_mut().zip(values) {
+                    *dst = *src;
+                }
+            }
+            self.top = p.func + n;
+            return true;
+        }
+        false
     }
 
     /// Puts the host function's results in place and goes on. If it cannot,
     /// the host function failed (`host_failed`), whose slots are still kept.
-    pub(crate) fn host_results(&mut self, p: Pending, results: &[Value]) -> Result<(), RtError> {
+    #[inline(always)]
+    pub(crate) fn host_results(&mut self, p: Pending, count: usize) -> Result<(), RtError> {
         let src = p.func + 1;
-        self.ensure_stack(src + results.len() + MIN_NATIVE_STACK)?;
-        for (i, v) in results.iter().enumerate() {
-            self.stack[src + i] = *v;
-        }
         // A return hook may need a collection to push its continuation.
-        if self.hook.mask != 0
-            && let Some((_, end)) = self.host_floors.last_mut()
-        {
-            *end = src + results.len();
+        if self.hook.mask != 0 {
+            self.host_floor.1 = (src + count) as u32;
         }
-        self.native_return(p.func, src, results.len(), p.nres, p.ret)?;
-        self.host_floors.pop();
+        self.native_return(p.func, src, count, p.nres, p.ret)?;
         Ok(())
     }
 
@@ -6273,7 +6317,6 @@ impl Vm {
     /// table)", for the script and, if it is not caught, for the host.
     /// Other errors reach the host as it made them.
     pub(crate) fn host_failed(&mut self, native: NativeRef, e: RtError) -> Result<(), RtError> {
-        self.host_floors.pop();
         let e = match &*e.0 {
             Raised::Host(h) => match &**h {
                 crate::Error::BadArgument { pos, cause } => {
@@ -6837,7 +6880,6 @@ mod frame_tests {
             + (vm.roots.iter().flatten().count() + 1)
                 * (size_of::<crate::api::Root>() + 2 * size_of::<usize>())
             + (vm.events.capacity() + vm.arith_events.capacity()) * size_of::<StrRef>()
-            + vm.host_floors.capacity() * size_of::<(u32, usize)>()
             + vm.helpers.capacity() * size_of::<Option<Value>>()
             + vm.registry.capacity() * size_of::<Value>();
         for c in vm

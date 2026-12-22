@@ -11,7 +11,25 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 /// A host function as the engine keeps it.
-pub(crate) type HostFn = dyn Fn(&Lua, MultiValue) -> Result<MultiValue>;
+pub(crate) type HostFn = dyn Fn(&Lua, &mut Exchange, usize) -> std::result::Result<(), RtError>;
+
+#[cold]
+#[inline(never)]
+fn callback_error(e: Error) -> RtError {
+    match e {
+        Error::MemoryError(_) => RtError::memory(),
+        Error::StepLimit => RtError::steps(),
+        other => RtError::host(other),
+    }
+}
+
+// Calls with scalar arguments or results need neither handles nor drops.
+// Keep enough inline for the largest tuple.
+pub(crate) struct Exchange {
+    count: usize,
+    inline: [V; 12],
+    values: Vec<Value>,
+}
 
 pub(crate) struct Inner {
     pub vm: RefCell<Vm>,
@@ -111,6 +129,21 @@ pub enum Value {
 }
 
 impl Value {
+    // Scalars own nothing. Avoid calling the destructor across the
+    // crate boundary for each one that crosses the host boundary.
+    #[inline]
+    fn scalar(self) -> std::result::Result<V, Self> {
+        let v = match self {
+            Self::Nil => V::Nil,
+            Self::Boolean(b) => V::Bool(b),
+            Self::Integer(i) => V::Int(i),
+            Self::Number(f) => V::Float(f),
+            _ => return Err(self),
+        };
+        std::mem::forget(self);
+        Ok(v)
+    }
+
     /// The name `type()` gives the value: "nil", "number", "string"...
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -1087,9 +1120,47 @@ impl Lua {
         R: IntoLuaMulti,
         F: Fn(&Lua, A) -> Result<R> + 'static,
     {
-        let callback = move |lua: &Lua, args: MultiValue| {
-            let args = A::from_lua_args(args, lua)?;
-            f(lua, args)?.into_lua_multi(lua)
+        let callback = move |lua: &Lua, buf: &mut Exchange, n: usize| {
+            let args = if n != 0 {
+                A::take_args(
+                    buf.inline[..n].iter().map(|v| match *v {
+                        V::Int(i) => Value::Integer(i),
+                        V::Float(f) => Value::Number(f),
+                        V::Bool(b) => Value::Boolean(b),
+                        _ => Value::Nil,
+                    }),
+                    lua,
+                )
+            } else {
+                A::take_args(buf.values.drain(..), lua)
+            }
+            .map_err(callback_error)?;
+            let mut count = 0;
+            f(lua, args)
+                .map_err(callback_error)?
+                .push_results(
+                    lua,
+                    |v, out| {
+                        if count < buf.inline.len() && out.is_empty() {
+                            match v.scalar() {
+                                Ok(v) => {
+                                    buf.inline[count] = v;
+                                    count += 1;
+                                }
+                                Err(v) => {
+                                    std::hint::cold_path();
+                                    out.push(v)
+                                }
+                            }
+                        } else {
+                            out.push(v)
+                        }
+                    },
+                    &mut buf.values,
+                )
+                .map_err(callback_error)?;
+            buf.count = count;
+            Ok(())
         };
         let bytes = Native::callback_bytes(&callback);
         let mut callback = Some(callback);
@@ -1391,43 +1462,78 @@ impl Lua {
             Ok(func) => func,
             Err(e) => return Err(to_error(&mut vm, e)),
         };
+        // One buffer per interpreter entry. Reentrant calls have their own.
+        // Snapshot all arguments before releasing the VM: even the first
+        // conversion can call back into Lua and run the collector.
+        let mut buf = Exchange {
+            count: 0,
+            inline: [V::Nil; 12],
+            values: Vec::new(),
+        };
+        // Only the innermost host floor is consulted. Each reentrant
+        // driver saves the enclosing floor on the Rust stack.
+        let outer = vm.host_floor;
         loop {
             if let Some((pending, host_fn)) = vm.take_pending() {
                 let native = pending.native;
                 let first = pending.func + 1;
-                let args = self.host_values(&mut vm, first, first + pending.nargs);
-                drop(vm);
-                let outcome = args.and_then(|args| host_fn(self, args));
-                vm = self.inner.vm()?;
-                let outcome = match outcome {
-                    Ok(results) => {
-                        let mut internal = Vec::with_capacity(results.len());
-                        let mut failed = None;
-                        for r in results.iter() {
-                            match self.engine_value(&mut vm, r) {
-                                Ok(v) => internal.push(v),
-                                Err(e) => {
-                                    failed = Some(e);
-                                    break;
-                                }
-                            }
+                let end = first + pending.nargs;
+                let args = if pending.nargs == 1
+                    && let v @ (V::Nil | V::Bool(_) | V::Int(_) | V::Float(_)) = vm.stack[first]
+                {
+                    buf.inline[0] = v;
+                    Ok(1)
+                } else {
+                    match &vm.stack[first..end] {
+                        args if args.len() <= buf.inline.len()
+                            && args.iter().zip(&mut buf.inline).all(|(v, dst)| {
+                                *dst = *v;
+                                matches!(v, V::Nil | V::Bool(_) | V::Int(_) | V::Float(_))
+                            }) =>
+                        {
+                            Ok(args.len())
                         }
-                        match failed {
-                            None => vm
-                                .host_results(pending, &internal)
-                                .or_else(|e| vm.host_failed(native, e)),
-                            Some(e) => vm.host_failed(native, RtError::host(e)),
-                        }
-                    }
-                    Err(e) => {
-                        let e = match e {
-                            Error::MemoryError(_) => RtError::memory(),
-                            Error::StepLimit => RtError::steps(),
-                            other => RtError::host(other),
-                        };
-                        vm.host_failed(native, e)
+                        _ => self
+                            .read_values(&mut vm, first, end, &mut buf.values)
+                            .map(|()| 0),
                     }
                 };
+                drop(vm);
+                let outcome = args
+                    .map_err(callback_error)
+                    .and_then(|n| host_fn(self, &mut buf, n));
+                vm = self.inner.vm()?;
+                let outcome = match outcome.map(|()| buf.count) {
+                    Ok(n)
+                        if buf.values.is_empty()
+                            && first + n + crate::vm::MIN_NATIVE_STACK <= vm.stack.len() =>
+                    {
+                        if vm.host_scalars(&pending, &buf.inline[..n]) {
+                            vm.host_floor = outer;
+                            continue;
+                        }
+                        vm.stack[first..first + n].copy_from_slice(&buf.inline[..n]);
+                        vm.host_results(pending, n)
+                    }
+                    Ok(n) => {
+                        let count = n + buf.values.len();
+                        // No collection during engine_value. Keep the handles
+                        // until host_results has made all slots visible.
+                        vm.ensure_stack(first + count + crate::vm::MIN_NATIVE_STACK)
+                            .and_then(|()| {
+                                for (i, v) in buf.values.iter().enumerate() {
+                                    vm.stack[first + n + i] =
+                                        self.engine_value(&mut vm, v).map_err(RtError::host)?;
+                                }
+                                vm.stack[first..first + n].copy_from_slice(&buf.inline[..n]);
+                                vm.host_results(pending, count)
+                            })
+                    }
+                    Err(e) => Err(e),
+                };
+                vm.host_floor = outer;
+                let outcome = outcome.or_else(|e| vm.host_failed(native, e));
+                buf.values.clear();
                 if let Err(e) = outcome {
                     vm.end_call();
                     return Err(to_error(&mut vm, e));
@@ -1444,18 +1550,25 @@ impl Lua {
             }
         }
         let top = vm.top.max(func);
-        let out = self.host_values(&mut vm, func, top);
+        let mut values = Vec::new();
+        let out = self.read_values(&mut vm, func, top, &mut values);
         vm.end_call();
-        out
+        out.map(|()| MultiValue(values))
     }
 
     /// Keep every slot live until the last handle has been made.
-    fn host_values(&self, vm: &mut Vm, first: usize, end: usize) -> Result<MultiValue> {
-        let mut values = Vec::with_capacity(end - first);
+    fn read_values(
+        &self,
+        vm: &mut Vm,
+        first: usize,
+        end: usize,
+        values: &mut Vec<Value>,
+    ) -> Result<()> {
+        values.reserve_exact(end - first);
         for i in first..end {
             values.push(self.host_value(vm, vm.stack[i], V::Nil)?);
         }
-        Ok(MultiValue(values))
+        Ok(())
     }
 }
 
@@ -2188,18 +2301,45 @@ pub trait IntoLua {
 pub trait FromLua: Sized {
     /// The Rust value, or a conversion error.
     fn from_lua(value: Value, lua: &Lua) -> Result<Self>;
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn from_argument(value: Option<Value>, lua: &Lua, index: usize) -> Result<Self> {
+        let absent = value.is_none();
+        Self::from_lua(value.unwrap_or_default(), lua).map_err(|e| bad_argument(index, e, absent))
+    }
 }
 
 /// Rust values that can become several Lua values.
 pub trait IntoLuaMulti {
     /// The Lua values, made in `lua`'s state.
     fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue>;
+
+    #[doc(hidden)]
+    fn push_results(
+        self,
+        lua: &Lua,
+        _: impl FnMut(Value, &mut Vec<Value>),
+        out: &mut Vec<Value>,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        *out = self.into_lua_multi(lua)?.0;
+        Ok(())
+    }
 }
 
 /// Rust values that can be made from several Lua values.
 pub trait FromLuaMulti: Sized {
     /// The Rust values; missing ones are `nil`, extra ones are dropped.
     fn from_lua_multi(values: MultiValue, lua: &Lua) -> Result<Self>;
+
+    #[doc(hidden)]
+    #[inline(never)]
+    fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
+        Self::from_lua_args(MultiValue(values.collect()), lua)
+    }
 
     /// The same, for a host function's arguments: a value that does not
     /// convert is an [`Error::BadArgument`] at its position, which a
@@ -2242,10 +2382,28 @@ impl IntoLua for bool {
 }
 
 impl FromLua for bool {
+    #[inline]
     /// Lua's truth: everything but `nil` and `false` is true.
     fn from_lua(value: Value, _: &Lua) -> Result<Self> {
-        Ok(!matches!(value, Value::Nil | Value::Boolean(false)))
+        Ok(!matches!(value.scalar(), Ok(V::Nil | V::Bool(false))))
     }
+}
+
+// Shared by the integer conversions. Keep parsing out of the inlined
+// path for a value that is already an integer.
+#[inline(never)]
+fn parse_integer(value: &Value, to: &str) -> Result<i64> {
+    let f = match value {
+        Value::Number(f) => Some(*f),
+        Value::String(s) => match crate::number::str_to_number(s.as_bytes()) {
+            Some(crate::number::Number::Int(i)) => return Ok(i),
+            Some(crate::number::Number::Float(f)) => Some(f),
+            None => None,
+        },
+        _ => None,
+    };
+    let f = f.ok_or_else(|| conversion_error(value, to, Some("expected an integer")))?;
+    crate::number::float_to_int(f).ok_or_else(|| conversion_error(value, to, Some(NO_INTEGER)))
 }
 
 macro_rules! integer_conversions {
@@ -2260,23 +2418,15 @@ macro_rules! integer_conversions {
         }
 
         impl FromLua for $t {
+            #[inline]
             fn from_lua(value: Value, _: &Lua) -> Result<Self> {
-                // Ok(None): a number, but with no integer value.
-                let i = match &value {
-                    Value::Integer(i) => Ok(Some(*i)),
-                    Value::Number(f) => Ok(crate::number::float_to_int(*f)),
-                    Value::String(s) => match crate::number::str_to_number(s.as_bytes()) {
-                        Some(crate::number::Number::Int(i)) => Ok(Some(i)),
-                        Some(crate::number::Number::Float(f)) => Ok(crate::number::float_to_int(f)),
-                        None => Err(()),
-                    },
-                    _ => Err(()),
-                };
-                let i = match i {
-                    Ok(Some(i)) => i,
-                    Ok(None) => return Err(conversion_error(&value, stringify!($t), Some(NO_INTEGER))),
-                    Err(()) => return Err(conversion_error(&value, stringify!($t), Some("expected an integer"))),
-                };
+                if let Value::Integer(i) = value {
+                    std::mem::forget(value);
+                    return <$t>::try_from(i).map_err(|_| {
+                        conversion_error(&Value::Integer(i), stringify!($t), Some("out of range"))
+                    });
+                }
+                let i = parse_integer(&value, stringify!($t))?;
                 <$t>::try_from(i).map_err(|_| conversion_error(&value, stringify!($t), Some("out of range")))
             }
         }
@@ -2294,6 +2444,17 @@ macro_rules! float_conversions {
         }
 
         impl FromLua for $t {
+            #[inline]
+            fn from_argument(value: Option<Value>, lua: &Lua, index: usize) -> Result<Self> {
+                if let Some(Value::Number(f)) = value {
+                    std::mem::forget(value);
+                    return Ok(f as $t);
+                }
+                let absent = value.is_none();
+                Self::from_lua(value.unwrap_or_default(), lua)
+                    .map_err(|e| bad_argument(index, e, absent))
+            }
+
             fn from_lua(value: Value, _: &Lua) -> Result<Self> {
                 match &value {
                     Value::Integer(i) => Ok(*i as $t),
@@ -2530,9 +2691,13 @@ impl<T: IntoLua> IntoLua for Option<T> {
 }
 
 impl<T: FromLua> FromLua for Option<T> {
+    #[inline(always)]
     fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
         match value {
-            Value::Nil => Ok(None),
+            Value::Nil => {
+                std::mem::forget(value);
+                Ok(None)
+            }
             v => T::from_lua(v, lua).map(Some),
         }
     }
@@ -2551,12 +2716,23 @@ impl FromLuaMulti for MultiValue {
 }
 
 impl IntoLuaMulti for () {
+    fn push_results(
+        self,
+        _: &Lua,
+        _: impl FnMut(Value, &mut Vec<Value>),
+        _: &mut Vec<Value>,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn into_lua_multi(self, _: &Lua) -> Result<MultiValue> {
         Ok(MultiValue::new())
     }
 }
 
 impl FromLuaMulti for () {
+    fn take_args(_: impl ExactSizeIterator<Item = Value>, _: &Lua) -> Result<Self> {
+        Ok(())
+    }
     fn from_lua_multi(_: MultiValue, _: &Lua) -> Result<Self> {
         Ok(())
     }
@@ -2565,12 +2741,26 @@ impl FromLuaMulti for () {
 /// A single value is a list of one; extra values are dropped, missing
 /// ones are nil.
 impl<T: IntoLua> IntoLuaMulti for T {
+    #[inline]
+    fn push_results(
+        self,
+        lua: &Lua,
+        mut put: impl FnMut(Value, &mut Vec<Value>),
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        put(self.into_lua(lua)?, out);
+        Ok(())
+    }
     fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue> {
         Ok(MultiValue(vec![self.into_lua(lua)?]))
     }
 }
 
 impl<T: FromLua> FromLuaMulti for T {
+    #[inline]
+    fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
+        T::from_argument(values.into_iter().next(), lua, 0)
+    }
     fn from_lua_multi(values: MultiValue, lua: &Lua) -> Result<Self> {
         let first = values.0.into_iter().next().unwrap_or(Value::Nil);
         T::from_lua(first, lua)
@@ -2622,9 +2812,13 @@ impl<T: FromLua> FromLuaMulti for Variadic<T> {
     }
 
     fn from_lua_args(values: MultiValue, lua: &Lua) -> Result<Self> {
+        Self::take_args(values.0.into_iter(), lua)
+    }
+
+    fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
         let mut out = Vec::with_capacity(values.len());
-        for (i, v) in values.0.into_iter().enumerate() {
-            out.push(T::from_lua(v, lua).map_err(|e| bad_argument(i, e, false))?);
+        for (i, v) in values.enumerate() {
+            out.push(T::from_argument(Some(v), lua, i)?);
         }
         Ok(Variadic(out))
     }
@@ -2632,11 +2826,22 @@ impl<T: FromLua> FromLuaMulti for Variadic<T> {
 
 impl<T: IntoLua> IntoLuaMulti for Variadic<T> {
     fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue> {
-        let mut out = Vec::with_capacity(self.0.len());
+        let mut out = Vec::new();
+        self.push_results(lua, |_, _| {}, &mut out)?;
+        Ok(MultiValue(out))
+    }
+
+    fn push_results(
+        self,
+        lua: &Lua,
+        _: impl FnMut(Value, &mut Vec<Value>),
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        out.reserve_exact(self.0.len());
         for v in self.0 {
             out.push(v.into_lua(lua)?);
         }
-        Ok(MultiValue(out))
+        Ok(())
     }
 }
 
@@ -2645,6 +2850,11 @@ macro_rules! tuple_conversions {
         impl<$($name: IntoLua),+> IntoLuaMulti for ($($name,)+) {
             fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue> {
                 Ok(MultiValue(vec![$(self.$idx.into_lua(lua)?),+]))
+            }
+            #[inline]
+            fn push_results(self, lua: &Lua, mut put: impl FnMut(Value, &mut Vec<Value>), out: &mut Vec<Value>) -> Result<()> {
+                $(put(self.$idx.into_lua(lua)?, out);)+
+                Ok(())
             }
         }
 
@@ -2655,13 +2865,12 @@ macro_rules! tuple_conversions {
             }
 
             fn from_lua_args(values: MultiValue, lua: &Lua) -> Result<Self> {
-                let mut it = values.0.into_iter();
-                Ok(($({
-                    let v = it.next();
-                    let absent = v.is_none();
-                    <$name as FromLua>::from_lua(v.unwrap_or(Value::Nil), lua)
-                        .map_err(|e| bad_argument($idx, e, absent))?
-                },)+))
+                Self::take_args(values.0.into_iter(), lua)
+            }
+            #[inline]
+            fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
+                let mut it = values;
+                Ok(($(<$name as FromLua>::from_argument(it.next(), lua, $idx)?,)+))
             }
         }
     };

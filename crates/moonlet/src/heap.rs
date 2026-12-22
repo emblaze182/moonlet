@@ -690,6 +690,12 @@ pub(crate) struct Coroutine {
     pub id: u32,
 }
 
+impl NativeRef {
+    // Arena generations use 31 bits. The kind never changes while a
+    // function lives, so dispatch can skip a second arena lookup.
+    pub(crate) const HOST: u32 = 1 << 31;
+}
+
 /// A function written in Rust.
 pub(crate) struct Native {
     pub kind: NativeKind,
@@ -941,8 +947,6 @@ macro_rules! push_kept {
         $list.push(value);
     }};
 }
-
-pub(crate) use push_kept;
 
 impl Gc {
     #[inline(always)]
@@ -1501,6 +1505,7 @@ impl Heap {
         native: Native,
         size: usize,
     ) -> Result<NativeRef, MemoryError> {
+        let host = matches!(native.kind, NativeKind::Host(_));
         match self
             .natives
             .insert(native, &mut self.mem, &mut self.gc.natives)
@@ -1509,6 +1514,11 @@ impl Heap {
                 if mark_new(&mut self.gc.natives, self.natives.swept, idx, self.gc.phase) {
                     self.gc.enqueue(&mut self.mem, Gray::Native(idx));
                 }
+                let generation = if host {
+                    generation | NativeRef::HOST
+                } else {
+                    generation
+                };
                 Ok(NativeRef { idx, generation })
             }
             Err(e) => {
@@ -1520,12 +1530,12 @@ impl Heap {
 
     #[inline]
     pub(crate) fn native_mut(&mut self, r: NativeRef) -> &mut Native {
-        self.natives.get_mut(r.idx, r.generation)
+        self.natives.get_mut(r.idx, r.generation & !NativeRef::HOST)
     }
 
     #[inline]
     pub(crate) fn native(&self, r: NativeRef) -> &Native {
-        self.natives.get(r.idx, r.generation)
+        self.natives.get(r.idx, r.generation & !NativeRef::HOST)
     }
 
     /// Counts a newly compiled chunk: each function by itself, and what

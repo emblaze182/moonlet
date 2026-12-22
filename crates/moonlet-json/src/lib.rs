@@ -478,6 +478,7 @@ fn bad_argument(pos: usize, message: String) -> Error {
 }
 
 /// `encode(value)`.
+#[inline(never)]
 fn encode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
     let [value] = args else {
         return Err(Fail::Arg(1, "expected 1 argument".into()));
@@ -494,6 +495,7 @@ fn encode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
 }
 
 /// `decode(text)`: a string, or a number read as its text.
+#[inline(never)]
 fn decode_call(lua: &Lua, m: &Module, args: &[Value]) -> Result<Value, Fail> {
     let [arg] = args else {
         return Err(Fail::Arg(1, "expected 1 argument".into()));

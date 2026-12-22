@@ -4200,3 +4200,116 @@ fn memory_errors_close_every_registered_variable_in_reverse_order() {
     }
     assert!(full && partial);
 }
+
+#[test]
+fn host_conversions_can_reenter_and_collect() {
+    struct Again;
+    impl moonlet::FromLua for Again {
+        fn from_lua(_: Value, lua: &Lua) -> moonlet::Result<Self> {
+            lua.load("assert(id(42) == 42)").exec()?;
+            lua.gc_collect()?;
+            Ok(Again)
+        }
+    }
+    impl moonlet::IntoLua for Again {
+        fn into_lua(self, lua: &Lua) -> moonlet::Result<Value> {
+            lua.load("assert(id(17) == 17)").exec()?;
+            lua.gc_collect()?;
+            Ok(Value::Integer(23))
+        }
+    }
+    let lua = Lua::new();
+    let id = lua.create_function(|_, x: i64| Ok(x)).unwrap();
+    let pair = lua
+        .create_function(|_, (_, t): (Again, Table)| Ok((t, Again)))
+        .unwrap();
+    let many = lua
+        .create_function(|lua, ()| {
+            let t = lua.create_table()?;
+            Ok(moonlet::Variadic(vec![t; 4096]))
+        })
+        .unwrap();
+    let echo = lua
+        .create_function(|_, v: moonlet::Variadic<Table>| Ok(v))
+        .unwrap();
+    struct Fail;
+    impl moonlet::IntoLua for Fail {
+        fn into_lua(self, lua: &Lua) -> moonlet::Result<Value> {
+            lua.gc_collect()?;
+            Err(Error::runtime("no result"))
+        }
+    }
+    let partial = lua
+        .create_function(|lua, ()| Ok((7, lua.create_table()?, Fail)))
+        .unwrap();
+    let mixed = lua
+        .create_function(|_, (x, y, z): (i64, i64, i64)| Ok((x, true, y, z)))
+        .unwrap();
+    let bad = lua
+        .create_function(|lua, ()| {
+            let _t = lua.create_table()?;
+            Err::<(), _>(Error::runtime("failed"))
+        })
+        .unwrap();
+    for (name, f) in [
+        ("id", id),
+        ("pair", pair),
+        ("mixed", mixed),
+        ("partial", partial),
+        ("many", many),
+        ("echo", echo),
+        ("bad", bad),
+    ] {
+        lua.globals().set(name, f).unwrap();
+    }
+    lua.load(
+        "local t, n = pair(nil, {42})
+              assert(t[1] == 42 and n == 23)
+              local a = table.pack(echo(many()))
+              assert(a.n == 4096 and a[1] == a[4096])
+              assert(not pcall(partial))
+              local x, b, y, z = mixed(1, 2, 3)
+              assert(x == 1 and b == true and y == 2 and z == 3)
+              assert(not pcall(bad) and id(13) == 13)",
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn refused_host_results_leave_the_next_call_intact() {
+    let lua = Lua::new();
+    let many = lua
+        .create_function(|lua, ()| {
+            lua.set_memory_limit(lua.used_memory())?;
+            Ok(moonlet::Variadic(vec![42; 4096]))
+        })
+        .unwrap();
+    lua.globals().set("many", many).unwrap();
+    let r = lua.load("return many()").exec();
+    lua.set_memory_limit(0).unwrap();
+    assert!(matches!(r, Err(Error::MemoryError(_))));
+    assert_eq!(lua.load("return 123").eval::<i64>().unwrap(), 123);
+}
+
+#[test]
+fn host_tuples_preserve_scalar_tags_and_result_counts() {
+    let lua = Lua::new();
+    let echo = lua
+        .create_function(|_, values: (Value, Value, Value, Value)| Ok(values))
+        .unwrap();
+    lua.globals().set("echo", echo).unwrap();
+    lua.load(
+        "local i, f, b, n = echo(1, -0.0, false, nil)
+         assert(math.type(i) == 'integer' and math.type(f) == 'float')
+         assert(1/f == -math.huge and b == false and n == nil)
+         local t = {}
+         local a = table.pack(echo(nil, t, true, 3.5))
+         assert(a.n == 4 and a[1] == nil and a[2] == t and a[3] and a[4] == 3.5)
+         local v, w = echo(true, 0/0, nil, 7)
+         assert(v and w ~= w)
+         assert(select('#', echo(false, 1, 2.0, nil)) == 4)",
+    )
+    .exec()
+    .unwrap();
+}
