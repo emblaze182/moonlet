@@ -2445,6 +2445,7 @@ macro_rules! float_conversions {
 
         impl FromLua for $t {
             #[inline]
+            #[doc(hidden)]
             fn from_argument(value: Option<Value>, lua: &Lua, index: usize) -> Result<Self> {
                 if let Some(Value::Number(f)) = value {
                     std::mem::forget(value);
@@ -2716,6 +2717,7 @@ impl FromLuaMulti for MultiValue {
 }
 
 impl IntoLuaMulti for () {
+    #[doc(hidden)]
     fn push_results(
         self,
         _: &Lua,
@@ -2730,6 +2732,7 @@ impl IntoLuaMulti for () {
 }
 
 impl FromLuaMulti for () {
+    #[doc(hidden)]
     fn take_args(_: impl ExactSizeIterator<Item = Value>, _: &Lua) -> Result<Self> {
         Ok(())
     }
@@ -2742,6 +2745,7 @@ impl FromLuaMulti for () {
 /// ones are nil.
 impl<T: IntoLua> IntoLuaMulti for T {
     #[inline]
+    #[doc(hidden)]
     fn push_results(
         self,
         lua: &Lua,
@@ -2758,6 +2762,7 @@ impl<T: IntoLua> IntoLuaMulti for T {
 
 impl<T: FromLua> FromLuaMulti for T {
     #[inline]
+    #[doc(hidden)]
     fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
         T::from_argument(values.into_iter().next(), lua, 0)
     }
@@ -2815,6 +2820,7 @@ impl<T: FromLua> FromLuaMulti for Variadic<T> {
         Self::take_args(values.0.into_iter(), lua)
     }
 
+    #[doc(hidden)]
     fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
         let mut out = Vec::with_capacity(values.len());
         for (i, v) in values.enumerate() {
@@ -2831,6 +2837,7 @@ impl<T: IntoLua> IntoLuaMulti for Variadic<T> {
         Ok(MultiValue(out))
     }
 
+    #[doc(hidden)]
     fn push_results(
         self,
         lua: &Lua,
@@ -2852,6 +2859,7 @@ macro_rules! tuple_conversions {
                 Ok(MultiValue(vec![$(self.$idx.into_lua(lua)?),+]))
             }
             #[inline]
+            #[doc(hidden)]
             fn push_results(self, lua: &Lua, mut put: impl FnMut(Value, &mut Vec<Value>), out: &mut Vec<Value>) -> Result<()> {
                 $(put(self.$idx.into_lua(lua)?, out);)+
                 Ok(())
@@ -2868,6 +2876,7 @@ macro_rules! tuple_conversions {
                 Self::take_args(values.0.into_iter(), lua)
             }
             #[inline]
+            #[doc(hidden)]
             fn take_args(values: impl ExactSizeIterator<Item = Value>, lua: &Lua) -> Result<Self> {
                 let mut it = values;
                 Ok(($(<$name as FromLua>::from_argument(it.next(), lua, $idx)?,)+))
