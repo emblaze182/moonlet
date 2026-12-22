@@ -4,6 +4,7 @@ moonlet follows semantic versioning. Until 1.0, a new minor version (0.2, 0.3, .
 
 ## Unreleased
 
+- **Changed:** integer addition takes the straight path through the interpreter's loop, its float and mixed cases laid out of the way. On a Mac, over 16 layouts of the code, loops of integer additions run 8 to 15% fewer cycles, `tail` 6% and `tables` 7% fewer; float addition is unchanged, `string.format` runs 2% more, within how much its own layouts vary, and the rest within half a percent. The instructions run are the same, `math` 0.4% fewer.
 - **Fixed** unwinding a deep stack after an error, at the step limit or on `coroutine.close`. With a `<close>` variable in each frame, quadrupling the depth from 4,000 to 16,000 used to cost nearly 16 times as many instructions on an error. It now costs four times as many. Catching an error with `xpcall` above 50,000 calls took 1.65 million instructions and now takes about 4,100. The engine reserves room to call a closer when it registers the variable. Suspended coroutines give that room back on collection, so resuming or closing one can require memory. In a sweep of memory limits over 301 calls, up to 199 variables used to go unclosed. Now every registered variable closes once, innermost first.
 - When automatic collection is running, a collection to retry an allocation leaves finalizers registered for the next ordinary cycle. This preserves C Lua’s finalizer order. All 2,744 runs with a single allocation failure matched Lua 5.4.
 

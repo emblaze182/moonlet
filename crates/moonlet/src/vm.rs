@@ -3570,20 +3570,44 @@ impl Vm {
                         self.heap.gc.store_hot(tables, seed, $tr, $k, $v)
                     }};
                 }
+                // `$ints`: integers are expected, so the other arms are
+                // marked cold, and LLVM lays the integer case out straight:
+                // two taken jumps (to the store, back to dispatch) instead of
+                // four. This loop is bound by its front end (add1: 58
+                // instructions and 9 taken jumps an iteration, in about 7.5
+                // cycles), so its jumps, and where they lie, decide its time.
+                // Only Add asks for it: marked in every operator, the hints
+                // moved registers in other handlers and cost instructions.
                 macro_rules! arith {
-                    ($op:expr, $a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $int:expr, |$fp:ident, $fq:ident| $flt:expr) => {{
+                    ($ints:literal, $op:expr, $a:expr, $x:expr, $y:expr, |$p:ident, $q:ident| $int:expr, |$fp:ident, $fq:ident| $flt:expr) => {{
                         let v = match ($x, $y) {
                             (Value::Int($p), Value::Int($q)) => $int,
-                            (Value::Float($fp), Value::Float($fq)) => Some(Value::Float($flt)),
+                            (Value::Float($fp), Value::Float($fq)) => {
+                                if $ints {
+                                    std::hint::cold_path();
+                                }
+                                Some(Value::Float($flt))
+                            }
                             (Value::Int(p), Value::Float(q)) => {
+                                if $ints {
+                                    std::hint::cold_path();
+                                }
                                 let ($fp, $fq) = (p as f64, q);
                                 Some(Value::Float($flt))
                             }
                             (Value::Float(p), Value::Int(q)) => {
+                                if $ints {
+                                    std::hint::cold_path();
+                                }
                                 let ($fp, $fq) = (p, q as f64);
                                 Some(Value::Float($flt))
                             }
-                            _ => None,
+                            _ => {
+                                if $ints {
+                                    std::hint::cold_path();
+                                }
+                                None
+                            }
                         };
                         match v {
                             Some(v) => reg!($a) = v,
@@ -3796,6 +3820,7 @@ impl Vm {
                             }
                         }
                         Op::Add { a, b, c } => arith!(
+                            true,
                             code[at],
                             a,
                             reg!(b),
@@ -3804,6 +3829,7 @@ impl Vm {
                             |p, q| p + q
                         ),
                         Op::Sub { a, b, c } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3812,6 +3838,7 @@ impl Vm {
                             |p, q| p - q
                         ),
                         Op::Mul { a, b, c } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3820,6 +3847,7 @@ impl Vm {
                             |p, q| p * q
                         ),
                         Op::Div { a, b, c } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3836,6 +3864,7 @@ impl Vm {
                             _ => break code[at],
                         },
                         Op::IDiv { a, b, c } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3844,6 +3873,7 @@ impl Vm {
                             |p, q| float_floor_div(p, q)
                         ),
                         Op::AddK { a, b, k } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3852,6 +3882,7 @@ impl Vm {
                             |p, q| p + q
                         ),
                         Op::SubK { a, b, k } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3860,6 +3891,7 @@ impl Vm {
                             |p, q| p - q
                         ),
                         Op::AddI { a, b, i } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3868,6 +3900,7 @@ impl Vm {
                             |p, q| p + q
                         ),
                         Op::SubI { a, b, i } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3876,6 +3909,7 @@ impl Vm {
                             |p, q| p - q
                         ),
                         Op::MulK { a, b, k } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3884,6 +3918,7 @@ impl Vm {
                             |p, q| p * q
                         ),
                         Op::DivK { a, b, k } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
@@ -3898,6 +3933,7 @@ impl Vm {
                             _ => break code[at],
                         },
                         Op::IDivK { a, b, k } => arith!(
+                            false,
                             code[at],
                             a,
                             reg!(b),
